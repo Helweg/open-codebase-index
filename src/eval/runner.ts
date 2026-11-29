@@ -344,6 +344,13 @@ async function retrieveQuery(
   }
 }
 
+function writeBaselineComparison(summary: EvalSummary, baselinePath: string, outputDir: string): EvalComparison {
+  const baseline = loadSummary(baselinePath);
+  const comparison = compareSummaries(summary, baseline, baselinePath);
+  writeJson(path.join(outputDir, "compare.json"), comparison);
+  return comparison;
+}
+
 export interface EvalRunResult {
   outputDir: string;
   summary: EvalSummary;
@@ -452,9 +459,7 @@ export async function runEvaluation(options: EvalRunOptions): Promise<EvalRunRes
 
     let comparison: EvalComparison | undefined;
     if (againstPath) {
-      const baseline = loadSummary(againstPath);
-      comparison = compareSummaries(summary, baseline, againstPath);
-      writeJson(path.join(outputDir, "compare.json"), comparison);
+      comparison = writeBaselineComparison(summary, againstPath, outputDir);
     }
 
     let gate: EvalGateResult | undefined;
@@ -467,9 +472,7 @@ export async function runEvaluation(options: EvalRunOptions): Promise<EvalRunRes
       if (!comparison && budget.baselinePath) {
         const resolvedBaseline = toAbsolute(options.projectRoot, budget.baselinePath);
         if (existsSync(resolvedBaseline)) {
-          const baselineSummary = loadSummary(resolvedBaseline);
-          comparison = compareSummaries(summary, baselineSummary, resolvedBaseline);
-          writeJson(path.join(outputDir, "compare.json"), comparison);
+          comparison = writeBaselineComparison(summary, resolvedBaseline, outputDir);
         } else if (budget.failOnMissingBaseline) {
           throw new Error(
             `Budget baseline is missing: ${resolvedBaseline}. Set failOnMissingBaseline=false to allow CI run without baseline.`

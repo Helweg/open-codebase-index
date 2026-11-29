@@ -1,4 +1,4 @@
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import * as os from "os";
 import * as path from "path";
 
@@ -1804,69 +1804,82 @@ describe("eval runner", () => {
     ).rejects.toThrow(/metrics\.distinctTop3Ratio must be a finite number/);
   });
 
-  it("fails ci gate when thresholds regress beyond tolerance", async () => {
-    const baselineRun = await runEvaluation({
+  it.each([
+    { source: "budget", baselineHitAt5: 1, delta: -1, passed: false, violations: ["hitAt5MaxDrop"] },
+    { source: "explicit", baselineHitAt5: 0, delta: 0, passed: true, violations: [] },
+  ])("uses the $source baseline for the CI comparison", async ({
+    source, baselineHitAt5, delta, passed, violations,
+  }) => {
+    const datasetPath = "benchmarks/golden/small.json";
+    const outputRoot = "benchmarks/results";
+    writeFileSync(path.join(tempDir, datasetPath), JSON.stringify({
+      version: "1.0.0",
+      name: "small",
+      queries: [{
+        id: "q1",
+        query: "where is rankHybridResults implementation",
+        queryType: "definition",
+        retrievalMode: "context",
+        expected: { filePath: "src/missing.ts" },
+      }],
+    }));
+    const options = { projectRoot: tempDir, datasetPath, outputRoot, reindex: false };
+    const seed = await runEvaluation({ ...options, ciMode: false });
+
+    const budgetBaselinePath = "benchmarks/baselines/budget-summary.json";
+    const explicitBaselinePath = "benchmarks/baselines/explicit-summary.json";
+    writeFileSync(path.join(tempDir, budgetBaselinePath), JSON.stringify({
+      ...seed.summary,
+      metrics: { ...seed.summary.metrics, hitAt5: 1 },
+    }));
+    writeFileSync(path.join(tempDir, explicitBaselinePath), JSON.stringify(seed.summary));
+
+    const budgetPath = "benchmarks/budgets/comparison-only.json";
+    writeFileSync(path.join(tempDir, budgetPath), JSON.stringify({
+      name: "comparison-only",
+      baselinePath: budgetBaselinePath,
+      failOnMissingBaseline: true,
+      thresholds: { hitAt5MaxDrop: 0.01 },
+    }));
+
+    const againstPath = source === "explicit" ? explicitBaselinePath : undefined;
+    const run = await runEvaluation({ ...options, ciMode: true, budgetPath, againstPath });
+
+    expect(run.summary.metrics.hitAt5).toBe(0);
+    expect(run.comparison?.againstPath).toBe(path.join(tempDir, againstPath ?? budgetBaselinePath));
+    expect(run.comparison?.deltas.hitAt5).toMatchObject({ current: 0, baseline: baselineHitAt5, absolute: delta });
+    expect(run.gate?.passed).toBe(passed);
+    expect(run.gate?.violations.map(({ metric }) => metric)).toEqual(violations);
+    expect(JSON.parse(readFileSync(path.join(run.outputDir, "compare.json"), "utf-8"))).toEqual(run.comparison);
+  });
+
+  it("writes the explicit comparison before rejecting malformed CI budget JSON", async () => {
+    const seed = await runEvaluation({
       projectRoot: tempDir,
       datasetPath: "benchmarks/golden/small.json",
-      outputRoot: "benchmarks/results",
+      outputRoot: "benchmarks/seed",
       ciMode: false,
       reindex: false,
     });
+    const budgetPath = path.join(tempDir, "benchmarks", "budgets", "malformed.json");
+    writeFileSync(budgetPath, "{");
+    const outputRoot = path.join(tempDir, "benchmarks", "results");
 
-    const baselinePath = path.join(tempDir, "benchmarks", "baselines", "eval-baseline-summary.json");
-    writeFileSync(
-      baselinePath,
-      JSON.stringify(
-        {
-          ...baselineRun.summary,
-          metrics: {
-            ...baselineRun.summary.metrics,
-            hitAt5: 0.95,
-            mrrAt10: 0.95,
-            latencyMs: {
-              p50: 1,
-              p95: 1,
-              p99: 1,
-            },
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    writeFileSync(
-      path.join(tempDir, "benchmarks", "budgets", "default.json"),
-      JSON.stringify(
-        {
-          name: "default",
-          baselinePath: "benchmarks/baselines/eval-baseline-summary.json",
-          failOnMissingBaseline: true,
-          thresholds: {
-            hitAt5MaxDrop: 0.01,
-            mrrAt10MaxDrop: 0.01,
-            p95LatencyMaxMultiplier: 1.01,
-            minHitAt5: 1.1,
-          },
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    const run = await runEvaluation({
+    await expect(runEvaluation({
       projectRoot: tempDir,
       datasetPath: "benchmarks/golden/small.json",
-      outputRoot: "benchmarks/results",
+      outputRoot,
+      againstPath: path.join(seed.outputDir, "summary.json"),
+      budgetPath,
       ciMode: true,
-      budgetPath: "benchmarks/budgets/default.json",
       reindex: false,
-    });
+    })).rejects.toThrow(`Failed to parse JSON from ${budgetPath}`);
 
-    expect(run.gate?.passed).toBe(false);
-    expect((run.gate?.violations.length ?? 0) > 0).toBe(true);
+    const runs = readdirSync(outputRoot);
+    expect(runs).toHaveLength(1);
+    const artifacts = readdirSync(path.join(outputRoot, runs[0]));
+    expect(artifacts).toContain("compare.json");
+    expect(artifacts).not.toContain("summary.md");
   });
 
   it("runs parameter sweep and emits aggregate compare report", async () => {
@@ -1926,58 +1939,38 @@ describe("eval runner", () => {
     ).rejects.toThrow(/expects branch 'other-branch'/);
   });
 
-  it("handles missing baseline based on failOnMissingBaseline", async () => {
-    writeFileSync(
-      path.join(tempDir, "benchmarks", "budgets", "strict.json"),
-      JSON.stringify(
-        {
-          name: "strict",
-          baselinePath: "benchmarks/baselines/missing.json",
-          failOnMissingBaseline: true,
-          thresholds: {},
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    await expect(
-      runEvaluation({
-        projectRoot: tempDir,
-        datasetPath: "benchmarks/golden/small.json",
-        outputRoot: "benchmarks/results",
-        ciMode: true,
-        budgetPath: "benchmarks/budgets/strict.json",
-        reindex: false,
-      })
-    ).rejects.toThrow(/Budget baseline is missing/);
-
-    writeFileSync(
-      path.join(tempDir, "benchmarks", "budgets", "lenient.json"),
-      JSON.stringify(
-        {
-          name: "lenient",
-          baselinePath: "benchmarks/baselines/missing.json",
-          failOnMissingBaseline: false,
-          thresholds: {},
-        },
-        null,
-        2
-      ),
-      "utf-8"
-    );
-
-    const result = await runEvaluation({
+  it.each([true, false])("handles a missing budget baseline (required: %s)", async (failOnMissingBaseline) => {
+    const baselinePath = "benchmarks/baselines/missing.json";
+    const budgetPath = "benchmarks/budgets/missing-baseline.json";
+    writeFileSync(path.join(tempDir, budgetPath), JSON.stringify({
+      name: "missing-baseline",
+      baselinePath,
+      failOnMissingBaseline,
+      thresholds: {},
+    }));
+    const outputRoot = path.join(tempDir, "benchmarks", "results");
+    const evaluation = runEvaluation({
       projectRoot: tempDir,
       datasetPath: "benchmarks/golden/small.json",
-      outputRoot: "benchmarks/results",
+      outputRoot,
       ciMode: true,
-      budgetPath: "benchmarks/budgets/lenient.json",
+      budgetPath,
       reindex: false,
     });
 
-    expect(result.gate?.passed).toBe(true);
+    if (failOnMissingBaseline) {
+      await expect(evaluation).rejects.toThrow(`Budget baseline is missing: ${path.join(tempDir, baselinePath)}`);
+
+      const runs = readdirSync(outputRoot);
+      expect(runs).toHaveLength(1);
+      expect(readdirSync(path.join(outputRoot, runs[0])).sort()).toEqual(["per-query.json", "summary.json"]);
+    } else {
+      const result = await evaluation;
+      expect(result.gate?.passed).toBe(true);
+      expect(result.comparison).toBeUndefined();
+      expect(existsSync(path.join(result.outputDir, "compare.json"))).toBe(false);
+      expect(existsSync(path.join(result.outputDir, "summary.md"))).toBe(true);
+    }
   });
 
   it("includes the config path when eval config JSON is malformed", async () => {
