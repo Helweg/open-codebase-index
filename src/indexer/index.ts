@@ -4407,18 +4407,21 @@ export class Indexer {
     };
   }
 
-  private saveIndexMetadata(provider: ConfiguredProviderInfo): void {
+  private saveIndexMetadata(provider: ConfiguredProviderInfo | null): void {
     if (!this.database) return;
 
     const now = new Date().toISOString();
     const existingCreatedAt = this.database.getMetadata("index.createdAt");
-    const completeProjectEmbeddingStrategyReset = !this.hasProjectForceReembedPending();
+    const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
 
     this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
     this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    this.database.setMetadata("index.embeddingProvider", provider.provider);
-    this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
-    this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+    // Keep the write order: after commit, a failed statement leaves earlier writes durable.
+    if (provider !== null) {
+      this.database.setMetadata("index.embeddingProvider", provider.provider);
+      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
+      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+    }
     this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
       this.database.setMetadata(
@@ -4427,40 +4430,24 @@ export class Indexer {
       );
     }
     this.saveScipTypeScriptMetadata();
-    if (this.config.scope === "global") {
-      if (completeProjectEmbeddingStrategyReset) {
-        this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+    if (provider !== null) {
+      if (this.config.scope === "global") {
+        if (completeProjectEmbeddingStrategyReset) {
+          this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+        }
+        this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
+        if (completeProjectEmbeddingStrategyReset) {
+          this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+        }
+      } else {
+        this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       }
-      this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
-      if (completeProjectEmbeddingStrategyReset) {
-        this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-      }
-    } else {
-      this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
     }
     this.database.setMetadata("index.updatedAt", now);
 
     if (!existingCreatedAt) {
       this.database.setMetadata("index.createdAt", now);
     }
-  }
-
-  private saveStructuralIndexMetadata(): void {
-    if (!this.database) return;
-    const now = new Date().toISOString();
-    const existingCreatedAt = this.database.getMetadata("index.createdAt");
-    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
-    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
-    if (this.localModuleResolutionConfigHash !== null) {
-      this.database.setMetadata(
-        this.getLocalModuleResolutionConfigMetadataKey(),
-        this.localModuleResolutionConfigHash,
-      );
-    }
-    this.saveScipTypeScriptMetadata();
-    this.database.setMetadata("index.updatedAt", now);
-    if (!existingCreatedAt) this.database.setMetadata("index.createdAt", now);
   }
 
   private saveScipTypeScriptMetadata(): void {
@@ -5899,7 +5886,7 @@ export class Indexer {
         }
         saveBranchMigrationVersions(database, migrationSuffix);
         this.saveBranchCommit(database, indexedCommit);
-        if (isStructural) this.saveStructuralIndexMetadata();
+        if (isStructural) this.saveIndexMetadata(null);
         else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
         this.indexCompatibility = { compatible: true };
         if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
@@ -5992,7 +5979,7 @@ export class Indexer {
       }
       saveBranchMigrationVersions(database, migrationSuffix);
       this.saveBranchCommit(database, indexedCommit);
-      if (isStructural) this.saveStructuralIndexMetadata();
+      if (isStructural) this.saveIndexMetadata(null);
       else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
       this.indexCompatibility = { compatible: true };
 
