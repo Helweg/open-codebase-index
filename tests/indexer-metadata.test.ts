@@ -1,0 +1,250 @@
+import type { IndexStats, ProgressCallback } from "../src/indexer/index.js";
+
+import * as fs from "node:fs";
+import * as os from "node:os";
+import * as path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+import { parseConfig } from "../src/config/schema.js";
+import { Indexer } from "../src/indexer/index.js";
+import { hashContent } from "../src/native/index.js";
+
+type Scope = "project" | "global";
+type Mode = "hybrid" | "structural";
+
+const MODEL = "metadata-fixture-model";
+const ABORT_MESSAGE = "metadata-fixture-blocked-model-write";
+const CREATED = "2026-01-01T00:00:00.000Z";
+const UPDATED = "2026-01-02T00:00:00.000Z";
+const RECREATED = "2026-01-03T00:00:00.000Z";
+
+describe("persisted index metadata", () => {
+  let root: string;
+  let project: string;
+  let indexPath: string;
+  let projectHash: string;
+  let embeddingInputs: string[];
+  let failEmbeddings: boolean;
+
+  function writeSource(symbol: string): void {
+    fs.writeFileSync(path.join(project, "source.ts"), `export function ${symbol}() { return '${symbol}'; }\n`);
+  }
+
+  beforeEach(() => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-index-metadata-"));
+    project = path.join(fs.realpathSync.native(root), "project");
+    fs.mkdirSync(project);
+    indexPath = path.join(root, "index");
+    projectHash = hashContent(project).slice(0, 16);
+    writeSource("originalMetadataSymbol");
+    embeddingInputs = [];
+    failEmbeddings = false;
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date(CREATED));
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      embeddingInputs.push(...input);
+      if (failEmbeddings) {
+        return Response.json({ error: "metadata-fixture embedding failure" }, { status: 500 });
+      }
+      return Response.json({
+        data: input.map(() => ({ embedding: [1, 0, 0, 0, 0, 0, 0, 0] })),
+        usage: { total_tokens: input.length },
+      });
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  async function index(
+    mode: Mode,
+    scope: Scope,
+    onProgress?: ProgressCallback,
+  ): Promise<IndexStats> {
+    const config = parseConfig({
+      scope,
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "http://localhost:11434/v1", model: MODEL, dimensions: 8 },
+      indexing: { mode, watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0 },
+      include: ["**/*.ts"],
+      exclude: [],
+    });
+    const indexer = new Indexer(project, config, "jcode", { indexPath, checkpointIntervalChunks: 2000 });
+    try {
+      return await indexer.index(onProgress);
+    } finally {
+      await indexer.close();
+    }
+  }
+
+  function withDatabase<T>(mode: Mode, readOnly: boolean, use: (db: DatabaseSync) => T): T {
+    const directory = mode === "structural" ? path.join(indexPath, "structural") : indexPath;
+    const db = new DatabaseSync(path.join(directory, "codebase.db"), { readOnly });
+    try {
+      return use(db);
+    } finally {
+      db.close();
+    }
+  }
+
+  function readMetadata(mode: Mode): Record<string, string> {
+    return withDatabase(mode, true, (db) => Object.fromEntries(
+      db.prepare("SELECT key, value FROM metadata").all().map(({ key, value }) => [key, value]),
+    ));
+  }
+
+  function setMetadata(db: DatabaseSync, entries: Record<string, string>): void {
+    const statement = db.prepare("INSERT OR REPLACE INTO metadata (key, value) VALUES (?, ?)");
+    for (const [key, value] of Object.entries(entries)) statement.run(key, value);
+  }
+
+  function readBranchCatalog() {
+    return withDatabase("hybrid", true, (db) => ({
+      chunks: db.prepare("SELECT chunk_id FROM branch_chunks WHERE branch = 'default' ORDER BY chunk_id").all(),
+      symbols: db.prepare(`
+        SELECT symbols.id, symbols.name FROM branch_symbols JOIN symbols ON symbols.id = branch_symbols.symbol_id
+        WHERE branch = 'default' ORDER BY symbols.id
+      `).all(),
+    }));
+  }
+
+  async function seedModelWriteFailure() {
+    expect((await index("hybrid", "project")).indexedChunks).toBe(1);
+    const scipKey = `index.scipTypeScriptState.${hashContent("default").slice(0, 24)}`;
+    const scip = JSON.parse(readMetadata("hybrid")[scipKey]) as { stateFingerprint: string };
+    expect(scip.stateFingerprint).toEqual(expect.any(String));
+    withDatabase("hybrid", false, (db) => {
+      setMetadata(db, {
+        "index.version": "seeded-version",
+        "index.embeddingProvider": "seeded-provider",
+        "index.embeddingDimensions": "8-seeded", // Accepted as 8 by compatibility, but observably distinct on disk.
+        "index.createdAt": "",
+        "index.updatedAt": "2025-12-01T00:00:00.000Z",
+        [scipKey]: JSON.stringify({ ...scip, fixtureSentinel: true }),
+      });
+      db.exec(`
+        CREATE TRIGGER fail_fixture_model_write BEFORE INSERT ON metadata
+        WHEN NEW.key = 'index.embeddingModel' AND NEW.value = '${MODEL}'
+        BEGIN SELECT RAISE(ABORT, '${ABORT_MESSAGE}'); END;
+      `);
+    });
+    embeddingInputs.length = 0;
+    vi.setSystemTime(new Date(UPDATED));
+  }
+
+  it("rolls back metadata and branch catalog when a zero-pending model write fails", async () => {
+    await seedModelWriteFailure();
+    const before = { metadata: readMetadata("hybrid"), catalog: readBranchCatalog() };
+    const phases: string[] = [];
+
+    await expect(index("hybrid", "project", ({ phase }) => { phases.push(phase); })).rejects.toThrow(ABORT_MESSAGE);
+
+    expect(embeddingInputs).toEqual([]);
+    expect(phases).not.toContain("storing");
+    expect(phases).not.toContain("complete");
+    expect(readMetadata("hybrid")).toEqual(before.metadata);
+    expect(readBranchCatalog()).toEqual(before.catalog);
+  });
+
+  it("keeps the committed symbol and only the metadata prefix when a post-commit model write fails", async () => {
+    await seedModelWriteFailure();
+    const before = readMetadata("hybrid");
+    writeSource("committedMetadataSymbol");
+    const phases: string[] = [];
+
+    await expect(index("hybrid", "project", ({ phase }) => { phases.push(phase); })).rejects.toThrow(ABORT_MESSAGE);
+
+    expect(embeddingInputs).toEqual([expect.stringContaining("committedMetadataSymbol")]);
+    expect(phases).toContain("storing");
+    expect(phases).not.toContain("complete");
+    expect(readBranchCatalog().symbols.map(({ name }) => name)).toEqual(["committedMetadataSymbol"]);
+    expect(readMetadata("hybrid")).toEqual({ ...before, "index.version": "1", "index.embeddingProvider": "custom" });
+  });
+
+  function expectTimestamps(mode: Mode, created: string, updated: string): void {
+    expect(readMetadata(mode)).toMatchObject({ "index.createdAt": created, "index.updatedAt": updated });
+  }
+
+  it("retains the project hybrid creation timestamp unless it is empty", async () => {
+    expect((await index("hybrid", "project")).indexedChunks).toBe(1);
+    expectTimestamps("hybrid", CREATED, CREATED);
+
+    vi.setSystemTime(new Date(UPDATED));
+    writeSource("updatedMetadataSymbol");
+    expect((await index("hybrid", "project")).indexedChunks).toBe(1);
+    expectTimestamps("hybrid", CREATED, UPDATED);
+
+    withDatabase("hybrid", false, (db) => setMetadata(db, { "index.createdAt": "" }));
+    vi.setSystemTime(new Date(RECREATED));
+    expect((await index("hybrid", "project")).totalChunks).toBe(0);
+    expectTimestamps("hybrid", RECREATED, RECREATED);
+  });
+
+  function globalMigrationKeys() {
+    return {
+      strategy: `index.embeddingStrategyVersion.${projectHash}`,
+      pending: `index.forceReembed.${projectHash}`,
+      legacy: `index.globalBranchMigration.${projectHash}`,
+      finalized: `index.migrationFinalized.${projectHash}`,
+    };
+  }
+
+  it.each(["project", "global"] as const)("preserves hybrid-only rows and tracks timestamps in a %s structural index", async (scope) => {
+    const { strategy, pending, legacy, finalized } = globalMigrationKeys();
+    const hybridRows = {
+      "index.embeddingProvider": "seeded-provider",
+      "index.embeddingModel": "seeded-model",
+      "index.embeddingDimensions": "64",
+      "index.embeddingStrategyVersion": "1",
+      [strategy]: "1",
+      [pending]: "true",
+      [legacy]: "seeded-legacy-marker",
+      [finalized]: "seeded-finalized-marker",
+    };
+    expect((await index("structural", scope)).indexedChunks).toBe(1);
+    const fresh = readMetadata("structural");
+    expect(fresh).toMatchObject({ "index.createdAt": CREATED, "index.updatedAt": CREATED });
+    for (const key of Object.keys(hybridRows)) expect(fresh[key], key).toBeUndefined();
+    withDatabase("structural", false, (db) => setMetadata(db, hybridRows));
+
+    vi.setSystemTime(new Date(UPDATED));
+    writeSource("updatedMetadataSymbol");
+    expect((await index("structural", scope)).indexedChunks).toBe(1);
+    expect(readMetadata("structural")).toMatchObject({
+      ...hybridRows, "index.createdAt": CREATED, "index.updatedAt": UPDATED,
+    });
+
+    withDatabase("structural", false, (db) => setMetadata(db, { "index.createdAt": "" }));
+    vi.setSystemTime(new Date(RECREATED));
+    expect((await index("structural", scope)).totalChunks).toBe(0);
+    expect(readMetadata("structural")).toMatchObject({
+      ...hybridRows, "index.createdAt": RECREATED, "index.updatedAt": RECREATED,
+    });
+    expect(fetch).not.toHaveBeenCalled();
+  });
+
+  it("keeps a global hybrid strategy migration pending until the forced embed succeeds", async () => {
+    const { strategy, pending, legacy, finalized } = globalMigrationKeys();
+    expect((await index("hybrid", "global")).indexedChunks).toBe(1);
+    expect(readMetadata("hybrid")[legacy]).toBe("done");
+    withDatabase("hybrid", false, (db) => setMetadata(db, { [strategy]: "1", [pending]: "true" }));
+
+    failEmbeddings = true;
+    expect((await index("hybrid", "global")).failedChunks).toBe(1);
+    expect(readMetadata("hybrid")).toMatchObject({
+      [strategy]: "1", [pending]: "true", [legacy]: "done", [finalized]: "true",
+    });
+
+    failEmbeddings = false;
+    expect(await index("hybrid", "global")).toMatchObject({ indexedChunks: 1, failedChunks: 0 });
+    const resumed = readMetadata("hybrid");
+    expect(resumed).toMatchObject({ [strategy]: "2", [legacy]: "done", [finalized]: "true" });
+    expect(resumed[pending]).toBeUndefined();
+  });
+});
