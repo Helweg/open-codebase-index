@@ -273,6 +273,44 @@ describe("FileWatcher", () => {
       );
     });
 
+    it("watches an opted-in directory when reading its opt-in removes the ignore rule during setup", async () => {
+      const gitignore = path.join(tempDir, ".gitignore");
+      const generated = path.join(tempDir, "generated");
+      const selectedPath = path.join(generated, "selected.ts");
+      fs.mkdirSync(generated);
+      fs.writeFileSync(gitignore, "generated\n");
+      const config = createTestConfig();
+      let selectionReads = 0;
+      Object.defineProperty(config.indexing, "includeIgnored", {
+        get: () => {
+          // Startup refreshes the tracker twice before capturing Chokidar's traversal inputs.
+          if (++selectionReads === 3) fs.rmSync(gitignore);
+          return ["generated/**"];
+        },
+      });
+      const changes: FileChange[] = [];
+      watcher = new FileWatcher(tempDir, config, "opencode", { backend: "chokidar" });
+      // Use polling so snapshot reconciliation cannot substitute for a missing subscription.
+      const previousUsePolling = process.env.CHOKIDAR_USEPOLLING;
+      const previousInterval = process.env.CHOKIDAR_INTERVAL;
+      process.env.CHOKIDAR_USEPOLLING = "true";
+      process.env.CHOKIDAR_INTERVAL = "100";
+      try {
+        watcher.start(async (batch) => { changes.push(...batch); });
+      } finally {
+        if (previousUsePolling === undefined) delete process.env.CHOKIDAR_USEPOLLING;
+        else process.env.CHOKIDAR_USEPOLLING = previousUsePolling;
+        if (previousInterval === undefined) delete process.env.CHOKIDAR_INTERVAL;
+        else process.env.CHOKIDAR_INTERVAL = previousInterval;
+      }
+      await watcher.waitUntilReady();
+
+      fs.writeFileSync(selectedPath, "export const selected = true;");
+      await vi.waitFor(() => {
+        expect(changes).toContainEqual({ path: selectedPath, type: "add" });
+      }, { timeout: 3000 });
+    });
+
     it("captures only matching include-pattern changes after watcher ready", async () => {
       const changes: FileChange[] = [];
       watcher = new FileWatcher(tempDir, createTestConfig({ include: ["**/*.ts"] }), "opencode");
