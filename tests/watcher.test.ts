@@ -292,12 +292,16 @@ describe("FileWatcher", () => {
       watcher = new FileWatcher(tempDir, config, "opencode", { backend: "chokidar" });
       // Use polling so snapshot reconciliation cannot substitute for a missing subscription.
       const previousUsePolling = process.env.CHOKIDAR_USEPOLLING;
+      const previousInterval = process.env.CHOKIDAR_INTERVAL;
       process.env.CHOKIDAR_USEPOLLING = "true";
+      process.env.CHOKIDAR_INTERVAL = "100";
       try {
         watcher.start(async (batch) => { changes.push(...batch); });
       } finally {
         if (previousUsePolling === undefined) delete process.env.CHOKIDAR_USEPOLLING;
         else process.env.CHOKIDAR_USEPOLLING = previousUsePolling;
+        if (previousInterval === undefined) delete process.env.CHOKIDAR_INTERVAL;
+        else process.env.CHOKIDAR_INTERVAL = previousInterval;
       }
       await watcher.waitUntilReady();
 
