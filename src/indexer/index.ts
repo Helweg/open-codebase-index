@@ -6113,17 +6113,35 @@ export class Indexer {
     return intersection / union;
   }
 
-  private getBranchPrefilterState(
+  private prepareRetrievalPrefilters(
     database: Database,
-    branchChunkIds: Set<string> | null,
+    filterByBranch: boolean,
+    options: Pick<SearchFilterOptions, "blameSince" | "blameUntil"> | undefined,
+    includeBranchSymbols = false,
   ): {
+    branchChunkIds: Set<string> | null;
+    branchSymbolIds: Set<string> | null;
+    temporalChunkIds: Set<string> | null;
     hasInitializedBranchCatalog: boolean;
     shouldPrefilterByBranch: boolean;
   } {
+    let branchChunkIds: Set<string> | null = null;
+    let branchSymbolIds: Set<string> | null = null;
+    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
+      const branchCatalogKeys = this.getBranchCatalogKeys();
+      branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
+      if (includeBranchSymbols) {
+        branchSymbolIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchSymbolIds(branchKey)));
+      }
+    }
+    const temporalChunkIds = this.getTemporalChunkIds(database, options);
     const hasInitializedBranchCatalog = branchChunkIds !== null
       && (database.getAllBranches().length > 0
         || database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== null);
     return {
+      branchChunkIds,
+      branchSymbolIds,
+      temporalChunkIds,
       hasInitializedBranchCatalog,
       shouldPrefilterByBranch: branchChunkIds !== null
         && (this.config.scope === "global" || hasInitializedBranchCatalog),
@@ -6362,16 +6380,8 @@ export class Indexer {
     const embeddingMs = performance.now() - embeddingStartTime;
 
     const prefilterStartTime = performance.now();
-    let branchChunkIds: Set<string> | null = null;
-    let branchSymbolIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
-      const branchCatalogKeys = this.getBranchCatalogKeys();
-      branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
-      branchSymbolIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchSymbolIds(branchKey)));
-    }
-    const temporalChunkIds = this.getTemporalChunkIds(database, options);
-    const { hasInitializedBranchCatalog, shouldPrefilterByBranch } =
-      this.getBranchPrefilterState(database, branchChunkIds);
+    const { branchChunkIds, branchSymbolIds, temporalChunkIds, hasInitializedBranchCatalog, shouldPrefilterByBranch } =
+      this.prepareRetrievalPrefilters(database, filterByBranch, options, /* includeBranchSymbols */ true);
     const prefilterMs = performance.now() - prefilterStartTime;
 
     const vectorStartTime = performance.now();
@@ -7462,15 +7472,8 @@ export class Indexer {
     this.logger.recordEmbeddingApiCall(tokensUsed);
 
     const prefilterStartTime = performance.now();
-    let branchChunkIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
-      branchChunkIds = new Set(
-        this.getBranchCatalogKeys().flatMap((branchKey) => database.getBranchChunkIds(branchKey))
-      );
-    }
-    const temporalChunkIds = this.getTemporalChunkIds(database, options);
-    const { hasInitializedBranchCatalog, shouldPrefilterByBranch } =
-      this.getBranchPrefilterState(database, branchChunkIds);
+    const { branchChunkIds, temporalChunkIds, hasInitializedBranchCatalog, shouldPrefilterByBranch } =
+      this.prepareRetrievalPrefilters(database, filterByBranch, options);
     const prefilterMs = performance.now() - prefilterStartTime;
 
     const vectorStartTime = performance.now();
