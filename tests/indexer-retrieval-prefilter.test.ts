@@ -1,4 +1,3 @@
-import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -100,7 +99,9 @@ describe.each(["search", "findSimilar"] as const)("Indexer.%s branch/date prefil
   }
 
   it("retains the eligible hit when higher-ranked hits miss either constraint", async () => {
-    execFileSync("git", ["init", "--initial-branch=active", projectRoot], { stdio: "ignore" });
+    const gitDir = path.join(projectRoot, ".git");
+    fs.mkdirSync(gitDir);
+    fs.writeFileSync(path.join(gitDir, "HEAD"), "ref: refs/heads/active\n");
     // Both lanes rank stale first, then foreign, then eligible. Keep document lengths equal for BM25.
     const stale = Array.from({ length: 5 }, (_, i) => ({
       filePath: `stale-${i}.ts`, branch: "active", committedAt: staleTimestamp,
