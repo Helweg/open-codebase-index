@@ -1,7 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import * as fs from "node:fs";
+import { EventEmitter } from "node:events";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { parseConfig } from "../src/config/schema.js";
 import { FileWatcher, type FileChange, type FileChangeType } from "../src/watcher/file-watcher.js";
@@ -77,6 +80,68 @@ describe("native FileWatcher", () => {
     changes.length = 0;
     fs.rmSync(filePath);
     await waitForChange(changes, filePath, "unlink");
+  });
+
+  it("stays idle for protected and newly ignored paths but reconciles a selected descendant", async () => {
+    const indexPath = path.join(projectRoot, "runtime-cache");
+    const heartbeat = path.join(indexPath, "worker-lease", "heartbeat.test.json");
+    const sibling = path.join(projectRoot, "generated", "other", "sibling.ts");
+    const selected = path.join(projectRoot, "generated", "selected", "index.ts");
+    for (const filePath of [heartbeat, sibling, selected]) {
+      fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    }
+
+    const watchHandle: fs.FSWatcher = Object.assign(new EventEmitter(), {
+      close: vi.fn(),
+      ref: () => watchHandle,
+      unref: () => watchHandle,
+    });
+    const actualWatch = fs.watch;
+    const watchSpy = vi.spyOn(fs, "watch").mockImplementation((...args: [
+      root: fs.PathLike,
+      options?: fs.WatchOptions | BufferEncoding | fs.WatchListener<string> | null,
+      listener?: fs.WatchListener<string>,
+    ]) => {
+      const [root, options, listener] = args;
+      if (root === projectRoot && typeof options === "object" && options?.recursive && listener) {
+        watchHandle.on("change", listener);
+        return watchHandle;
+      }
+      return Reflect.apply(actualWatch, fs, args);
+    });
+    syncBuiltinESMExports();
+
+    try {
+      const handler = vi.fn(async (_changes: FileChange[]) => {});
+      const config = parseConfig({ include: ["**/*.ts"] });
+      config.indexing.includeIgnored = ["generated/selected/**"];
+      watcher = new FileWatcher(projectRoot, config, "codex", { backend: "native", indexPath });
+      watcher.start(handler);
+      await watcher.waitUntilReady();
+      expect(watcher.isBusy()).toBe(false);
+
+      // Change the ignore input after startup, without delivering a .gitignore notification.
+      fs.writeFileSync(path.join(projectRoot, ".gitignore"), "generated\n");
+      for (const filePath of [heartbeat, sibling]) {
+        fs.writeFileSync(filePath, "new content\n");
+        watchHandle.emit("change", "rename", path.relative(projectRoot, filePath));
+        expect(watcher.isBusy()).toBe(false);
+        await delay(150);
+        expect(watcher.isBusy()).toBe(false);
+        expect(handler).not.toHaveBeenCalled();
+      }
+
+      fs.writeFileSync(selected, "export const selected = true;\n");
+      watchHandle.emit("change", "rename", path.relative(projectRoot, selected));
+      expect(watcher.isBusy()).toBe(true);
+      await vi.waitFor(() => {
+        expect(handler).toHaveBeenCalledExactlyOnceWith([{ path: selected, type: "add" }]);
+        expect(watcher?.isBusy()).toBe(false);
+      }, { timeout: EVENT_TIMEOUT_MS, interval: 25 });
+    } finally {
+      watchSpy.mockRestore();
+      syncBuiltinESMExports();
+    }
   });
 
   it("tracks hidden project configuration files outside source include patterns", async () => {
