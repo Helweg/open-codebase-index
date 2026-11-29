@@ -1258,7 +1258,14 @@ describe("include-excluded path indexing acceptance", () => {
       const observed: FileChange[] = [];
       const watcher = new FileWatcher(projectDir, config, "jcode", { backend: "native", configPath });
       watchers.push(watcher);
-      watcher.start(async (changes) => { observed.push(...changes); });
+      const previousUsePolling = process.env.CHOKIDAR_USEPOLLING;
+      process.env.CHOKIDAR_USEPOLLING = "false";
+      try {
+        watcher.start(async (changes) => { observed.push(...changes); });
+      } finally {
+        if (previousUsePolling === undefined) delete process.env.CHOKIDAR_USEPOLLING;
+        else process.env.CHOKIDAR_USEPOLLING = previousUsePolling;
+      }
       await watcher.waitUntilReady();
       expect(add).toHaveBeenCalledExactlyOnceWith([configPath]);
       const first = add.mock.instances[0]!;
