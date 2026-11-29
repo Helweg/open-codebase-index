@@ -280,12 +280,11 @@ describe("FileWatcher", () => {
       fs.mkdirSync(generated);
       fs.writeFileSync(gitignore, "generated\n");
       const config = createTestConfig();
-      let readByTracker = false;
+      let selectionReads = 0;
       Object.defineProperty(config.indexing, "includeIgnored", {
         get: () => {
-          // The startup tracker reads selection before the Chokidar subscription is assembled.
-          if (readByTracker) fs.rmSync(gitignore, { force: true });
-          readByTracker = true;
+          // Startup refreshes the tracker twice before capturing Chokidar's traversal inputs.
+          if (++selectionReads === 3) fs.rmSync(gitignore);
           return ["generated/**"];
         },
       });
