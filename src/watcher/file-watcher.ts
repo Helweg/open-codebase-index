@@ -644,10 +644,11 @@ export class FileWatcher {
 
       // Refresh once for new importers/dependencies before filtering buffered events.
       if (!recovery.configOnly) this.refreshLocalModuleConfigTracker(recovery.watcher);
-      const selected = this.getChokidarRecoveryPathFilter();
+      const selected = recovery.configOnly ? null : this.getChokidarRecoveryPathFilter();
       for (const [filePath, type] of recovery.liveChanges) {
-        if ((recovery.configOnly && this.isProjectConfigPath(filePath))
-          || (!recovery.configOnly && (recovery.previousPaths.has(filePath) || selected(filePath)))) {
+        if (selected
+          ? recovery.previousPaths.has(filePath) || selected(filePath)
+          : this.isProjectConfigPath(filePath)) {
           changes.set(filePath, type);
         }
       }
