@@ -185,7 +185,7 @@ export class FileWatcher {
     this.refreshLocalModuleConfigTracker();
     if (!usePolling && !previousRecovery) this.configPathStates = this.getConfigPathStates();
     // Capture filters at setup; the ignored callback still reads root and excludes when invoked.
-    const traversalInputs = this.getWatchTraversalInputs();
+    const traversalInputs = this.getWatchTraversalInputs("setup");
     const resolvedWatchTargets = watchTargets ?? this.getFullChokidarWatchTargets();
 
     const watcherOptions = {
@@ -786,7 +786,7 @@ export class FileWatcher {
           traversalPath,
           this.projectRoot,
           this.config.exclude,
-          ...this.getWatchTraversalInputs(),
+          ...this.getWatchTraversalInputs("event"),
         )
         && !this.localModuleConfigTracker.hasPathOrAncestor(filePath)) return;
     }
@@ -935,13 +935,13 @@ export class FileWatcher {
     this.scheduleFlush();
   }
 
-  private getWatchTraversalInputs() {
-    return [
-      createIgnoreFilter(this.projectRoot),
-      this.config.indexing?.includeIgnored ?? [],
-      createGitIgnoreFilter(this.projectRoot),
-      this.getPathFilterOptions(),
-    ] as const;
+  private getWatchTraversalInputs(phase: "setup" | "event") {
+    const ignoreFilter = createIgnoreFilter(this.projectRoot);
+    // Setup captures both filters before reading selection; event admission reads it between the filters.
+    let includeIgnored = phase === "event" ? this.config.indexing?.includeIgnored ?? [] : undefined;
+    const gitIgnoreFilter = createGitIgnoreFilter(this.projectRoot);
+    includeIgnored ??= this.config.indexing?.includeIgnored ?? [];
+    return [ignoreFilter, includeIgnored, gitIgnoreFilter, this.getPathFilterOptions()] as const;
   }
 
   private getPathFilterOptions(): PathFilterOptions {
