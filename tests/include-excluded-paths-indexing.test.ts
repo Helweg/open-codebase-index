@@ -1233,6 +1233,88 @@ describe("include-excluded path indexing acceptance", () => {
     expect(fs.statSync(configPath).isFile()).toBe(true);
   });
 
+  it.runIf(SUPPORTS_NATIVE_RECURSIVE_WATCH).each(["readable", "unreadable"] as const)(
+    "delivers a confirmed auxiliary config unlink when the source ignore file is %s",
+    async (ignoreState) => {
+      const config = structuralConfig({ includeExcluded: ["build-tools/**"] });
+      const sourcePath = path.join(projectDir, "build-tools", "ordinary.ts");
+      const ignorePath = path.join(projectDir, ".gitignore");
+      const configPath = path.join(indexRoot, "external-config.json");
+      writeSource(sourcePath, "auxiliaryUnlinkOriginalDefinition");
+      fs.writeFileSync(ignorePath, "ignored/\n");
+      fs.writeFileSync(configPath, "{}");
+
+      let denyIgnoreRead = false;
+      const readFileSync = fs.readFileSync;
+      vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
+        if (denyIgnoreRead && file === ignorePath) {
+          throw Object.assign(new Error("CONTROLLED project .gitignore EACCES"), { code: "EACCES" });
+        }
+        return readFileSync(file, options);
+      });
+      syncBuiltinESMExports();
+      const add = vi.spyOn(FSWatcher.prototype, "add");
+      // Keep the callback independent of indexing, which also reads .gitignore.
+      const observed: FileChange[] = [];
+      const watcher = new FileWatcher(projectDir, config, "jcode", { backend: "native", configPath });
+      watchers.push(watcher);
+      const previousUsePolling = process.env.CHOKIDAR_USEPOLLING;
+      process.env.CHOKIDAR_USEPOLLING = "false";
+      try {
+        watcher.start(async (changes) => { observed.push(...changes); });
+      } finally {
+        if (previousUsePolling === undefined) delete process.env.CHOKIDAR_USEPOLLING;
+        else process.env.CHOKIDAR_USEPOLLING = previousUsePolling;
+      }
+      await watcher.waitUntilReady();
+      expect(add).toHaveBeenCalledExactlyOnceWith([configPath]);
+      const first = add.mock.instances[0]!;
+      expect(first.options.usePolling).toBeFalsy();
+      const liveChange = vi.fn();
+      const liveUnlink = vi.fn();
+      first.on("change", liveChange);
+      first.on("unlink", liveUnlink);
+      fs.writeFileSync(configPath, '{"search":{"minScore":0}}');
+      await vi.waitFor(() => {
+        expect(liveChange.mock.calls.some(([filePath]) => filePath === configPath)).toBe(true);
+        expect(observed).toEqual([{ path: configPath, type: "change" }]);
+        expect(watcher.isBusy()).toBe(false);
+      }, { timeout: WATCH_TIMEOUT_MS, interval: 50 });
+      observed.length = 0;
+      add.mockClear();
+
+      // Remove it before cutover, with no event-loop turn for the old watcher to emit unlink.
+      fs.rmSync(configPath);
+      first.emit("error", Object.assign(new Error("CONTROLLED EMFILE injection"), { code: "EMFILE" }));
+      expect(add).toHaveBeenCalledExactlyOnceWith([configPath]);
+      const replacement = add.mock.instances[0]!;
+      expect(replacement).not.toBe(first);
+      expect(replacement.options.usePolling).toBe(true);
+      expect(fs.existsSync(configPath)).toBe(false);
+      replacement.on("unlink", liveUnlink);
+      let ready = false;
+      replacement.prependOnceListener("ready", () => {
+        denyIgnoreRead = ignoreState === "unreadable";
+        ready = true;
+      });
+      await vi.waitFor(() => {
+        expect(ready).toBe(true);
+        expect(watcher.isBusy()).toBe(false);
+      }, { timeout: WATCH_TIMEOUT_MS, interval: 50 });
+      const catchUp = observed.splice(0);
+      denyIgnoreRead = false;
+
+      writeSource(sourcePath, "auxiliaryUnlinkUpdatedDefinition");
+      await vi.waitFor(() => {
+        expect(observed).toEqual([{ path: sourcePath, type: "change" }]);
+        expect(watcher.isBusy()).toBe(false);
+      }, { timeout: WATCH_TIMEOUT_MS, interval: 50 });
+      expect(add).toHaveBeenCalledExactlyOnceWith([configPath]);
+      expect(liveUnlink).not.toHaveBeenCalled();
+      expect(catchUp).toEqual([{ path: configPath, type: "unlink" }]);
+    },
+  );
+
   it.runIf(SUPPORTS_NATIVE_RECURSIVE_WATCH)(
     "preserves an unreadable auxiliary config while native source delivery stays live",
     async () => {
