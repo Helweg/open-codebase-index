@@ -387,6 +387,26 @@ describe("selected local module config dependencies", () => {
       await indexer.index();
       expect(await resolvedTargetPath(indexer, projectRoot)).toBe(path.join("src", "one.ts"));
 
+      let injectDirectoryInvalidation!: (directoryPath: string) => void;
+      const actualWatch = fs.watch;
+      vi.spyOn(fs, "watch").mockImplementation(function (this: unknown, ...args) {
+        const options = args[1];
+        const listener = args[2];
+        if (
+          path.resolve(String(args[0])) === projectRoot
+          && typeof options === "object" && options?.recursive
+          && typeof listener === "function"
+        ) {
+          // Model a coalesced directory-scope fs.watch callback, independent of the host's notifications.
+          injectDirectoryInvalidation = (directoryPath) => {
+            Reflect.apply(listener, undefined, ["rename", path.relative(projectRoot, directoryPath)]);
+          };
+          return Reflect.apply(actualWatch, this, [args[0], options, () => undefined]);
+        }
+        return Reflect.apply(actualWatch, this, args);
+      });
+      syncBuiltinESMExports();
+
       watcher.start(async (changes) => {
         observedChanges.push(...changes);
         const indexing = indexingTail.then(() => indexer.index());
@@ -398,16 +418,7 @@ describe("selected local module config dependencies", () => {
       await watcher.waitUntilReady();
       expectRequestedBackend(watcher, "native");
 
-      const internals = watcher as unknown as {
-        nativeSetupGeneration: number;
-        nativeWatcher: { stop(): Promise<void> } | null;
-        scheduleNativeReconciliation(generation: number, filePath: string | null): void;
-      };
-      await internals.nativeWatcher?.stop();
-      const injectDirectoryInvalidation = (directoryPath: string): void => {
-        // Model a coalesced directory-scope fs.watch callback without claiming the host emitted this shape.
-        internals.scheduleNativeReconciliation(internals.nativeSetupGeneration, directoryPath);
-      };
+      expect(injectDirectoryInvalidation).toBeTypeOf("function");
 
       fs.writeFileSync(appConfigPath, JSON.stringify({ extends: "../other/base", revision: 1 }));
       injectDirectoryInvalidation(path.dirname(appConfigPath));
