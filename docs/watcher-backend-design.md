@@ -15,8 +15,8 @@ The same fixture with Node's recursive `fs.watch` added no descriptors. Its noti
 The public `FileWatcher` contract remains unchanged:
 
 - `start(handler)` delivers debounced `FileChange[]` with `add`, `change`, or `unlink`.
-- `waitUntilReady()` resolves only once event coverage and the initial snapshot are coherent.
-- `stop()` prevents stale events and closes every underlying watcher.
+- `waitUntilReady()` resolves only once event coverage and the initial snapshot are coherent. If a native watcher fails, readiness waits for Chokidar replacement coverage. A pending wait for a stopped start rejects with `AbortError`.
+- `stop()` prevents stale events and awaits the stopped start's cleanup, including native fallback closes already in progress. A new start can begin before that cleanup finishes; the old start cannot publish a backend or deliver changes into it.
 - Include, exclude, gitignore, restricted-path, config-file, external-config, and linked-worktree behavior remains identical.
 - The MCP, OpenCode, Pi, Codex, Claude, and Jcode lifecycle paths continue to own one watcher and await its shutdown.
 
