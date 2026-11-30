@@ -9,10 +9,12 @@ import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
 import {
   configCache,
+  defaultProjectRoots,
   getIndexerCacheKey,
   getIndexerForProject,
   indexerCache,
 } from "../src/tools/operation-runtime.js";
+import { resetAutoIndexCoordinatorsForTests } from "../src/utils/auto-index.js";
 
 const host = "pi";
 const config = parseConfig({
@@ -21,21 +23,41 @@ const config = parseConfig({
 });
 
 let root: string;
+let previousDefaultRoot: string | undefined;
 let client: Client | undefined;
 let server: McpServer | undefined;
 
 beforeEach(() => {
+  previousDefaultRoot = defaultProjectRoots.get(host);
   root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-call-graph-path-mcp-")));
 });
 
 afterEach(async () => {
-  await client?.close();
-  await server?.close();
   const key = getIndexerCacheKey(root, host);
-  await indexerCache.get(key)?.close();
-  indexerCache.delete(key);
-  configCache.delete(key);
-  fs.rmSync(root, { recursive: true, force: true });
+  const cleanup = [
+    () => client?.close(),
+    () => server?.close(),
+    resetAutoIndexCoordinatorsForTests,
+    () => indexerCache.get(key)?.close(),
+    () => {
+      indexerCache.delete(key);
+      configCache.delete(key);
+      if (previousDefaultRoot === undefined) defaultProjectRoots.delete(host);
+      else defaultProjectRoots.set(host, previousDefaultRoot);
+    },
+    () => fs.rmSync(root, { recursive: true, force: true }),
+  ];
+  const failures: unknown[] = [];
+  for (const step of cleanup) {
+    try {
+      await step();
+    } catch (error) {
+      failures.push(error);
+    }
+  }
+  if (failures.length > 0) {
+    throw new AggregateError(failures, "Failed to clean up the MCP call-path fixture");
+  }
 });
 
 it("reports only resolved Go call paths when both endpoints resolve", async () => {
