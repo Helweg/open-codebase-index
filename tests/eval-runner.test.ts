@@ -1189,7 +1189,7 @@ describe("eval runner", () => {
       indexing: { mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false },
       search: { minScore: 0 },
     }));
-    const tsFile = "src/tools/token.ts";
+    const tsFile = "src/tools/token.fixture.ts";
     const phpFile = "src/tools/token.php";
     writeFileSync(path.join(tempDir, tsFile), "\nexport function parseToken() {\n  return 'ts';\n}\n");
     writeFileSync(path.join(tempDir, phpFile), "<?php\nfunction parsePhpToken() {\n  return 'php';\n}\n");
@@ -1205,8 +1205,17 @@ describe("eval runner", () => {
         filePath: tsFile, name: "parseToken", hit: true, liveHit: false,
       },
       {
+        args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: false },
+        filePath: tsFile, name: "parseToken", hit: false, liveHit: true,
+      },
+      {
+        args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: true },
+        filePath: tsFile, name: "parseToken", hit: true, relaxedFields: ["fileType"], liveRelaxedFields: [],
+      },
+      {
         args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
         filePath: tsFile, name: "parseToken", hit: true,
+        relaxedFields: ["directory", "fileType"],
       },
     ];
     const query = "where is parseToken defined";
@@ -1229,19 +1238,19 @@ describe("eval runner", () => {
     const key = operationRuntime.getIndexerCacheKey(tempDir, "opencode");
     const location = ({ name, filePath, startLine, endLine }: {
       name?: string; filePath: string; startLine?: number; endLine?: number;
-    }) => ({ name, filePath: path.relative(tempDir, filePath), startLine, endLine });
+    }) => ({ name, filePath: path.relative(tempDir, filePath).replace(/\\/g, "/"), startLine, endLine });
 
     try {
-      for (const [index, { args, filePath, name, hit, liveHit = hit }] of cases.entries()) {
+      for (const [index, {
+        args, filePath, name, hit, liveHit = hit, relaxedFields = [], liveRelaxedFields = relaxedFields,
+      }] of cases.entries()) {
         const live = await resolveCodebaseContext(tempDir, "opencode", { query, ...args });
-        const expectedLocations = hit ? [{ name, filePath, startLine: 2, endLine: 4 }] : [];
+        const expectedLocation = { name, filePath, startLine: 2, endLine: 4 };
         expect(live.details?.route).toBe("definition");
-        expect(live.details?.results?.map(location) ?? []).toEqual(liveHit ? expectedLocations : []);
+        expect(live.details?.results?.map(location) ?? []).toEqual(liveHit ? [expectedLocation] : []);
         const successfulAttempt = live.details?.recovery?.attempts[live.details.recovery.successfulAttemptIndex ?? -1];
-        expect(successfulAttempt?.relaxedFields ?? []).toEqual(
-          args.allowUnscopedRecovery ? ["directory", "fileType"] : [],
-        );
-        expect(result.perQuery[index]?.results.map(location)).toEqual(expectedLocations);
+        expect(successfulAttempt?.relaxedFields ?? []).toEqual(liveRelaxedFields);
+        expect(result.perQuery[index]?.results.map(location)).toEqual(hit ? [expectedLocation] : []);
         expect(result.perQuery[index]).toMatchObject({
           resolvedRoute: "definition", routedQuery: args.symbol,
           hitAt1: hit, hitAt10: hit, outcomeMatched: true, recoveryMatched: true,

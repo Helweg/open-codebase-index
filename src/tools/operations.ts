@@ -68,7 +68,7 @@ import {
   safelyRecordToolEffectiveness,
   type IndexBusyResult,
 } from "./operation-runtime.js";
-import { isPathInCanonicalDirectory } from "../utils/canonical-path.js";
+import { isPathInCanonicalDirectory, matchesFinalFileExtension } from "../utils/canonical-path.js";
 import type { OperationControl } from "../utils/operation-control.js";
 import {
   raceWithOperationSignal,
@@ -182,7 +182,7 @@ export function isExactSymbolQuery(query: string): boolean {
 interface ExactSymbolScope {
   fileType?: string;
   directory?: string;
-  canonicalizeDirectory?: boolean;
+  useSearchPathFilters?: boolean;
 }
 
 function exactSymbolMatchesScope(
@@ -190,6 +190,10 @@ function exactSymbolMatchesScope(
   projectRoot: string,
   options: ExactSymbolScope,
 ): boolean {
+  if (options.useSearchPathFilters) {
+    return (!options.fileType || matchesFinalFileExtension(symbol.filePath, options.fileType))
+      && (!options.directory || isPathInCanonicalDirectory(symbol.filePath, options.directory, projectRoot));
+  }
   const normalizedPath = normalizeCallGraphPath(symbol.filePath);
   const fileType = trimOrUndefined(options.fileType)?.replace(/^\./, "").toLowerCase();
   if (fileType && !normalizedPath.toLowerCase().endsWith(`.${fileType}`)) {
@@ -198,9 +202,6 @@ function exactSymbolMatchesScope(
 
   const directory = trimOrUndefined(options.directory);
   if (!directory) return true;
-  if (options.canonicalizeDirectory) {
-    return isPathInCanonicalDirectory(symbol.filePath, directory, projectRoot);
-  }
   const normalizedDirectory = normalizeCallGraphPath(directory);
   const absoluteDirectory = isAbsoluteCallGraphPath(normalizedDirectory)
     ? normalizedDirectory
@@ -479,7 +480,7 @@ export async function implementationLookupForIndexer(
   options: NonNullable<Parameters<typeof implementationLookup>[3]> & {
     filterByBranch?: boolean;
     metadataOnly?: boolean;
-    canonicalizeDirectory?: boolean;
+    useSearchPathFilters?: boolean;
   } = {},
   control?: OperationControl,
 ): Promise<SearchResult[]> {

@@ -114,7 +114,12 @@ import {
   type FailedBatchWriter,
 } from "./failed-state-persistence.js";
 import { iterateOrderedFileBatches, type FileBatchLimits } from "./file-batches.js";
-import { canonicalizePathForComparison, isPathInCanonicalDirectory, isPathWithinRoot } from "../utils/canonical-path.js";
+import {
+  canonicalizePathForComparison,
+  isPathInCanonicalDirectory,
+  isPathWithinRoot,
+  matchesFinalFileExtension,
+} from "../utils/canonical-path.js";
 import {
   createProviderRequestSignal,
   isOperationInterruption,
@@ -1251,10 +1256,8 @@ function matchesHardSearchFilters(
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType) {
-    const ext = candidate.metadata.filePath.split(".").pop()?.toLowerCase();
-    const requestedExtension = options.fileType.trim().toLowerCase().replace(/^\./, "");
-    if (ext !== requestedExtension) return false;
+  if (options?.fileType && !matchesFinalFileExtension(candidate.metadata.filePath, options.fileType)) {
+    return false;
   }
 
   if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {

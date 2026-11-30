@@ -125,6 +125,11 @@ export function canonicalizePathForComparison(
   }
 }
 
+export function matchesFinalFileExtension(filePath: string, fileType: string): boolean {
+  const extension = filePath.split(".").pop()?.toLowerCase();
+  return extension === fileType.trim().toLowerCase().replace(/^\./, "");
+}
+
 export function isPathInCanonicalDirectory(filePath: string, directory: string, projectRoot: string): boolean {
   const candidate = canonicalizePathForComparison(path.resolve(projectRoot, filePath.replace(/\\/g, path.sep)));
   const root = canonicalizePathForComparison(path.resolve(projectRoot, directory.trim().replace(/\\/g, path.sep)));
