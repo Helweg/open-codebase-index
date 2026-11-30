@@ -404,7 +404,7 @@ export function formatCallGraphPathResult(result: CallGraphPathResult): string {
   if (failures.length > 0) return failures.join("\n\n");
 
   if (result.path.length === 0) {
-    return `No path found between "${result.from.name}" and "${result.to.name}". They may be in disconnected components, or the call graph index needs updating.`;
+    return `No path found between "${result.from.name}" and "${result.to.name}". No resolved chain was found in the branch call graph within the depth limit; this does not rule out a runtime path.`;
   }
 
   const formatted = result.path.map((hop, index) => {
