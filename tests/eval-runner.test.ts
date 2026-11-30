@@ -1903,6 +1903,41 @@ describe("eval runner", () => {
     expect(readFileSync(path.join(sweep.outputDir, "compare.json"), "utf-8")).toContain("\"runCount\"");
   });
 
+  it("partial sweep search override precedence", async () => {
+    const config = loadParsedConfig(tempDir);
+    const configPath = "eval-config.json";
+    writeFileSync(
+      path.join(tempDir, configPath),
+      JSON.stringify({
+        ...config,
+        search: { ...config.search, rrfK: 60, hybridWeight: 0.3, rerankTopN: 20 },
+      }),
+    );
+
+    const sweep = await runSweep(
+      {
+        projectRoot: tempDir,
+        configPath,
+        datasetPath: "benchmarks/golden/small.json",
+        outputRoot: "benchmarks/results",
+        ciMode: false,
+        reindex: false,
+        searchOverrides: { rrfK: 45, hybridWeight: 0.9 },
+      },
+      { hybridWeight: [0.4, 0.6] },
+    );
+
+    const report = JSON.parse(
+      readFileSync(path.join(sweep.outputDir, "compare.json"), "utf-8"),
+    ) as typeof sweep.aggregate;
+    expect(report.runs.map(({ searchConfig }) => [
+      searchConfig.rrfK, searchConfig.hybridWeight, searchConfig.rerankTopN,
+    ])).toEqual([
+      [45, 0.4, 20],
+      [45, 0.6, 20],
+    ]);
+  });
+
   it("enables branch filtering only when expected.branch is provided", async () => {
     writeFileSync(
       path.join(tempDir, "benchmarks", "golden", "small.json"),
