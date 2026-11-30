@@ -4298,7 +4298,7 @@ main() {
         expect(path).toEqual([]);
       });
 
-      it("uses name fallback only for unresolved edges", async () => {
+      it("does not infer an intermediate hop from an unresolved edge with a unique name match", async () => {
         writeGitBranchHead("main");
         const db = openIndexerDb();
 
@@ -4328,7 +4328,7 @@ main() {
         ]);
 
         const path = await callPath("sym_entry", "sym_exit", 10);
-        expect(path.map((item) => item.symbolId)).toEqual(["sym_entry", "sym_mid", "sym_exit"]);
+        expect(path).toEqual([]);
       });
 
       it("respects branch catalog filtering", async () => {
