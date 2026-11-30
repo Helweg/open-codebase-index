@@ -54,7 +54,7 @@ Representative dataset version `2.3.0` explicitly opts its existing filter-recov
 
 Context-mode evaluation treats the packed context operation's selected evidence as authoritative. An explicit `args.symbol` uses live `codebase_context` exact matching on the evaluation index: spelling is case-sensitive except for PHP and Apex, and a miss stays on the definition route without conceptual fallback.
 
-Directory and file-type filters are strict unless the request opts into recovery. Recovery never relaxes the branch constraint: `expected.branch` must match the current branch and opts into existing eval branch filtering; omitting it leaves retained branch catalogs eligible.
+Directory and file-type filters are strict unless the request opts into recovery; evaluation still resolves directory aliases canonically. Recovery never relaxes the branch constraint: `expected.branch` must match the current branch and opts into existing eval branch filtering; omitting it leaves retained branch catalogs eligible.
 
 Inferred symbols and ordinary search keep their existing retrieval paths. Context-mode evaluation does not wire caller-aware `discoverTests` and therefore does not measure the production tool's linked test-discovery lane.
 

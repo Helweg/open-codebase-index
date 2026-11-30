@@ -68,6 +68,7 @@ import {
   safelyRecordToolEffectiveness,
   type IndexBusyResult,
 } from "./operation-runtime.js";
+import { isPathInCanonicalDirectory } from "../utils/canonical-path.js";
 import type { OperationControl } from "../utils/operation-control.js";
 import {
   raceWithOperationSignal,
@@ -178,10 +179,16 @@ export function isExactSymbolQuery(query: string): boolean {
   return /^[A-Za-z_$][A-Za-z0-9_$]*$/u.test(query.trim());
 }
 
+interface ExactSymbolScope {
+  fileType?: string;
+  directory?: string;
+  canonicalizeDirectory?: boolean;
+}
+
 function exactSymbolMatchesScope(
   symbol: SymbolData,
   projectRoot: string,
-  options: { fileType?: string; directory?: string },
+  options: ExactSymbolScope,
 ): boolean {
   const normalizedPath = normalizeCallGraphPath(symbol.filePath);
   const fileType = trimOrUndefined(options.fileType)?.replace(/^\./, "").toLowerCase();
@@ -191,6 +198,9 @@ function exactSymbolMatchesScope(
 
   const directory = trimOrUndefined(options.directory);
   if (!directory) return true;
+  if (options.canonicalizeDirectory) {
+    return isPathInCanonicalDirectory(symbol.filePath, directory, projectRoot);
+  }
   const normalizedDirectory = normalizeCallGraphPath(directory);
   const absoluteDirectory = isAbsoluteCallGraphPath(normalizedDirectory)
     ? normalizedDirectory
@@ -202,7 +212,7 @@ function exactSymbolSearchResults(
   symbols: SymbolData[],
   projectRoot: string,
   query: string,
-  options: { limit?: number; fileType?: string; directory?: string; metadataOnly?: boolean },
+  options: ExactSymbolScope & { limit?: number; metadataOnly?: boolean },
   signal?: AbortSignal,
 ): SearchResult[] {
   const name = query.trim();
@@ -469,6 +479,7 @@ export async function implementationLookupForIndexer(
   options: NonNullable<Parameters<typeof implementationLookup>[3]> & {
     filterByBranch?: boolean;
     metadataOnly?: boolean;
+    canonicalizeDirectory?: boolean;
   } = {},
   control?: OperationControl,
 ): Promise<SearchResult[]> {

@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
+import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import * as os from "os";
 import * as path from "path";
 
@@ -10,6 +10,7 @@ import { loadParsedConfig } from "../src/eval/runner-config.js";
 import { Indexer } from "../src/indexer/index.js";
 import { resolveCodebaseContext } from "../src/tools/context.js";
 import * as operationRuntime from "../src/tools/operation-runtime.js";
+import { resetAutoIndexCoordinatorsForTests } from "../src/utils/auto-index.js";
 
 describe("eval runner", () => {
   let tempDir: string;
@@ -114,6 +115,7 @@ describe("eval runner", () => {
 
   afterEach(() => {
     fetchSpy.mockRestore();
+    vi.unstubAllEnvs();
     rmSync(tempDir, { recursive: true, force: true });
   });
 
@@ -1177,8 +1179,13 @@ describe("eval runner", () => {
   });
 
   it("matches live exact spelling and source locations for explicit context symbols", async () => {
+    const home = path.join(tempDir, "home");
+    mkdirSync(home);
+    vi.stubEnv("HOME", home);
+    vi.stubEnv("USERPROFILE", home);
     const configPath = ".opencode/codebase-index.json";
     writeFileSync(path.join(tempDir, configPath), JSON.stringify({
+      indexPath: path.join(tempDir, ".opencode", "index"),
       indexing: { mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false },
       search: { minScore: 0 },
     }));
@@ -1186,12 +1193,17 @@ describe("eval runner", () => {
     const phpFile = "src/tools/token.php";
     writeFileSync(path.join(tempDir, tsFile), "\nexport function parseToken() {\n  return 'ts';\n}\n");
     writeFileSync(path.join(tempDir, phpFile), "<?php\nfunction parsePhpToken() {\n  return 'php';\n}\n");
+    symlinkSync(path.join(tempDir, "src/tools"), path.join(tempDir, ".fixture-dir-alias"), "junction");
     const cases = [
       { args: { symbol: "ParseToken" }, filePath: tsFile, name: "parseToken", hit: false },
       { args: { symbol: "parseToken" }, filePath: tsFile, name: "parseToken", hit: true },
       { args: { symbol: "ParsePHPTOKEN" }, filePath: phpFile, name: "parsePhpToken", hit: true },
       { args: { symbol: "parseToken", directory: "src/indexer" }, filePath: tsFile, name: "parseToken", hit: false },
       { args: { symbol: "parseToken", fileType: "php" }, filePath: tsFile, name: "parseToken", hit: false },
+      {
+        args: { symbol: "parseToken", directory: ".fixture-dir-alias" },
+        filePath: tsFile, name: "parseToken", hit: true, liveHit: false,
+      },
       {
         args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
         filePath: tsFile, name: "parseToken", hit: true,
@@ -1216,15 +1228,15 @@ describe("eval runner", () => {
     });
     const key = operationRuntime.getIndexerCacheKey(tempDir, "opencode");
     const location = ({ name, filePath, startLine, endLine }: {
-      name?: string; filePath: string; startLine: number; endLine: number;
+      name?: string; filePath: string; startLine?: number; endLine?: number;
     }) => ({ name, filePath: path.relative(tempDir, filePath), startLine, endLine });
 
     try {
-      for (const [index, { args, filePath, name, hit }] of cases.entries()) {
+      for (const [index, { args, filePath, name, hit, liveHit = hit }] of cases.entries()) {
         const live = await resolveCodebaseContext(tempDir, "opencode", { query, ...args });
         const expectedLocations = hit ? [{ name, filePath, startLine: 2, endLine: 4 }] : [];
         expect(live.details?.route).toBe("definition");
-        expect(live.details?.results?.map(location) ?? []).toEqual(expectedLocations);
+        expect(live.details?.results?.map(location) ?? []).toEqual(liveHit ? expectedLocations : []);
         const successfulAttempt = live.details?.recovery?.attempts[live.details.recovery.successfulAttemptIndex ?? -1];
         expect(successfulAttempt?.relaxedFields ?? []).toEqual(
           args.allowUnscopedRecovery ? ["directory", "fileType"] : [],
@@ -1236,9 +1248,13 @@ describe("eval runner", () => {
         });
       }
     } finally {
-      await operationRuntime.indexerCache.get(key)?.close();
-      operationRuntime.indexerCache.delete(key);
-      operationRuntime.configCache.delete(key);
+      try {
+        await operationRuntime.indexerCache.get(key)?.close();
+      } finally {
+        operationRuntime.indexerCache.delete(key);
+        operationRuntime.configCache.delete(key);
+        await resetAutoIndexCoordinatorsForTests();
+      }
     }
   });
 
@@ -1248,11 +1264,24 @@ describe("eval runner", () => {
       indexing: { mode: "structural", watchFiles: false, autoIndex: false, autoGc: false },
       search: { minScore: 0 },
     }));
+    // Apply the same Git isolation to fixture commands and to Git called by eval.
+    for (const name of Object.keys(process.env)) {
+      if (/^GIT_/i.test(name)) vi.stubEnv(name, undefined);
+    }
+    vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+    vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
+    const hooksPath = path.join(tempDir, "empty-hooks");
+    mkdirSync(hooksPath);
     const git = (...args: string[]) => execFileSync("git", [
       "-c", "user.name=Eval Test", "-c", "user.email=eval@example.invalid",
-      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
-    ], { cwd: tempDir, stdio: "pipe" });
-    git("init", "-b", "active");
+      "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${hooksPath}`, ...args,
+    ], { cwd: tempDir, stdio: "pipe", encoding: "utf8" }).trim();
+    git("init", "--template=", "-b", "active");
+    const gitDir = path.join(tempDir, ".git");
+    expect(git("rev-parse", "--path-format=absolute", "--show-toplevel", "--absolute-git-dir", "--git-common-dir")
+      .split(/\r?\n/u).map((entry) => realpathSync(entry))).toEqual([
+      realpathSync(tempDir), realpathSync(gitDir), realpathSync(gitDir),
+    ]);
     git("add", "--", "src");
     git("commit", "-m", "Active source");
     git("switch", "-c", "retained");

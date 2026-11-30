@@ -114,7 +114,7 @@ import {
   type FailedBatchWriter,
 } from "./failed-state-persistence.js";
 import { iterateOrderedFileBatches, type FileBatchLimits } from "./file-batches.js";
-import { canonicalizePathForComparison, isPathWithinRoot } from "../utils/canonical-path.js";
+import { canonicalizePathForComparison, isPathInCanonicalDirectory, isPathWithinRoot } from "../utils/canonical-path.js";
 import {
   createProviderRequestSignal,
   isOperationInterruption,
@@ -1257,14 +1257,8 @@ function matchesHardSearchFilters(
     if (ext !== requestedExtension) return false;
   }
 
-  if (options?.directory) {
-    const candidatePath = canonicalizePathForComparison(
-      path.resolve(projectRoot, candidate.metadata.filePath.replace(/\\/g, path.sep)),
-    );
-    const directoryPath = canonicalizePathForComparison(
-      path.resolve(projectRoot, options.directory.trim().replace(/\\/g, path.sep)),
-    );
-    if (!isPathWithinRoot(candidatePath, directoryPath)) return false;
+  if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {
+    return false;
   }
 
   if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
