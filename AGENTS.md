@@ -51,7 +51,9 @@ src/
 ├── mcp-server.ts               # Thin MCP facade; re-exports createMcpServer
 ├── cli.ts                      # CLI facade for MCP, eval, and visualization commands
 ├── adapters/
-│   ├── opencode.ts             # OpenCode plugin composition and hooks
+│   ├── opencode.ts             # OpenCode v1 plugin entry and hooks
+│   ├── opencode-v2.ts          # OpenCode v2 plugin entry and hooks
+│   ├── opencode-session.ts     # Shared session setup, worker configuration, command loading, and tool catalog
 │   ├── opencode/               # OpenCode tool and PR-impact adapters
 │   ├── mcp/                    # MCP CLI, server, tools, prompts, and shared schemas
 │   ├── shared/                 # Shared pi-contract extension core and call-graph registrar
@@ -110,7 +112,7 @@ See `ARCHITECTURE.md` for data flow and design details.
 
 | Task | Primary location |
 |---|---|
-| Add or change an OpenCode integration | `src/adapters/opencode.ts`, `src/adapters/opencode/` |
+| Add or change an OpenCode integration | `src/adapters/opencode-session.ts` for shared setup and catalog; `src/adapters/opencode.ts` and `src/adapters/opencode-v2.ts` for host hooks; `src/adapters/opencode/` for tool and PR-impact adapters |
 | Add or change an MCP tool/prompt | `src/adapters/mcp/register-tools.ts`, `register-prompts.ts` |
 | Add or change a Pi integration | `src/adapters/pi/` |
 | Add or change an omp integration | `src/adapters/omp/`, `src/omp-extension.ts` |
