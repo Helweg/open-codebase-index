@@ -1213,6 +1213,10 @@ describe("eval runner", () => {
         filePath: tsFile, name: "parseToken", hit: true, relaxedFields: ["fileType"], liveRelaxedFields: [],
       },
       {
+        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: false },
+        filePath: tsFile, name: "parseToken", hit: false,
+      },
+      {
         args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
         filePath: tsFile, name: "parseToken", hit: true,
         relaxedFields: ["directory", "fileType"],
