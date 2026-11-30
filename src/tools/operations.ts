@@ -202,7 +202,7 @@ function exactSymbolSearchResults(
   symbols: SymbolData[],
   projectRoot: string,
   query: string,
-  options: { limit?: number; fileType?: string; directory?: string },
+  options: { limit?: number; fileType?: string; directory?: string; metadataOnly?: boolean },
   signal?: AbortSignal,
 ): SearchResult[] {
   const name = query.trim();
@@ -219,13 +219,15 @@ function exactSymbolSearchResults(
     .map((symbol) => {
       throwIfOperationAborted(signal);
       let content = "";
-      try {
-        content = readFileSync(symbol.filePath, "utf-8")
-          .split("\n")
-          .slice(symbol.startLine - 1, symbol.endLine)
-          .join("\n");
-      } catch {
-        // Keep canonical coordinates, but never substitute a marker for source bytes.
+      if (!options.metadataOnly) {
+        try {
+          content = readFileSync(symbol.filePath, "utf-8")
+            .split("\n")
+            .slice(symbol.startLine - 1, symbol.endLine)
+            .join("\n");
+        } catch {
+          // Keep canonical coordinates, but never substitute a marker for source bytes.
+        }
       }
       return {
         filePath: symbol.filePath,
@@ -464,13 +466,17 @@ export async function implementationLookupForIndexer(
   indexer: Indexer,
   projectRoot: string,
   query: string,
-  options: NonNullable<Parameters<typeof implementationLookup>[3]> = {},
+  options: NonNullable<Parameters<typeof implementationLookup>[3]> & {
+    filterByBranch?: boolean;
+    metadataOnly?: boolean;
+  } = {},
   control?: OperationControl,
 ): Promise<SearchResult[]> {
   await runOperationPhase(control, options.exactSymbol ? "resolving_symbol" : "embedding_query");
   if (options.exactSymbol) {
     const results = exactSymbolSearchResults(
       await indexer.getCallGraphSymbols({
+        filterByBranch: options.filterByBranch,
         signal: control?.signal,
         setPhase: control?.setPhase,
         heartbeat: control?.heartbeat,
@@ -486,6 +492,8 @@ export async function implementationLookupForIndexer(
   return indexer.search(query, options.limit, {
     fileType: options.fileType,
     directory: options.directory,
+    filterByBranch: options.filterByBranch,
+    metadataOnly: options.metadataOnly,
     definitionIntent: true,
     trace: options.trace,
     signal: control?.signal,

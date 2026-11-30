@@ -6113,6 +6113,10 @@ export class Indexer {
     return intersection / union;
   }
 
+  private shouldFilterRetrievalByBranch(filterByBranch: boolean): boolean {
+    return filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default");
+  }
+
   private prepareRetrievalPrefilters(
     database: Database,
     filterByBranch: boolean,
@@ -6127,7 +6131,7 @@ export class Indexer {
   } {
     let branchChunkIds: Set<string> | null = null;
     let branchSymbolIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
+    if (this.shouldFilterRetrievalByBranch(filterByBranch)) {
       const branchCatalogKeys = this.getBranchCatalogKeys();
       branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
       if (includeBranchSymbols) {
@@ -7753,14 +7757,18 @@ export class Indexer {
     return shortest.map((hop) => this.resolveFilePathRecord(hop));
   }
 
-  async getCallGraphSymbols(options: IndexOperationOptions = {}): Promise<SymbolData[]> {
+  async getCallGraphSymbols(options: IndexOperationOptions & { filterByBranch?: boolean } = {}): Promise<SymbolData[]> {
     throwIfOperationAborted(options.signal);
     const { database, readIssues } = await this.ensureInitialized();
     throwIfOperationAborted(options.signal);
     this.requireReadableComponents(readIssues, "database");
     const symbols = new Map<string, SymbolData>();
+    // Graph callers use the active catalog; eval can explicitly request its search branch policy.
+    const branchKeys = options.filterByBranch === undefined || this.shouldFilterRetrievalByBranch(options.filterByBranch)
+      ? this.getBranchCatalogKeys()
+      : database.getAllBranches();
 
-    for (const branchKey of this.getBranchCatalogKeys()) {
+    for (const branchKey of branchKeys) {
       throwIfOperationAborted(options.signal);
       for (const symbol of database.getSymbolsForBranch(branchKey)) {
         throwIfOperationAborted(options.signal);

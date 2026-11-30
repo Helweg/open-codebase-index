@@ -1,3 +1,4 @@
+import { execFileSync } from "node:child_process";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, writeFileSync } from "fs";
 import * as os from "os";
 import * as path from "path";
@@ -7,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { runEvaluation, runSweep } from "../src/eval/runner.js";
 import { loadParsedConfig } from "../src/eval/runner-config.js";
 import { Indexer } from "../src/indexer/index.js";
+import { resolveCodebaseContext } from "../src/tools/context.js";
 import * as operationRuntime from "../src/tools/operation-runtime.js";
 
 describe("eval runner", () => {
@@ -1172,6 +1174,127 @@ describe("eval runner", () => {
     }));
     expect(result.perQuery[2]?.outcomeMatched).toBe(true);
     expect(result.perQuery[2]?.recoveryMatched).toBe(true);
+  });
+
+  it("matches live exact spelling and source locations for explicit context symbols", async () => {
+    const configPath = ".opencode/codebase-index.json";
+    writeFileSync(path.join(tempDir, configPath), JSON.stringify({
+      indexing: { mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0 },
+    }));
+    const tsFile = "src/tools/token.ts";
+    const phpFile = "src/tools/token.php";
+    writeFileSync(path.join(tempDir, tsFile), "\nexport function parseToken() {\n  return 'ts';\n}\n");
+    writeFileSync(path.join(tempDir, phpFile), "<?php\nfunction parsePhpToken() {\n  return 'php';\n}\n");
+    const cases = [
+      { args: { symbol: "ParseToken" }, filePath: tsFile, name: "parseToken", hit: false },
+      { args: { symbol: "parseToken" }, filePath: tsFile, name: "parseToken", hit: true },
+      { args: { symbol: "ParsePHPTOKEN" }, filePath: phpFile, name: "parsePhpToken", hit: true },
+      { args: { symbol: "parseToken", directory: "src/indexer" }, filePath: tsFile, name: "parseToken", hit: false },
+      { args: { symbol: "parseToken", fileType: "php" }, filePath: tsFile, name: "parseToken", hit: false },
+      {
+        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
+        filePath: tsFile, name: "parseToken", hit: true,
+      },
+    ];
+    const query = "where is parseToken defined";
+    const datasetPath = "benchmarks/golden/exact-context.json";
+    writeFileSync(path.join(tempDir, datasetPath), JSON.stringify({
+      version: "2.3.0", name: "exact-context",
+      queries: cases.map(({ args, filePath, name, hit }, index) => ({
+        id: `exact-${index}`, query, queryType: "definition", retrievalMode: "context", args,
+        expected: {
+          filePath, symbol: name, expectedRoute: "definition",
+          expectedOutcome: hit ? "results" : "no-results",
+          recoveryExpectation: args.allowUnscopedRecovery ? "filter-relaxed" : "none",
+        },
+      })),
+    }));
+    const result = await runEvaluation({
+      projectRoot: tempDir, configPath, datasetPath, outputRoot: "benchmarks/results",
+      ciMode: false, reindex: false,
+    });
+    const key = operationRuntime.getIndexerCacheKey(tempDir, "opencode");
+    const location = ({ name, filePath, startLine, endLine }: {
+      name?: string; filePath: string; startLine: number; endLine: number;
+    }) => ({ name, filePath: path.relative(tempDir, filePath), startLine, endLine });
+
+    try {
+      for (const [index, { args, filePath, name, hit }] of cases.entries()) {
+        const live = await resolveCodebaseContext(tempDir, "opencode", { query, ...args });
+        const expectedLocations = hit ? [{ name, filePath, startLine: 2, endLine: 4 }] : [];
+        expect(live.details?.route).toBe("definition");
+        expect(live.details?.results?.map(location) ?? []).toEqual(expectedLocations);
+        const successfulAttempt = live.details?.recovery?.attempts[live.details.recovery.successfulAttemptIndex ?? -1];
+        expect(successfulAttempt?.relaxedFields ?? []).toEqual(
+          args.allowUnscopedRecovery ? ["directory", "fileType"] : [],
+        );
+        expect(result.perQuery[index]?.results.map(location)).toEqual(expectedLocations);
+        expect(result.perQuery[index]).toMatchObject({
+          resolvedRoute: "definition", routedQuery: args.symbol,
+          hitAt1: hit, hitAt10: hit, outcomeMatched: true, recoveryMatched: true,
+        });
+      }
+    } finally {
+      await operationRuntime.indexerCache.get(key)?.close();
+      operationRuntime.indexerCache.delete(key);
+      operationRuntime.configCache.delete(key);
+    }
+  });
+
+  it("keeps retained declarations eligible only when explicit context omits the branch constraint", async () => {
+    const configPath = ".opencode/codebase-index.json";
+    writeFileSync(path.join(tempDir, configPath), JSON.stringify({
+      indexing: { mode: "structural", watchFiles: false, autoIndex: false, autoGc: false },
+      search: { minScore: 0 },
+    }));
+    const git = (...args: string[]) => execFileSync("git", [
+      "-c", "user.name=Eval Test", "-c", "user.email=eval@example.invalid",
+      "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", ...args,
+    ], { cwd: tempDir, stdio: "pipe" });
+    git("init", "-b", "active");
+    git("add", "--", "src");
+    git("commit", "-m", "Active source");
+    git("switch", "-c", "retained");
+    const filePath = "src/tools/retained.ts";
+    writeFileSync(path.join(tempDir, filePath), "export function retainedToken() { return 'retained'; }\n");
+    git("add", "--", filePath);
+    git("commit", "-m", "Retained source");
+
+    const datasetPath = "benchmarks/golden/exact-branch.json";
+    const evalOptions = {
+      projectRoot: tempDir, configPath, datasetPath, outputRoot: "benchmarks/results",
+      ciMode: false, reindex: false,
+    };
+    const branchQuery = {
+      id: "unfiltered", query: "find retainedToken", queryType: "definition", retrievalMode: "context",
+      args: { symbol: "retainedToken" }, expected: { filePath, symbol: "retainedToken" },
+    };
+    const writeQueries = (queries: unknown[]) => writeFileSync(path.join(tempDir, datasetPath), JSON.stringify({
+      version: "2.3.0", name: "exact-branch", queries,
+    }));
+    writeQueries([branchQuery]);
+    const retained = await runEvaluation(evalOptions);
+    expect(retained.perQuery[0]?.hitAt1).toBe(true);
+    git("switch", "active");
+    writeQueries([
+      branchQuery,
+      { ...branchQuery, id: "filtered", expected: { ...branchQuery.expected, branch: "active" } },
+      {
+        ...branchQuery, id: "filtered-hit", args: { symbol: "rankHybridResults" },
+        expected: { filePath: "src/indexer/index.ts", symbol: "rankHybridResults", branch: "active" },
+      },
+    ]);
+    const active = await runEvaluation(evalOptions);
+    expect(active.perQuery[0]?.results).toContainEqual(expect.objectContaining({
+      filePath: path.join(tempDir, filePath), name: "retainedToken", startLine: 1, endLine: 1,
+    }));
+    expect(active.perQuery[0]?.hitAt1).toBe(true);
+    expect(active.perQuery[1]).toMatchObject({ resolvedRoute: "definition", results: [], hitAt10: false });
+    expect(active.perQuery[2]?.hitAt1).toBe(true);
+
+    writeQueries([{ ...branchQuery, expected: { ...branchQuery.expected, branch: "retained" } }]);
+    await expect(runEvaluation(evalOptions)).rejects.toThrow("expects branch 'retained', but current branch is 'active'");
   });
 
   it("keeps strict context misses empty when ordinary scoped search has evidence", async () => {
