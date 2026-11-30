@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { IndexerCacheKey } from "../src/tools/operation-runtime.js";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -15,6 +16,7 @@ import {
   indexerCache,
 } from "../src/tools/operation-runtime.js";
 import { resetAutoIndexCoordinatorsForTests } from "../src/utils/auto-index.js";
+import { resetBackgroundWorkersForTests } from "../src/utils/background-worker.js";
 
 const host = "pi";
 const config = parseConfig({
@@ -22,30 +24,39 @@ const config = parseConfig({
   include: ["**/*.go"],
 });
 
-let root: string;
+let rawRoot: string | undefined;
+let key: IndexerCacheKey | undefined;
 let previousDefaultRoot: string | undefined;
 let client: Client | undefined;
 let server: McpServer | undefined;
 
 beforeEach(() => {
+  rawRoot = undefined;
+  key = undefined;
+  client = undefined;
+  server = undefined;
   previousDefaultRoot = defaultProjectRoots.get(host);
-  root = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-call-graph-path-mcp-")));
 });
 
 afterEach(async () => {
-  const key = getIndexerCacheKey(root, host);
+  const fixtureKey = key;
   const cleanup = [
     () => client?.close(),
     () => server?.close(),
+    resetBackgroundWorkersForTests,
     resetAutoIndexCoordinatorsForTests,
-    () => indexerCache.get(key)?.close(),
+    () => fixtureKey === undefined ? undefined : indexerCache.get(fixtureKey)?.close(),
     () => {
-      indexerCache.delete(key);
-      configCache.delete(key);
+      if (fixtureKey !== undefined) {
+        indexerCache.delete(fixtureKey);
+        configCache.delete(fixtureKey);
+      }
       if (previousDefaultRoot === undefined) defaultProjectRoots.delete(host);
       else defaultProjectRoots.set(host, previousDefaultRoot);
     },
-    () => fs.rmSync(root, { recursive: true, force: true }),
+    () => {
+      if (rawRoot !== undefined) fs.rmSync(rawRoot, { recursive: true, force: true });
+    },
   ];
   const failures: unknown[] = [];
   for (const step of cleanup) {
@@ -61,6 +72,8 @@ afterEach(async () => {
 });
 
 it("reports only resolved Go call paths when both endpoints resolve", async () => {
+  rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-call-graph-path-mcp-"));
+  const root = fs.realpathSync(rawRoot);
   fs.writeFileSync(path.join(root, "caller.go"), `package worker
 
 func Run(Shadowed func()) {
@@ -73,6 +86,7 @@ func RunDirect() {
 `);
   fs.writeFileSync(path.join(root, "target.go"), "package worker\n\nfunc Shadowed() {}\n");
 
+  key = getIndexerCacheKey(root, host);
   server = createMcpServer(root, config, host);
   client = new Client({ name: "call-graph-path-test", version: "1.0.0" });
   const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
