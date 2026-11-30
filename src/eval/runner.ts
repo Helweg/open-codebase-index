@@ -516,6 +516,7 @@ export async function runSweep(
           const run = await runEvaluation({
             ...options,
             searchOverrides: {
+              ...options.searchOverrides,
               ...(fusion !== undefined ? { fusionStrategy: fusion } : {}),
               ...(hybridWeight !== undefined ? { hybridWeight } : {}),
               ...(rrfK !== undefined ? { rrfK } : {}),

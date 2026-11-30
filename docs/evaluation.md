@@ -379,6 +379,10 @@ npm run eval -- \
   --sweepRerankTopN 10,20
 ```
 
+For each search setting, the per-run swept value takes precedence over a fixed
+override. Settings with neither a swept value nor a fixed override inherit the
+parsed config.
+
 The harness emits an aggregate `compare.json` containing all runs and best configurations.
 
 ## Golden dataset schema
