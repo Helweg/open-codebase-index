@@ -1271,6 +1271,35 @@ describe("eval runner", () => {
     }
   });
 
+  it.skipIf(process.platform === "win32")("keeps literal backslashes in a scoped eval project root", async () => {
+    const projectRoot = path.join(tempDir, "literal\\project");
+    const filePath = path.join(projectRoot, "src", "token.ts");
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, "export function parseToken() { return 'token'; }\n");
+    writeFileSync(path.join(projectRoot, "eval-config.json"), JSON.stringify({
+      indexing: { mode: "structural", watchFiles: false, requireProjectMarker: false },
+      search: { minScore: 0 },
+    }));
+    writeFileSync(path.join(projectRoot, "golden.json"), JSON.stringify({
+      version: "2.3.0", name: "literal-backslash-root",
+      queries: [{
+        id: "scoped-token", query: "find parseToken", queryType: "definition", retrievalMode: "context",
+        args: { symbol: "parseToken", directory: "src", fileType: "ts", allowUnscopedRecovery: false },
+        expected: {
+          filePath: "src/token.ts", symbol: "parseToken", expectedRoute: "definition",
+          expectedOutcome: "results", recoveryExpectation: "none",
+        },
+      }],
+    }));
+    const { perQuery: [result] } = await runEvaluation({
+      projectRoot, configPath: "eval-config.json", datasetPath: "golden.json",
+      outputRoot: "results", ciMode: false, reindex: false,
+    });
+    expect(result).toMatchObject({ resolvedRoute: "definition", outcomeMatched: true, recoveryMatched: true });
+    expect(result?.results.map(({ name, filePath, startLine, endLine }) => ({ name, filePath, startLine, endLine })))
+      .toEqual([{ name: "parseToken", filePath, startLine: 1, endLine: 1 }]);
+  });
+
   it("keeps retained declarations eligible only when explicit context omits the branch constraint", async () => {
     const configPath = ".opencode/codebase-index.json";
     writeFileSync(path.join(tempDir, configPath), JSON.stringify({
@@ -1282,6 +1311,7 @@ describe("eval runner", () => {
       if (/^GIT_/i.test(name)) vi.stubEnv(name, undefined);
     }
     vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+    vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
     vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
     const gitConfigHome = path.join(tempDir, "git-config-home");
     mkdirSync(gitConfigHome);

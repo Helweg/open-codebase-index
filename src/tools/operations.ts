@@ -182,7 +182,6 @@ export function isExactSymbolQuery(query: string): boolean {
 interface ExactSymbolScope {
   fileType?: string;
   directory?: string;
-  useSearchPathFilters?: boolean;
 }
 
 function exactSymbolMatchesScope(
@@ -190,10 +189,6 @@ function exactSymbolMatchesScope(
   projectRoot: string,
   options: ExactSymbolScope,
 ): boolean {
-  if (options.useSearchPathFilters) {
-    return (!options.fileType || matchesFinalFileExtension(symbol.filePath, options.fileType))
-      && (!options.directory || isPathInCanonicalDirectory(symbol.filePath, options.directory, projectRoot));
-  }
   const normalizedPath = normalizeCallGraphPath(symbol.filePath);
   const fileType = trimOrUndefined(options.fileType)?.replace(/^\./, "").toLowerCase();
   if (fileType && !normalizedPath.toLowerCase().endsWith(`.${fileType}`)) {
@@ -209,20 +204,16 @@ function exactSymbolMatchesScope(
   return normalizedPath === absoluteDirectory || normalizedPath.startsWith(`${absoluteDirectory}/`);
 }
 
+function matchesExactSymbolName(symbol: SymbolData, name: string): boolean {
+  return symbol.id === name || symbolNameMatches(symbol, name);
+}
+
 function exactSymbolSearchResults(
-  symbols: SymbolData[],
-  projectRoot: string,
-  query: string,
-  options: ExactSymbolScope & { limit?: number; metadataOnly?: boolean },
+  matching: SymbolData[],
+  options: { limit?: number; metadataOnly?: boolean },
   signal?: AbortSignal,
 ): SearchResult[] {
-  const name = query.trim();
   const limit = options.limit ?? 5;
-  throwIfOperationAborted(signal);
-  const matching = symbols.filter((symbol) => {
-    throwIfOperationAborted(signal);
-    return (symbol.id === name || symbolNameMatches(symbol, name)) && exactSymbolMatchesScope(symbol, projectRoot, options);
-  });
   throwIfOperationAborted(signal);
   return matching
     .sort((left, right) => left.filePath.localeCompare(right.filePath) || left.startLine - right.startLine)
@@ -486,18 +477,24 @@ export async function implementationLookupForIndexer(
 ): Promise<SearchResult[]> {
   await runOperationPhase(control, options.exactSymbol ? "resolving_symbol" : "embedding_query");
   if (options.exactSymbol) {
-    const results = exactSymbolSearchResults(
-      await indexer.getCallGraphSymbols({
-        filterByBranch: options.filterByBranch,
-        signal: control?.signal,
-        setPhase: control?.setPhase,
-        heartbeat: control?.heartbeat,
-      }),
-      projectRoot,
-      query,
-      options,
-      control?.signal,
-    );
+    const name = query.trim();
+    const symbols = await indexer.getCallGraphSymbols({
+      filterByBranch: options.filterByBranch,
+      // Eval search scopes stored paths before turning them into citations.
+      matchesStoredSymbol: options.useSearchPathFilters
+        ? (symbol, root) => matchesExactSymbolName(symbol, name)
+          && (!options.fileType || matchesFinalFileExtension(symbol.filePath, options.fileType))
+          && (!options.directory || isPathInCanonicalDirectory(symbol.filePath, options.directory, root))
+        : undefined,
+      signal: control?.signal,
+      setPhase: control?.setPhase,
+      heartbeat: control?.heartbeat,
+    });
+    const matching = options.useSearchPathFilters ? symbols : symbols.filter((symbol) => {
+      throwIfOperationAborted(control?.signal);
+      return matchesExactSymbolName(symbol, name) && exactSymbolMatchesScope(symbol, projectRoot, options);
+    });
+    const results = exactSymbolSearchResults(matching, options, control?.signal);
     throwIfOperationAborted(control?.signal);
     return results;
   }
