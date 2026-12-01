@@ -1283,6 +1283,9 @@ describe("eval runner", () => {
     }
     vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
     vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
+    const gitConfigHome = path.join(tempDir, "git-config-home");
+    mkdirSync(gitConfigHome);
+    vi.stubEnv("XDG_CONFIG_HOME", gitConfigHome);
     const hooksPath = path.join(tempDir, "empty-hooks");
     mkdirSync(hooksPath);
     const git = (...args: string[]) => execFileSync("git", [
