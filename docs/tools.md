@@ -326,7 +326,9 @@ JavaScript and TypeScript generator declarations and expressions are indexed as 
 
 ### `call_graph_path`
 
-Finds the shortest known call path between two named symbols.
+Finds the shortest chain of resolved calls in the branch call graph between two named symbols. Unresolved call sites are not traversed, even if their names match a single indexed symbol. No path found means the index did not confirm a chain within the depth limit, not that a runtime path is impossible.
+
+Use `call_graph` to inspect labeled unresolved call sites. The endpoint-pair route in `codebase_context` can also show an explicitly labeled unresolved direct-edge fallback.
 
 ### `code_communities`
 

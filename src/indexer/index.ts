@@ -7690,25 +7690,10 @@ export class Indexer {
         const current = queue[queueIndex++];
         if (current.depth >= maxDepth) continue;
 
-        const currentSymbol = symbolsById.get(current.symbolId);
-        if (!currentSymbol) continue;
         for (const edge of database.getCallees(current.symbolId, branchKey)) {
           throwIfOperationAborted(options.signal);
-          let nextSymbolId: string | undefined;
-
-          if (edge.toSymbolId && symbolsById.has(edge.toSymbolId)) {
-            nextSymbolId = edge.toSymbolId;
-          } else if (edge.toSymbolId === undefined) {
-            const caseInsensitive = CASE_INSENSITIVE_LANGUAGES.has(currentSymbol.language);
-            const matchingTargets = symbols.filter((candidate) => caseInsensitive
-              ? candidate.name.toLowerCase() === edge.targetName.toLowerCase()
-              : candidate.name === edge.targetName);
-            if (matchingTargets.length === 1) {
-              nextSymbolId = matchingTargets[0].id;
-            }
-          }
-
-          if (!nextSymbolId || visited.has(nextSymbolId)) continue;
+          const nextSymbolId = edge.toSymbolId;
+          if (!edge.isResolved || !nextSymbolId || !symbolsById.has(nextSymbolId) || visited.has(nextSymbolId)) continue;
           visited.add(nextSymbolId);
           parentBySymbolId.set(nextSymbolId, {
             parentId: current.symbolId,
