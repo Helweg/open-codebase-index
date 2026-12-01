@@ -187,6 +187,7 @@ export class FileWatcher {
     const start = this.currentStart;
     if (!start) return;
     let reportedStartupReady = false;
+    let pathsRegistered = false;
     this.retireChokidarReconciliation(true);
     // Backend cutover invalidates the old scan owner, but not its already-observed changes.
     const previousRecovery = this.chokidarRecovery;
@@ -349,7 +350,16 @@ export class FileWatcher {
           } else if (reportedStartupReady) {
             start.readySignals += 1;
           }
-          this.createWatcher(resolvedWatchTargets, true, replacementReportsStartupReady, recoveryPaths);
+          try {
+            this.createWatcher(resolvedWatchTargets, true, replacementReportsStartupReady, recoveryPaths);
+          } catch (setupError) {
+            // Startup and auxiliary coverage keep their existing error paths.
+            if (!pathsRegistered || watchTargets !== undefined) throw setupError;
+            // The original close is already tracked; rollback owns only a published replacement.
+            if (this.watcher === watcher) this.watcher = null;
+            this.failStart(start, setupError);
+            console.error("[codebase-index] Failed to install polling file watcher:", setupError);
+          }
         } else {
           this.watcher = null;
         }
@@ -363,6 +373,7 @@ export class FileWatcher {
     watcher.on("change", (filePath) => this.handleChange(watcher, "change", filePath));
     watcher.on("unlink", (filePath) => this.handleChange(watcher, "unlink", filePath));
     watcher.add(resolvedWatchTargets);
+    pathsRegistered = true;
   }
 
   private getRealProjectRoot(): string {
@@ -777,15 +788,19 @@ export class FileWatcher {
         // Remove the failed task before cleanup snapshots its owner's remaining work.
         start.nativeTasks.delete(task);
         console.error("[codebase-index] Native watcher setup or fallback failed:", error);
-        if (this.currentStart !== start) return;
-        this.readinessFailure = { error };
-        if (start.readySignals > 0) {
-          start.readySignals = 0;
-          start.ready.reject(error);
-        }
-        this.rollbackStart(start);
+        this.failStart(start, error);
       },
     );
+  }
+
+  private failStart(start: WatcherStart, error: unknown): void {
+    if (this.currentStart !== start) return;
+    this.readinessFailure = { error };
+    if (start.readySignals > 0) {
+      start.readySignals = 0;
+      start.ready.reject(error);
+    }
+    this.rollbackStart(start);
   }
 
   private rollbackStart(start: WatcherStart): void {

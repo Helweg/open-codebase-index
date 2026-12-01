@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.
+- **Chokidar polling recovery**: Report full-source replacement setup failures through readiness, drain failed watchers on stop, and allow an independent restart.
 - **Explicit context evaluation**: Match live exact-symbol spelling and strict misses without changing evaluation branch scope or opt-in filter recovery.
 - **Auxiliary config watcher recovery**: Deliver confirmed external config deletions after switching to polling, even when the project's source ignore file is temporarily unreadable.
 - **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
