@@ -114,7 +114,12 @@ import {
   type FailedBatchWriter,
 } from "./failed-state-persistence.js";
 import { iterateOrderedFileBatches, type FileBatchLimits } from "./file-batches.js";
-import { canonicalizePathForComparison, isPathWithinRoot } from "../utils/canonical-path.js";
+import {
+  canonicalizePathForComparison,
+  isPathInCanonicalDirectory,
+  isPathWithinRoot,
+  matchesFinalFileExtension,
+} from "../utils/canonical-path.js";
 import {
   createProviderRequestSignal,
   isOperationInterruption,
@@ -1251,20 +1256,12 @@ function matchesHardSearchFilters(
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType) {
-    const ext = candidate.metadata.filePath.split(".").pop()?.toLowerCase();
-    const requestedExtension = options.fileType.trim().toLowerCase().replace(/^\./, "");
-    if (ext !== requestedExtension) return false;
+  if (options?.fileType && !matchesFinalFileExtension(candidate.metadata.filePath, options.fileType)) {
+    return false;
   }
 
-  if (options?.directory) {
-    const candidatePath = canonicalizePathForComparison(
-      path.resolve(projectRoot, candidate.metadata.filePath.replace(/\\/g, path.sep)),
-    );
-    const directoryPath = canonicalizePathForComparison(
-      path.resolve(projectRoot, options.directory.trim().replace(/\\/g, path.sep)),
-    );
-    if (!isPathWithinRoot(candidatePath, directoryPath)) return false;
+  if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {
+    return false;
   }
 
   if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
@@ -6113,6 +6110,10 @@ export class Indexer {
     return intersection / union;
   }
 
+  private shouldFilterRetrievalByBranch(filterByBranch: boolean): boolean {
+    return filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default");
+  }
+
   private prepareRetrievalPrefilters(
     database: Database,
     filterByBranch: boolean,
@@ -6127,7 +6128,7 @@ export class Indexer {
   } {
     let branchChunkIds: Set<string> | null = null;
     let branchSymbolIds: Set<string> | null = null;
-    if (filterByBranch && (this.config.scope === "global" || this.currentBranch !== "default")) {
+    if (this.shouldFilterRetrievalByBranch(filterByBranch)) {
       const branchCatalogKeys = this.getBranchCatalogKeys();
       branchChunkIds = new Set(branchCatalogKeys.flatMap((branchKey) => database.getBranchChunkIds(branchKey)));
       if (includeBranchSymbols) {
@@ -7738,17 +7739,25 @@ export class Indexer {
     return shortest.map((hop) => this.resolveFilePathRecord(hop));
   }
 
-  async getCallGraphSymbols(options: IndexOperationOptions = {}): Promise<SymbolData[]> {
+  async getCallGraphSymbols(options: IndexOperationOptions & {
+    filterByBranch?: boolean;
+    matchesStoredSymbol?: (symbol: SymbolData, projectRoot: string) => boolean;
+  } = {}): Promise<SymbolData[]> {
     throwIfOperationAborted(options.signal);
     const { database, readIssues } = await this.ensureInitialized();
     throwIfOperationAborted(options.signal);
     this.requireReadableComponents(readIssues, "database");
     const symbols = new Map<string, SymbolData>();
+    // Graph callers use the active catalog; eval can explicitly request its search branch policy.
+    const branchKeys = options.filterByBranch === undefined || this.shouldFilterRetrievalByBranch(options.filterByBranch)
+      ? this.getBranchCatalogKeys()
+      : database.getAllBranches();
 
-    for (const branchKey of this.getBranchCatalogKeys()) {
+    for (const branchKey of branchKeys) {
       throwIfOperationAborted(options.signal);
       for (const symbol of database.getSymbolsForBranch(branchKey)) {
         throwIfOperationAborted(options.signal);
+        if (options.matchesStoredSymbol && !options.matchesStoredSymbol(symbol, this.projectRoot)) continue;
         symbols.set(symbol.id, this.resolveFilePathRecord(symbol));
       }
       await options.heartbeat?.();
