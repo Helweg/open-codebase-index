@@ -344,6 +344,53 @@ describe("native FileWatcher fallback ownership", () => {
     }
   });
 
+  it("reports replacement setup failure, closes the failed watcher and allows a restart", async () => {
+    const add = FSWatcher.prototype.add;
+    const setupError = new Error("injected replacement setup failure");
+    let auxiliaryClose: AuxiliaryCloseGate | undefined;
+    let failedClose: AuxiliaryCloseGate | undefined;
+    vi.spyOn(FSWatcher.prototype, "add").mockImplementation(function (this: FSWatcher, targets) {
+      if ([targets].flat().includes(projectRoot)) {
+        failedClose = gateAuxiliaryClose(this);
+        throw setupError;
+      }
+      return add.call(this, targets);
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const oldHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
+    const newHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
+    try {
+      watcher.start(oldHandler);
+      const auxiliary = vi.mocked(FSWatcher.prototype.add).mock.contexts[0] as FSWatcher;
+      auxiliaryClose = gateAuxiliaryClose(auxiliary);
+      await waitForMilestone(watcher.waitUntilReady(), "initial native readiness");
+      nativeWatcherStates[0].onError?.(new Error("injected native failure"));
+      await waitForMilestone(auxiliaryClose.entered, "fallback to reach the auxiliary close");
+      const readiness = watcher.waitUntilReady();
+      auxiliaryClose.release();
+      await expect(waitForMilestone(readiness, "failed replacement readiness")).rejects.toBe(setupError);
+      expect(watcher.isRunning()).toBe(false);
+      const replacementClose: AuxiliaryCloseGate | undefined = failedClose;
+      if (!replacementClose) throw new Error("Fallback did not attempt replacement setup");
+      await waitForMilestone(replacementClose.entered, "failed replacement shutdown");
+
+      watcher.start(newHandler);
+      await waitForMilestone(watcher.waitUntilReady(), "native readiness after failed fallback");
+      replacementClose.release();
+      await waitForMilestone(replacementClose.closed, "failed replacement close to finish");
+      const added = path.join(projectRoot, "retried.ts");
+      fs.writeFileSync(added, "export const retried = true;");
+      nativeWatcherStates[1].onChange(added);
+      await vi.waitFor(() => expect(newHandler.mock.calls).toEqual([[[{ type: "add", path: added }]]]), { timeout: 4000 });
+      expect(oldHandler).not.toHaveBeenCalled();
+    } finally {
+      auxiliaryClose?.release();
+      failedClose?.release();
+      // On a regression, stop() still closes the partially published replacement.
+      await drainFixture(auxiliaryClose?.closed, failedClose?.closed);
+    }
+  });
+
   it.each(["startup reconciliation", "runtime"] as const)(
     "waits for actual replacement coverage after native %s fails",
     async (phase) => {

@@ -773,12 +773,17 @@ export class FileWatcher {
     void task.then(
       () => { start.nativeTasks.delete(task); },
       (error: unknown) => {
+        // Remove the failed task before cleanup snapshots its owner's remaining work.
         start.nativeTasks.delete(task);
         console.error("[codebase-index] Native watcher setup or fallback failed:", error);
-        if (this.currentStart === start && start.readySignals > 0) {
+        if (this.currentStart !== start) return;
+        if (start.readySignals > 0) {
           start.readySignals = 0;
           start.ready.reject(error);
         }
+        void this.stop().catch((closeError: unknown) => {
+          console.error("[codebase-index] Failed to roll back native watcher fallback:", closeError);
+        });
       },
     );
   }
