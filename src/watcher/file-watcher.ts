@@ -104,6 +104,8 @@ export class FileWatcher {
   private debounceTimer: NodeJS.Timeout | null = null;
   private debounceMs = 1000;
   private currentStart: WatcherStart | null = null;
+  private readinessFailure: { error: unknown } | null = null;
+  private failedStartDrains = new Set<Promise<void>>();
   private pollingFallbackAttempted = false;
   private pendingClose: Promise<void> | null = null;
   private chokidarRecovery: ChokidarRecovery | null = null;
@@ -144,6 +146,7 @@ export class FileWatcher {
       readySignals: 1,
       nativeTasks: new Set(),
     };
+    this.readinessFailure = null;
     this.currentStart = start;
     this.pollingFallbackAttempted = false;
     try {
@@ -777,13 +780,20 @@ export class FileWatcher {
         start.nativeTasks.delete(task);
         console.error("[codebase-index] Native watcher setup or fallback failed:", error);
         if (this.currentStart !== start) return;
+        this.readinessFailure = { error };
         if (start.readySignals > 0) {
           start.readySignals = 0;
           start.ready.reject(error);
         }
-        void this.stop().catch((closeError: unknown) => {
-          console.error("[codebase-index] Failed to roll back native watcher fallback:", closeError);
-        });
+        const drain = this.stopStart(start);
+        this.failedStartDrains.add(drain);
+        void drain.then(
+          () => { this.failedStartDrains.delete(drain); },
+          (closeError: unknown) => {
+            this.failedStartDrains.delete(drain);
+            console.error("[codebase-index] Failed to roll back native watcher fallback:", closeError);
+          },
+        );
       },
     );
   }
@@ -1144,8 +1154,17 @@ export class FileWatcher {
   }
 
   async stop(): Promise<void> {
-    const start = this.currentStart;
-    if (!start) return;
+    this.readinessFailure = null;
+    const failedDrains = [...this.failedStartDrains];
+    try {
+      if (this.currentStart) await this.stopStart(this.currentStart);
+    } finally {
+      // Automatic rollback already reports cleanup errors; explicit stop must join it.
+      await Promise.allSettled(failedDrains);
+    }
+  }
+
+  private async stopStart(start: WatcherStart): Promise<void> {
     this.currentStart = null;
     if (start.readySignals > 0) {
       start.ready.reject(watcherStopped());
@@ -1192,8 +1211,8 @@ export class FileWatcher {
 
   waitUntilReady(): Promise<void> {
     const start = this.currentStart;
-    if (!start) return Promise.resolve();
-    const wait = this.waitForStart(start);
+    if (!start && !this.readinessFailure) return Promise.resolve();
+    const wait = start ? this.waitForStart(start) : Promise.reject(this.readinessFailure?.error);
     // Shutdown may cancel a wait even if a direct caller has not attached a handler.
     void wait.catch(() => undefined);
     return wait;

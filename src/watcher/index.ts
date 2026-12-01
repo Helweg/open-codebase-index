@@ -94,6 +94,7 @@ export function createWatcherWithIndexer(
       return fileWatcher.isBusy() || (gitWatcher?.isBusy() ?? false);
     },
     async whenReady() {
+      if (stopped) return;
       await startup;
       // Later observers must also wait for any backend replacement in progress.
       await waitForFileWatcher();

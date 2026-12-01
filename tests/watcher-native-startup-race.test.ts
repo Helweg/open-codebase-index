@@ -8,6 +8,7 @@ import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promi
 import { parseConfig } from "../src/config/schema.js";
 import { FileSnapshotReconciler, type SnapshotInvalidation } from "../src/watcher/snapshot-reconciler.js";
 import { FileWatcher, type FileChange } from "../src/watcher/file-watcher.js";
+import { createWatcherWithIndexer } from "../src/watcher/index.js";
 
 interface FakeNativeWatcherState {
   onChange: (filePath: string | null) => void;
@@ -349,6 +350,7 @@ describe("native FileWatcher fallback ownership", () => {
     const setupError = new Error("injected replacement setup failure");
     let auxiliaryClose: AuxiliaryCloseGate | undefined;
     let failedClose: AuxiliaryCloseGate | undefined;
+    let stop: Promise<void> | undefined;
     vi.spyOn(FSWatcher.prototype, "add").mockImplementation(function (this: FSWatcher, targets) {
       if ([targets].flat().includes(projectRoot)) {
         failedClose = gateAuxiliaryClose(this);
@@ -373,11 +375,22 @@ describe("native FileWatcher fallback ownership", () => {
       const replacementClose: AuxiliaryCloseGate | undefined = failedClose;
       if (!replacementClose) throw new Error("Fallback did not attempt replacement setup");
       await waitForMilestone(replacementClose.entered, "failed replacement shutdown");
+      const lateReadiness = watcher.waitUntilReady().then(
+        () => "ready",
+        (error: unknown) => error,
+      );
+      expect.soft(await waitForMilestone(lateReadiness, "late readiness after retirement")).toBe(setupError);
+
+      stop = watcher.stop();
+      const stopSettled = stop.then(() => "stopped", () => "rejected");
+      expect.soft(await Promise.race([stopSettled, nextTurn("pending")])).toBe("pending");
+      await expect(watcher.waitUntilReady()).resolves.toBeUndefined();
 
       watcher.start(newHandler);
       await waitForMilestone(watcher.waitUntilReady(), "native readiness after failed fallback");
       replacementClose.release();
       await waitForMilestone(replacementClose.closed, "failed replacement close to finish");
+      await waitForMilestone(stop, "explicit stop joining failed replacement cleanup");
       const added = path.join(projectRoot, "retried.ts");
       fs.writeFileSync(added, "export const retried = true;");
       nativeWatcherStates[1].onChange(added);
@@ -387,8 +400,43 @@ describe("native FileWatcher fallback ownership", () => {
       auxiliaryClose?.release();
       failedClose?.release();
       // On a regression, stop() still closes the partially published replacement.
-      await drainFixture(auxiliaryClose?.closed, failedClose?.closed);
+      await drainFixture(auxiliaryClose?.closed, failedClose?.closed, stop);
     }
+  });
+
+  it.each(["startup", "runtime"] as const)("reports a terminal %s fallback error to late combined readiness callers", async (phase) => {
+    const add = FSWatcher.prototype.add;
+    const setupError = new Error("injected replacement setup failure");
+    const failedClose = gate();
+    vi.spyOn(FSWatcher.prototype, "add").mockImplementation(function (this: FSWatcher, targets) {
+      if ([targets].flat().includes(projectRoot)) {
+        const close = this.close.bind(this);
+        vi.spyOn(this, "close").mockImplementation(async () => {
+          await close();
+          failedClose.release();
+        });
+        throw setupError;
+      }
+      return add.call(this, targets);
+    });
+    vi.spyOn(console, "error").mockImplementation(() => undefined);
+    const combined = createWatcherWithIndexer(
+      () => { throw new Error("Auto-index is disabled in this fixture"); },
+      projectRoot,
+      parseConfig({ include: ["**/*.ts"], indexing: { autoIndex: false } }),
+      "codex",
+      { configPath: path.join(fixtureRoot, "external-config.json") },
+    );
+    try {
+      if (phase === "runtime") await waitForMilestone(combined.whenReady(), "combined native readiness");
+      nativeWatcherStates[0].onError?.(new Error("injected native failure"));
+      await expect(waitForMilestone(combined.whenReady(), "combined replacement readiness")).rejects.toBe(setupError);
+      await waitForMilestone(failedClose.promise, "combined failed replacement close");
+      await expect(waitForMilestone(combined.whenReady(), "late combined readiness")).rejects.toBe(setupError);
+    } finally {
+      await waitForMilestone(combined.stop(), "combined fixture shutdown");
+    }
+    await expect(combined.whenReady()).resolves.toBeUndefined();
   });
 
   it.each(["startup reconciliation", "runtime"] as const)(
