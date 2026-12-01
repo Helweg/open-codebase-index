@@ -286,13 +286,15 @@ async function retrieveQuery(
         limit: 10,
         tokenBudget: DEFAULT_CONTEXT_PACK_TOKEN_BUDGET,
       }, {
-        lookup: (symbol, limit, scope) => indexer.search(symbol, limit, {
-          metadataOnly: true,
-          filterByBranch: !!query.expected.branch,
-          definitionIntent: true,
-          fileType: scope.fileType,
-          directory: scope.directory,
-        }),
+        lookup: (symbol, limit, scope, exactSymbol) =>
+          implementationLookupForIndexer(indexer, projectRoot, symbol, {
+            ...scope,
+            limit,
+            exactSymbol,
+            metadataOnly: true,
+            filterByBranch: !!query.expected.branch,
+            useSearchPathFilters: true,
+          }),
         search: (searchQuery, limit, scope, _trace, searchOptions) => indexer.search(searchQuery, limit, {
           metadataOnly: true,
           filterByBranch: !!query.expected.branch,
