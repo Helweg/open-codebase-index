@@ -137,6 +137,7 @@ export class FileWatcher {
   start(handler: ChangeHandler): void {
     if (this.currentStart) return;
 
+    this.refreshLocalModuleConfigTracker();
     const start: WatcherStart = {
       handler,
       ready: createWatcherReadiness(),
@@ -144,18 +145,25 @@ export class FileWatcher {
       nativeTasks: new Set(),
     };
     this.currentStart = start;
-    this.refreshLocalModuleConfigTracker();
     this.pollingFallbackAttempted = false;
-    if (this.shouldUseNativeWatcher()) {
-      if (this.hasExternalConfigWatchTarget()) {
-        start.readySignals = 2;
-        this.startExternalConfigWatcher();
+    try {
+      if (this.shouldUseNativeWatcher()) {
+        if (this.hasExternalConfigWatchTarget()) {
+          start.readySignals = 2;
+          this.startExternalConfigWatcher();
+        }
+        this.nativeStarting = true;
+        this.trackNativeTask(start, this.createNativeWatcher(start));
+      } else {
+        this.createWatcher();
       }
-      this.nativeStarting = true;
-      this.trackNativeTask(start, this.createNativeWatcher(start));
-      return;
+    } catch (error) {
+      // Synchronous setup can fail after publishing the start or an auxiliary watcher.
+      void this.stop().catch((closeError: unknown) => {
+        console.error("[codebase-index] Failed to roll back file watcher startup:", closeError);
+      });
+      throw error;
     }
-    this.createWatcher();
   }
 
   private resetReady(start: WatcherStart): void {

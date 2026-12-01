@@ -90,11 +90,34 @@ describe("native FileWatcher startup buffering", () => {
   });
 
   afterEach(async () => {
-    await watcher?.stop();
-    fs.rmSync(projectRoot, { recursive: true, force: true });
-    vi.unstubAllEnvs();
-    vi.restoreAllMocks();
-    nativeWatcherStates.length = 0;
+    resolveInitialize?.();
+    try {
+      if (watcher) await waitForMilestone(watcher.stop(), "startup buffering fixture shutdown");
+    } finally {
+      watcher = undefined;
+      nativeWatcherStates.length = 0;
+      vi.unstubAllEnvs();
+      vi.restoreAllMocks();
+      fs.rmSync(projectRoot, { recursive: true, force: true });
+    }
+  });
+
+  it("can retry a start after an unreadable .gitignore aborts dependency refresh", async () => {
+    const ignorePath = path.join(projectRoot, ".gitignore");
+    // On supported platforms a directory exists but cannot be read as an ignore file.
+    fs.mkdirSync(ignorePath);
+    watcher = new FileWatcher(projectRoot, parseConfig({ include: ["**/*.ts"] }), "codex");
+    const failedHandler = vi.fn();
+    expect(() => watcher?.start(failedHandler)).toThrow();
+    expect(watcher.isRunning()).toBe(false);
+
+    fs.rmdirSync(ignorePath);
+    const handler = vi.fn();
+    watcher.start(handler);
+    resolveInitialize?.();
+    await waitForMilestone(watcher.waitUntilReady(), "retried watcher readiness");
+    expect(watcher.isRunning()).toBe(true);
+    expect(failedHandler).not.toHaveBeenCalled();
   });
 
   it("buffers invalidations raised during snapshot initialization and reconciles only those entries", async () => {
@@ -115,7 +138,7 @@ describe("native FileWatcher startup buffering", () => {
     expect(reconciliationCalls).toHaveLength(0);
 
     resolveInitialize?.();
-    await watcher.waitUntilReady();
+    await waitForMilestone(watcher.waitUntilReady(), "buffered native readiness");
 
     expect(reconciliationCalls).toHaveLength(1);
     expect(reconciliationCalls[0]).toEqual([{ path: observedFile, forceChange: true }]);
@@ -131,7 +154,7 @@ describe("native FileWatcher startup buffering", () => {
     watcher.start(vi.fn());
 
     resolveInitialize?.();
-    await watcher.waitUntilReady();
+    await waitForMilestone(watcher.waitUntilReady(), "native readiness without buffered changes");
 
     expect(reconciliationCalls).toHaveLength(0);
   });
@@ -160,14 +183,13 @@ describe("native FileWatcher startup buffering", () => {
     pollingExternalWatcher.emit("ready");
 
     let readySettled = false;
-    const readyPromise = watcher.waitUntilReady().then(() => {
-      readySettled = true;
-    });
+    const readyPromise = watcher.waitUntilReady();
+    void readyPromise.then(() => { readySettled = true; }, () => undefined);
     await Promise.resolve();
     expect(readySettled).toBe(false);
 
     resolveInitialize?.();
-    await readyPromise;
+    await waitForMilestone(readyPromise, "native readiness after external config recovery");
     expect(readySettled).toBe(true);
   });
 
@@ -187,7 +209,7 @@ describe("native FileWatcher startup buffering", () => {
     nativeWatcher?.onChange(ignoredPath);
 
     resolveInitialize?.();
-    await watcher.waitUntilReady();
+    await waitForMilestone(watcher.waitUntilReady(), "native readiness with .gitignore invalidation");
 
     expect(reconciliationCalls).toHaveLength(1);
     expect(reconciliationCalls[0]).toEqual([{ path: null, forceChange: false }]);
@@ -221,7 +243,8 @@ describe("native FileWatcher fallback ownership", () => {
 
   function gateAuxiliaryClose(auxiliary: FSWatcher): AuxiliaryCloseGate {
     // This watcher was registered by the real add(), not a stubbed polling backend.
-    expect(auxiliary.options.usePolling).toBe(process.env.CHOKIDAR_USEPOLLING === "true");
+    const override = process.env.CHOKIDAR_USEPOLLING?.toLowerCase();
+    expect(auxiliary.options.usePolling).toBe(!!override && override !== "false" && override !== "0");
     const entered = gate();
     const closing = gate();
     const closed = Promise.withResolvers<void>();
