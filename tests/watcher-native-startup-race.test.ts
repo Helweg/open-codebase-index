@@ -272,11 +272,43 @@ describe("native FileWatcher fallback ownership", () => {
     }
   }
 
+  it("joins synchronous startup rollback without blocking a retry", async () => {
+    const add = FSWatcher.prototype.add;
+    const setupError = new Error("injected auxiliary setup failure");
+    let failedClose: AuxiliaryCloseGate | undefined;
+    let stop: Promise<void> | undefined;
+    vi.spyOn(FSWatcher.prototype, "add").mockImplementationOnce(function (this: FSWatcher, targets) {
+      add.call(this, targets);
+      failedClose = gateAuxiliaryClose(this);
+      throw setupError;
+    });
+    try {
+      expect(() => watcher.start(vi.fn())).toThrow(setupError);
+      expect(watcher.isRunning()).toBe(false);
+      const close: AuxiliaryCloseGate | undefined = failedClose;
+      if (!close) throw new Error("Startup did not register the auxiliary watcher");
+      await waitForMilestone(close.entered, "failed auxiliary startup rollback");
+      stop = watcher.stop();
+      const stopSettled = stop.then(() => "stopped", () => "rejected");
+      expect.soft(await Promise.race([stopSettled, nextTurn("pending")])).toBe("pending");
+      watcher.start(vi.fn());
+      await waitForMilestone(watcher.waitUntilReady(), "retry during startup rollback");
+      close.release();
+      await waitForMilestone(stop, "explicit stop joining startup rollback");
+      expect(watcher.isRunning()).toBe(true);
+    } finally {
+      failedClose?.release();
+      await drainFixture(failedClose?.closed, stop);
+    }
+  });
+
   it("cancels old readiness and drains the detached close without publishing into a restart", async () => {
     const add = vi.spyOn(FSWatcher.prototype, "add");
     const oldInitialization = gate();
     const oldInitializationFinished = gate();
     const newInitialization = gate();
+    const nativeStopEntered = gate();
+    const nativeStop = gate();
     const initialize = FileSnapshotReconciler.prototype.initialize;
     vi.spyOn(FileSnapshotReconciler.prototype, "initialize")
       .mockImplementationOnce(async () => {
@@ -300,7 +332,14 @@ describe("native FileWatcher fallback ownership", () => {
       const auxiliary = add.mock.contexts[0] as FSWatcher;
       close = gateAuxiliaryClose(auxiliary);
       const oldNative = nativeWatcherStates[0];
+      vi.spyOn(oldNative, "stop").mockImplementationOnce(async () => {
+        nativeStopEntered.release();
+        await nativeStop.promise;
+      });
       oldNative.onError?.(new Error("injected native startup failure"));
+      await waitForMilestone(nativeStopEntered.promise, "fallback to reach native teardown");
+      expect(await Promise.race([close.entered.then(() => "entered"), nextTurn("pending")])).toBe("pending");
+      nativeStop.release();
       await waitForMilestone(close.entered, "fallback to reach the auxiliary close");
       oldInitialization.release();
       await waitForMilestone(oldInitializationFinished.promise, "old native initialization to finish");
@@ -340,6 +379,7 @@ describe("native FileWatcher fallback ownership", () => {
     } finally {
       oldInitialization.release();
       newInitialization.release();
+      nativeStop.release();
       close?.release();
       await drainFixture(close?.closed, stop);
     }

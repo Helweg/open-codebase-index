@@ -162,9 +162,7 @@ export class FileWatcher {
       }
     } catch (error) {
       // Synchronous setup can fail after publishing the start or an auxiliary watcher.
-      void this.stop().catch((closeError: unknown) => {
-        console.error("[codebase-index] Failed to roll back file watcher startup:", closeError);
-      });
+      this.rollbackStart(start);
       throw error;
     }
   }
@@ -785,15 +783,19 @@ export class FileWatcher {
           start.readySignals = 0;
           start.ready.reject(error);
         }
-        const drain = this.stopStart(start);
-        this.failedStartDrains.add(drain);
-        void drain.then(
-          () => { this.failedStartDrains.delete(drain); },
-          (closeError: unknown) => {
-            this.failedStartDrains.delete(drain);
-            console.error("[codebase-index] Failed to roll back native watcher fallback:", closeError);
-          },
-        );
+        this.rollbackStart(start);
+      },
+    );
+  }
+
+  private rollbackStart(start: WatcherStart): void {
+    const drain = this.stopStart(start);
+    this.failedStartDrains.add(drain);
+    void drain.then(
+      () => { this.failedStartDrains.delete(drain); },
+      (error: unknown) => {
+        this.failedStartDrains.delete(drain);
+        console.error("[codebase-index] Failed to roll back file watcher start:", error);
       },
     );
   }
