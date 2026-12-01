@@ -654,7 +654,8 @@ describe("multiprocess indexing", () => {
     expect(await reader.getCallers("gamma")).toEqual([
       expect.objectContaining({ fromSymbolId: caller.id, toSymbolId: target.id, isResolved: true }),
     ]);
-    expect((await reader.findCallPath("beta", "gamma")).map((hop) => hop.symbolId)).toEqual([caller.id, target.id]);
+    expect((await reader.findCallPathBySymbolIds(caller.id, target.id)).map((hop) => hop.symbolId))
+      .toEqual([caller.id, target.id]);
   });
 
   it("keeps an unreadable BM25 artifact untouched under a live writer lease", async () => {

@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
 import {
@@ -31,6 +31,7 @@ let client: Client | undefined;
 let server: McpServer | undefined;
 
 beforeEach(() => {
+  vi.stubEnv("GIT_DIR", undefined);
   rawRoot = undefined;
   key = undefined;
   client = undefined;
@@ -39,6 +40,7 @@ beforeEach(() => {
 });
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   const fixtureKey = key;
   const cleanup = [
     () => client?.close(),

@@ -408,15 +408,6 @@ pub struct CallEdgeData {
 }
 
 #[napi(object)]
-pub struct PathHopData {
-    pub symbol_id: String,
-    pub symbol_name: String,
-    pub file_path: String,
-    pub line: u32,
-    pub call_type: String,
-}
-
-#[napi(object)]
 pub struct ReachabilityData {
     pub symbol_id: String,
     pub symbol_name: String,
