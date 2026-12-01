@@ -3,7 +3,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
-import { setImmediate as nextTurn } from "node:timers/promises";
+import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
 
 import { parseConfig } from "../src/config/schema.js";
 import { FileSnapshotReconciler, type SnapshotInvalidation } from "../src/watcher/snapshot-reconciler.js";
@@ -15,11 +15,31 @@ interface FakeNativeWatcherState {
   stop: () => Promise<void>;
 }
 
+interface AuxiliaryCloseGate {
+  entered: Promise<void>;
+  closed: Promise<void>;
+  release: () => void;
+}
+
 const nativeWatcherStates: FakeNativeWatcherState[] = [];
 
 function gate() {
   const { promise, resolve } = Promise.withResolvers<void>();
   return { promise, release: resolve };
+}
+
+async function waitForMilestone<T>(promise: Promise<T>, milestone: string): Promise<T> {
+  const timer = new AbortController();
+  try {
+    return await Promise.race([
+      promise,
+      delay(4000, undefined, { signal: timer.signal }).then(() => {
+        throw new Error(`Timed out waiting for ${milestone}`);
+      }),
+    ]);
+  } finally {
+    timer.abort();
+  }
 }
 
 vi.mock("../src/watcher/native-recursive-watcher.js", () => {
@@ -191,34 +211,54 @@ describe("native FileWatcher fallback ownership", () => {
   });
 
   afterEach(async () => {
-    await watcher.stop();
-    vi.restoreAllMocks();
-    fs.rmSync(fixtureRoot, { recursive: true, force: true });
+    try {
+      await waitForMilestone(watcher.stop(), "fixture shutdown");
+    } finally {
+      vi.restoreAllMocks();
+      fs.rmSync(fixtureRoot, { recursive: true, force: true });
+    }
   });
 
-  function gateAuxiliaryClose(auxiliary: FSWatcher) {
+  function gateAuxiliaryClose(auxiliary: FSWatcher): AuxiliaryCloseGate {
+    // This watcher was registered by the real add(), not a stubbed polling backend.
+    expect(auxiliary.options.usePolling).toBe(process.env.CHOKIDAR_USEPOLLING === "true");
     const entered = gate();
     const closing = gate();
-    const closed = gate();
+    const closed = Promise.withResolvers<void>();
+    void closed.promise.catch(() => undefined);
     const originalClose = auxiliary.close.bind(auxiliary);
     vi.spyOn(auxiliary, "close").mockImplementation(async () => {
       entered.release();
-      await closing.promise;
-      await originalClose();
-      closed.release();
+      try {
+        await closing.promise;
+        await originalClose();
+        closed.resolve();
+      } catch (error) {
+        closed.reject(error);
+        throw error;
+      }
     });
-    // This watcher was registered by the real add(), not a stubbed polling backend.
-    expect(auxiliary.options.usePolling).toBe(process.env.CHOKIDAR_USEPOLLING === "true");
     return { entered: entered.promise, closed: closed.promise, release: closing.release };
+  }
+
+  async function drainFixture(...tasks: (Promise<void> | undefined)[]): Promise<void> {
+    const results = await waitForMilestone(Promise.allSettled([watcher.stop(), ...tasks]), "gated fixture cleanup");
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
   }
 
   it("cancels old readiness and drains the detached close without publishing into a restart", async () => {
     const add = vi.spyOn(FSWatcher.prototype, "add");
     const oldInitialization = gate();
+    const oldInitializationFinished = gate();
     const newInitialization = gate();
     const initialize = FileSnapshotReconciler.prototype.initialize;
     vi.spyOn(FileSnapshotReconciler.prototype, "initialize")
-      .mockImplementationOnce(async function () { await oldInitialization.promise; })
+      .mockImplementationOnce(async () => {
+        await oldInitialization.promise;
+        oldInitializationFinished.release();
+      })
       .mockImplementationOnce(async function (this: FileSnapshotReconciler) {
         await newInitialization.promise;
         await initialize.call(this);
@@ -226,34 +266,39 @@ describe("native FileWatcher fallback ownership", () => {
 
     const oldHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
     const newHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
-    watcher.start(oldHandler);
-    const oldReady = watcher.waitUntilReady().then(() => "ready", (error: Error) => error.name);
-    // A deliberately ignored direct wait must not produce an unhandled rejection on stop.
-    void watcher.waitUntilReady();
-    const auxiliary = add.mock.contexts[0] as FSWatcher;
-    const close = gateAuxiliaryClose(auxiliary);
+    let close: AuxiliaryCloseGate | undefined;
     let stop: Promise<void> | undefined;
     try {
+      watcher.start(oldHandler);
+      const oldReady = watcher.waitUntilReady().then(() => "ready", (error: Error) => error.name);
+      // A deliberately ignored direct wait must not produce an unhandled rejection on stop.
+      void watcher.waitUntilReady();
+      const auxiliary = add.mock.contexts[0] as FSWatcher;
+      close = gateAuxiliaryClose(auxiliary);
       const oldNative = nativeWatcherStates[0];
       oldNative.onError?.(new Error("injected native startup failure"));
-      await close.entered;
+      await waitForMilestone(close.entered, "fallback to reach the auxiliary close");
+      oldInitialization.release();
+      await waitForMilestone(oldInitializationFinished.promise, "old native initialization to finish");
+      // Drain its continuation before invoking stop; only the detached close is still gated.
+      await nextTurn();
       let stopped = false;
-      stop = watcher.stop().then(() => { stopped = true; });
+      stop = watcher.stop();
+      const markStopped = (): void => { stopped = true; };
+      void stop.then(markStopped, markStopped);
       await nextTurn();
       expect(stopped).toBe(false);
       expect(await Promise.race([oldReady, nextTurn("pending")])).toBe("AbortError");
 
       watcher.start(newHandler);
       let newReady = false;
-      const ready = watcher.waitUntilReady().then(() => { newReady = true; });
+      const ready = watcher.waitUntilReady();
+      void ready.then(() => { newReady = true; }, () => undefined);
       auxiliary.emit("add", path.join(projectRoot, "stale-auxiliary.ts"));
       oldNative.onChange(path.join(projectRoot, "stale-native.ts"));
       close.release();
-      await close.closed;
-      await nextTurn();
-      expect(stopped).toBe(false);
-      oldInitialization.release();
-      await stop;
+      await waitForMilestone(close.closed, "detached auxiliary close to finish");
+      await waitForMilestone(stop, "old start to stop");
       await nextTurn();
       // A stale fallback that publishes after close can still be scanning here.
       expect(add.mock.calls.some(([targets]) => [targets].flat().includes(projectRoot))).toBe(false);
@@ -262,7 +307,7 @@ describe("native FileWatcher fallback ownership", () => {
       expect(newHandler).not.toHaveBeenCalled();
 
       newInitialization.release();
-      await ready;
+      await waitForMilestone(ready, "restarted native watcher to be ready");
       const added = path.join(projectRoot, "active.ts");
       fs.writeFileSync(added, "export const active = true;");
       nativeWatcherStates[1].onChange(added);
@@ -271,9 +316,8 @@ describe("native FileWatcher fallback ownership", () => {
     } finally {
       oldInitialization.release();
       newInitialization.release();
-      close.release();
-      await close.closed;
-      await stop;
+      close?.release();
+      await drainFixture(close?.closed, stop);
     }
   });
 
@@ -300,42 +344,45 @@ describe("native FileWatcher fallback ownership", () => {
       }
 
       const handler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
-      watcher.start(handler);
-      const auxiliary = add.mock.contexts[0] as FSWatcher;
-      const close = gateAuxiliaryClose(auxiliary);
+      let close: AuxiliaryCloseGate | undefined;
       const releaseReady = gate();
       const replacementReady = gate();
       const emit = FSWatcher.prototype.emit;
-      vi.spyOn(FSWatcher.prototype, "emit").mockImplementation(function (this: FSWatcher, event, ...args) {
-        if (event !== "ready" || this === auxiliary) return emit.call(this, event, ...args);
-        replacementReady.release();
-        void releaseReady.promise.then(() => { emit.call(this, event, ...args); });
-        return true;
-      });
-
       try {
+        watcher.start(handler);
+        const auxiliary = add.mock.contexts[0] as FSWatcher;
+        close = gateAuxiliaryClose(auxiliary);
+        vi.spyOn(FSWatcher.prototype, "emit").mockImplementation(function (this: FSWatcher, event, ...args) {
+          if (event !== "ready" || this === auxiliary) return emit.call(this, event, ...args);
+          replacementReady.release();
+          void releaseReady.promise.then(() => { emit.call(this, event, ...args); });
+          return true;
+        });
+
         const native = nativeWatcherStates[0];
         if (phase === "startup reconciliation") {
           native.onChange(path.join(projectRoot, "startup.ts"));
           initialized.release();
-          await reconcileEntered.promise;
+          await waitForMilestone(reconcileEntered.promise, "startup reconciliation to reach its fault gate");
           failReconcile.release();
         } else {
-          await watcher.waitUntilReady();
+          await waitForMilestone(watcher.waitUntilReady(), "native runtime coverage");
           native.onError?.(new Error("injected native runtime failure"));
         }
-        await close.entered;
+        await waitForMilestone(close.entered, "fallback to reach the auxiliary close");
         let ready = false;
-        const wait = watcher.waitUntilReady().then(() => { ready = true; });
+        const wait = watcher.waitUntilReady();
+        void wait.then(() => { ready = true; }, () => undefined);
         await nextTurn();
         expect(ready).toBe(false);
 
         close.release();
-        await replacementReady.promise;
+        await waitForMilestone(close.closed, "auxiliary close before replacement");
+        await waitForMilestone(replacementReady.promise, "replacement to report coverage");
         await nextTurn();
         expect(ready).toBe(false);
         releaseReady.release();
-        await wait;
+        await waitForMilestone(wait, "public replacement readiness");
 
         const added = path.join(projectRoot, "replacement.ts");
         fs.writeFileSync(added, "export const replacement = true;");
@@ -343,9 +390,9 @@ describe("native FileWatcher fallback ownership", () => {
       } finally {
         initialized.release();
         failReconcile.release();
-        close.release();
+        close?.release();
         releaseReady.release();
-        await close.closed;
+        await drainFixture(close?.closed);
       }
     },
   );
