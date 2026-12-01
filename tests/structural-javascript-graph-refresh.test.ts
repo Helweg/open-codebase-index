@@ -3,7 +3,7 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
@@ -81,6 +81,15 @@ describe("project structural JS/TS graph refresh", () => {
     }
   }
 
+  async function pathSymbolIds(fromId: string, toId: string): Promise<string[]> {
+    const reader = new Indexer(project, config, "jcode", { indexPath: indexRoot });
+    try {
+      return (await reader.findCallPathBySymbolIds(fromId, toId)).map(({ symbolId }) => symbolId);
+    } finally {
+      await reader.close();
+    }
+  }
+
   async function migrationRequired() {
     const reader = new Indexer(project, config, "jcode", { indexPath: indexRoot });
     try {
@@ -122,6 +131,7 @@ describe("project structural JS/TS graph refresh", () => {
   }
 
   beforeEach(() => {
+    vi.stubEnv("GIT_DIR", undefined);
     temp = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), "ocbi-structural-js-graph-"));
     project = path.join(temp, "project");
     indexRoot = path.join(temp, "index");
@@ -133,7 +143,7 @@ describe("project structural JS/TS graph refresh", () => {
     git("config", "commit.gpgsign", "false");
     put("app.js", "import { selected } from './outer.js';\nexport function run() { return selected() + absent(); }");
     put("outer.ts", "export * from './barrel.js';");
-    put("left.ts", "export function left() { return leftOnly(); }");
+    put("left.ts", "function leftOnly() { return 1; }\nexport function left() { return leftOnly(); }");
     put("right.ts", "export function right() { return 2; }");
     put("third.ts", "export function third() { return 3; }");
     barrel("left");
@@ -141,7 +151,10 @@ describe("project structural JS/TS graph refresh", () => {
     git("commit", "-m", "main");
   });
 
-  afterEach(() => fs.rmSync(temp, { recursive: true, force: true }));
+  afterEach(() => {
+    vi.unstubAllEnvs();
+    fs.rmSync(temp, { recursive: true, force: true });
+  });
 
   async function seedBothBranches(): Promise<void> {
     await refresh();
@@ -163,6 +176,8 @@ describe("project structural JS/TS graph refresh", () => {
       const caller = db.getSymbolsForFiles(["app.js"], "main").find(({ name }) => name === "run")!;
       expect(db.getSymbolsForFiles(["app.js"], "other")).toContainEqual(caller);
       const left = db.getSymbolsForFiles(["left.ts"], "main").find(({ name }) => name === "left")!;
+      const leftOnly = db.getSymbolsForFiles(["left.ts"], "main").find(({ name }) => name === "leftOnly")!;
+      expect(db.getSymbolsForFiles(["left.ts"], "other")).toContainEqual(leftOnly);
       const right = db.getSymbolsForFiles(["right.ts"], "other").find(({ name }) => name === "right")!;
       expect(db.getCallers("left", "main", "Call")).toEqual([
         expect.objectContaining({ fromSymbolId: caller.id, toSymbolId: left.id, targetName: "selected" }),
@@ -171,9 +186,11 @@ describe("project structural JS/TS graph refresh", () => {
         expect.objectContaining({ fromSymbolName: "run", fromSymbolFilePath: "app.js", toSymbolId: right.id }),
       ]);
       expect(db.getCallers("left", "other", "Call")).toEqual([]);
-      expect(db.findShortestPath("run", "leftOnly", "main").map(({ symbolName }) => symbolName))
-        .toEqual(["run", "left", "leftOnly"]);
-      expect(db.findShortestPath("run", "leftOnly", "other")).toEqual([]);
+      expect(await pathSymbolIds(caller.id, leftOnly.id)).toEqual([caller.id, left.id, leftOnly.id]);
+      git("switch", "other");
+      expect(await pathSymbolIds(caller.id, right.id)).toEqual([caller.id, right.id]);
+      expect(await pathSymbolIds(caller.id, leftOnly.id)).toEqual([]);
+      git("switch", "main");
       expect(db.getTransitiveReachability([caller.id], "other", "callees")).toEqual([
         expect.objectContaining({ symbolId: right.id, depth: 1 }),
       ]);
@@ -181,13 +198,16 @@ describe("project structural JS/TS graph refresh", () => {
         expect.objectContaining({ symbolId: caller.id, depth: 1 }),
       ]);
       expect(db.getTransitiveReachability([left.id], "other", "callers")).toEqual([]);
-      for (const [branch, target] of [["main", left], ["other", right]] as const) {
+      for (const [branch, target, expectedMembers] of [
+        ["main", left, [caller.id, left.id, leftOnly.id]],
+        ["other", right, [caller.id, right.id]],
+      ] as const) {
         expect(db.computeCentrality(branch).find(({ symbolId }) => symbolId === target.id)?.callerCount).toBe(1);
         const assignments = db.detectCommunities(branch);
         const members = assignments.filter(({ communityId }) =>
           communityId === assignments.find(({ symbolId }) => symbolId === caller.id)?.communityId
         );
-        expect(members.map(({ symbolId }) => symbolId).sort()).toEqual([caller.id, target.id].sort());
+        expect(members.map(({ symbolId }) => symbolId).sort()).toEqual([...expectedMembers].sort());
       }
     } finally {
       db.close();

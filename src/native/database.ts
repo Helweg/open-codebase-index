@@ -7,7 +7,6 @@ import type {
   CommunityCouplingData,
   CommunityData,
   DatabaseStats,
-  PathHopData,
   ReachabilityData,
   SymbolData,
 } from "./types.js";
@@ -363,16 +362,6 @@ export class Database {
   resolveCallEdge(edgeId: string, toSymbolId: string): void {
     this.throwIfClosed();
     this.inner.resolveCallEdge(edgeId, toSymbolId);
-  }
-
-  findShortestPath(
-    fromName: string,
-    toName: string,
-    branch: string,
-    maxDepth?: number
-  ): PathHopData[] {
-    this.throwIfClosed();
-    return this.inner.findShortestPath(fromName, toName, branch, maxDepth ?? null);
   }
 
   addSymbolsToBranch(branch: string, symbolIds: string[]): void {
