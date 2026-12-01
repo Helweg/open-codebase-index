@@ -74,21 +74,30 @@ export function createWatcherWithIndexer(
       requestReindex();
     });
   }
+  const waitForFileWatcher = async (): Promise<void> => {
+    try {
+      await fileWatcher.waitUntilReady();
+    } catch (error) {
+      if (!(stopped && error instanceof DOMException && error.name === "AbortError")) throw error;
+    }
+  };
   const startup = (async () => {
     await gitWatcher?.waitUntilReady();
-    await fileWatcher.waitUntilReady();
+    await waitForFileWatcher();
     // Catch edits between the initial index scan and subscription readiness.
     if (parsedConfig.indexing.autoIndex) requestReindex();
   })();
+  void startup.catch(() => undefined);
 
   return {
     isBusy() {
       return fileWatcher.isBusy() || (gitWatcher?.isBusy() ?? false);
     },
     async whenReady() {
+      if (stopped) return;
       await startup;
       // Later observers must also wait for any backend replacement in progress.
-      await fileWatcher.waitUntilReady();
+      await waitForFileWatcher();
     },
     async stop() {
       stopped = true;

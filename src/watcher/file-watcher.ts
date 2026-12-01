@@ -61,6 +61,35 @@ interface ChokidarReconciliation {
   timer: NodeJS.Timeout | null;
 }
 
+interface WatcherReadiness {
+  promise: Promise<void>;
+  resolve: () => void;
+  reject: (error: unknown) => void;
+}
+
+interface WatcherStart {
+  handler: ChangeHandler;
+  ready: WatcherReadiness;
+  readySignals: number;
+  nativeTasks: Set<Promise<void>>;
+}
+
+function createWatcherReadiness(): WatcherReadiness {
+  let resolve!: () => void;
+  let reject!: (error: unknown) => void;
+  const promise = new Promise<void>((resolveReady, rejectReady) => {
+    resolve = resolveReady;
+    reject = rejectReady;
+  });
+  // No caller is required to wait for readiness before stopping the watcher.
+  void promise.catch(() => undefined);
+  return { promise, resolve, reject };
+}
+
+function watcherStopped(): DOMException {
+  return new DOMException("File watcher stopped before becoming ready.", "AbortError");
+}
+
 export class FileWatcher {
   private watcher: FSWatcher | null = null;
   private activeCallbacks = 0;
@@ -74,19 +103,17 @@ export class FileWatcher {
   private pendingChanges: Map<string, FileChangeType> = new Map();
   private debounceTimer: NodeJS.Timeout | null = null;
   private debounceMs = 1000;
-  private onChanges: ChangeHandler | null = null;
-  private readyPromise: Promise<void> | null = null;
-  private resolveReady: (() => void) | null = null;
+  private currentStart: WatcherStart | null = null;
+  private readinessFailure: { error: unknown } | null = null;
+  private failedStartDrains = new Set<Promise<void>>();
   private pollingFallbackAttempted = false;
   private pendingClose: Promise<void> | null = null;
   private chokidarRecovery: ChokidarRecovery | null = null;
   private recoveryTask: Promise<void> | null = null;
   private chokidarReconciliation: ChokidarReconciliation | null = null;
   private chokidarReconciliationTask: Promise<void> = Promise.resolve();
-  private startupReadySignals = 1;
   private nativeWatcher: NativeRecursiveWatcher | null = null;
   private nativeReconciler: FileSnapshotReconciler | null = null;
-  private nativeSetupGeneration = 0;
   private nativeStarting = false;
   private nativeInitializing = false;
   private nativeReconcileTimer: NodeJS.Timeout | null = null;
@@ -110,57 +137,45 @@ export class FileWatcher {
   }
 
   start(handler: ChangeHandler): void {
-    if (this.watcher || this.nativeWatcher || this.nativeStarting) {
-      return;
-    }
+    if (this.currentStart) return;
 
-    this.onChanges = handler;
     this.refreshLocalModuleConfigTracker();
+    const start: WatcherStart = {
+      handler,
+      ready: createWatcherReadiness(),
+      readySignals: 1,
+      nativeTasks: new Set(),
+    };
+    this.readinessFailure = null;
+    this.currentStart = start;
     this.pollingFallbackAttempted = false;
-    this.resetReady();
-    if (this.shouldUseNativeWatcher()) {
-      if (this.hasExternalConfigWatchTarget()) {
-        this.setStartupReadySignals(2);
-        this.startExternalConfigWatcher();
+    try {
+      if (this.shouldUseNativeWatcher()) {
+        if (this.hasExternalConfigWatchTarget()) {
+          start.readySignals = 2;
+          this.startExternalConfigWatcher();
+        }
+        this.nativeStarting = true;
+        this.trackNativeTask(start, this.createNativeWatcher(start));
+      } else {
+        this.createWatcher();
       }
-      this.nativeStarting = true;
-      void this.createNativeWatcher();
-      return;
+    } catch (error) {
+      // Synchronous setup can fail after publishing the start or an auxiliary watcher.
+      this.rollbackStart(start);
+      throw error;
     }
-    this.createWatcher();
   }
 
-  private resetReady(): void {
-    this.readyPromise = new Promise<void>((resolve) => {
-      this.resolveReady = resolve;
-    });
-    this.startupReadySignals = 1;
+  private resetReady(start: WatcherStart): void {
+    start.ready = createWatcherReadiness();
+    start.readySignals = 1;
   }
 
-  private setStartupReadySignals(expectedSignals: number): void {
-    if (!this.readyPromise) {
-      return;
+  private reportStartupReadySignal(start: WatcherStart): void {
+    if (this.currentStart === start && start.readySignals > 0 && --start.readySignals === 0) {
+      start.ready.resolve();
     }
-
-    this.startupReadySignals = Math.max(0, expectedSignals);
-  }
-
-  private reportStartupReadySignal(): void {
-    if (!this.readyPromise || !this.resolveReady) {
-      return;
-    }
-
-    if (this.startupReadySignals <= 0) {
-      return;
-    }
-
-    this.startupReadySignals -= 1;
-    if (this.startupReadySignals !== 0) {
-      return;
-    }
-
-    this.resolveReady();
-    this.resolveReady = null;
   }
 
   private createWatcher(
@@ -169,6 +184,8 @@ export class FileWatcher {
     reportsStartupReady = true,
     recoveryPaths?: ReadonlySet<string>,
   ): void {
+    const start = this.currentStart;
+    if (!start) return;
     let reportedStartupReady = false;
     this.retireChokidarReconciliation(true);
     // Backend cutover invalidates the old scan owner, but not its already-observed changes.
@@ -268,7 +285,7 @@ export class FileWatcher {
         this.reconcileConfigPathStates();
       }
       if (reportsStartupReady) {
-        this.reportStartupReadySignal();
+        this.reportStartupReadySignal(start);
         reportedStartupReady = true;
       }
     };
@@ -325,12 +342,12 @@ export class FileWatcher {
         this.pendingClose = watcher.close().catch((closeError: unknown) => {
           console.error("[codebase-index] Failed to close file watcher before polling recovery:", closeError);
         });
-        if (this.onChanges) {
+        if (this.currentStart === start) {
           const replacementReportsStartupReady = reportsStartupReady || reportedStartupReady;
-          if (!this.resolveReady) {
-            this.resetReady();
+          if (start.readySignals === 0) {
+            this.resetReady(start);
           } else if (reportedStartupReady) {
-            this.startupReadySignals += 1;
+            start.readySignals += 1;
           }
           this.createWatcher(resolvedWatchTargets, true, replacementReportsStartupReady, recoveryPaths);
         } else {
@@ -664,7 +681,7 @@ export class FileWatcher {
       this.recordChanges([...changes].map(([filePath, type]) => ({ path: filePath, type })));
       if (this.pendingChanges.size > 0) this.scheduleFlush();
     } catch (error) {
-      if (this.chokidarRecovery !== recovery) return;
+      if (this.chokidarRecovery !== recovery || this.watcher !== recovery.watcher) return;
       console.error("[codebase-index] Failed to reconcile polling watcher replacement:", error);
       this.chokidarRecovery = null;
       for (const [filePath, type] of recovery.liveChanges) this.handleChange(recovery.watcher, type, filePath);
@@ -715,17 +732,16 @@ export class FileWatcher {
     this.createWatcher(externalTargets, usePolling);
   }
 
-  private async createNativeWatcher(): Promise<void> {
-    const generation = ++this.nativeSetupGeneration;
+  private async createNativeWatcher(start: WatcherStart): Promise<void> {
     const reconciler = new FileSnapshotReconciler(
       this.projectRoot,
       this.getSnapshotConfig(),
       () => [...this.projectConfigPaths, ...this.localModuleConfigTracker.getPaths()],
     );
-    const watcher = new NativeRecursiveWatcher(
+    const watcher: NativeRecursiveWatcher = new NativeRecursiveWatcher(
       this.projectRoot,
-      (filePath) => this.scheduleNativeReconciliation(generation, filePath),
-      { onError: (error) => void this.fallbackFromNativeWatcher(generation, error) },
+      (filePath) => this.scheduleNativeReconciliation(start, watcher, filePath),
+      { onError: (error) => this.handleNativeError(start, watcher, error) },
     );
 
     this.nativeReconciler = reconciler;
@@ -734,46 +750,60 @@ export class FileWatcher {
 
     try {
       watcher.start();
-      if (!this.isCurrentNativeSetup(generation)) {
-        await watcher.stop();
-        return;
-      }
+      if (!this.isCurrentNativeWatcher(start, watcher)) return;
 
       await reconciler.initialize();
-      if (!this.isCurrentNativeSetup(generation) || this.nativeWatcher !== watcher) {
-        await watcher.stop();
-        return;
-      }
+      if (!this.isCurrentNativeWatcher(start, watcher)) return;
 
       this.nativeStarting = false;
       this.nativeInitializing = false;
-      await this.reconcileNativeWatcherWithPendingInvalidations(generation);
-      this.reportStartupReadySignal();
+      const invalidations = this.popNativeInvalidations();
+      if (invalidations.length > 0) await this.reconcileNativeWatcher(start, watcher, invalidations);
+      if (this.isCurrentNativeWatcher(start, watcher)) this.reportStartupReadySignal(start);
     } catch (error) {
-      if (!this.isCurrentNativeSetup(generation)) return;
-      this.nativeInitializing = false;
-      if (this.nativeWatcher) {
-        await this.fallbackFromNativeWatcher(generation, error);
-        return;
-      }
-
-      this.nativeStarting = false;
-      const externalWatcher = this.watcher;
-      this.watcher = null;
-      this.nativeReconciler = null;
-      await externalWatcher?.close();
-      console.warn("[codebase-index] Native recursive watcher unavailable; using Chokidar fallback.", error);
-      this.setStartupReadySignals(1);
-      this.createWatcher();
+      this.handleNativeError(start, watcher, error);
     }
   }
 
-  private isCurrentNativeSetup(generation: number): boolean {
-    return this.nativeSetupGeneration === generation && this.onChanges !== null;
+  private isCurrentNativeWatcher(start: WatcherStart, watcher: NativeRecursiveWatcher): boolean {
+    return this.currentStart === start && this.nativeWatcher === watcher;
   }
 
-  private scheduleNativeReconciliation(generation: number, filePath: string | null): void {
-    if (!this.isCurrentNativeSetup(generation)) return;
+  private trackNativeTask(start: WatcherStart, task: Promise<void>): void {
+    start.nativeTasks.add(task);
+    void task.then(
+      () => { start.nativeTasks.delete(task); },
+      (error: unknown) => {
+        // Remove the failed task before cleanup snapshots its owner's remaining work.
+        start.nativeTasks.delete(task);
+        console.error("[codebase-index] Native watcher setup or fallback failed:", error);
+        if (this.currentStart !== start) return;
+        this.readinessFailure = { error };
+        if (start.readySignals > 0) {
+          start.readySignals = 0;
+          start.ready.reject(error);
+        }
+        this.rollbackStart(start);
+      },
+    );
+  }
+
+  private rollbackStart(start: WatcherStart): void {
+    const drain = this.stopStart(start);
+    this.failedStartDrains.add(drain);
+    void drain.then(
+      () => { this.failedStartDrains.delete(drain); },
+      (error: unknown) => {
+        this.failedStartDrains.delete(drain);
+        console.error("[codebase-index] Failed to roll back file watcher start:", error);
+      },
+    );
+  }
+
+  private scheduleNativeReconciliation(
+    start: WatcherStart, watcher: NativeRecursiveWatcher, filePath: string | null,
+  ): void {
+    if (!this.isCurrentNativeWatcher(start, watcher)) return;
 
     if (filePath !== null && filePath !== path.join(this.projectRoot, ".gitignore")) {
       const relativePath = path.relative(this.projectRoot, filePath);
@@ -809,42 +839,37 @@ export class FileWatcher {
     }
     this.nativeReconcileTimer = setTimeout(() => {
       this.nativeReconcileTimer = null;
-      void this.reconcileNativeWatcherFromQueue(generation);
+      this.reconcileNativeWatcherFromQueue(start, watcher);
     }, 100);
   }
 
-  private reconcileNativeWatcherFromQueue(generation: number): void {
-    if (!this.isCurrentNativeSetup(generation) || this.nativeInitializing) return;
+  private reconcileNativeWatcherFromQueue(start: WatcherStart, watcher: NativeRecursiveWatcher): void {
+    if (!this.isCurrentNativeWatcher(start, watcher) || this.nativeInitializing) return;
 
     const invalidatedPaths = this.popNativeInvalidations();
     if (invalidatedPaths.length === 0) return;
 
-    void this.reconcileNativeWatcher(generation, invalidatedPaths);
+    this.trackNativeTask(start, this.reconcileNativeWatcher(start, watcher, invalidatedPaths));
   }
 
-  private async reconcileNativeWatcher(generation: number, invalidatedPaths: readonly SnapshotInvalidation[]): Promise<void> {
-    if (!this.isCurrentNativeSetup(generation) || !this.nativeReconciler) return;
+  private async reconcileNativeWatcher(
+    start: WatcherStart, watcher: NativeRecursiveWatcher, invalidatedPaths: readonly SnapshotInvalidation[],
+  ): Promise<void> {
+    if (!this.isCurrentNativeWatcher(start, watcher) || !this.nativeReconciler) return;
 
     this.activeCallbacks += 1;
     try {
       const reconciler = this.nativeReconciler;
       const changes = await reconciler.reconcile(invalidatedPaths);
-      if (!this.isCurrentNativeSetup(generation) || this.nativeReconciler !== reconciler) return;
+      if (!this.isCurrentNativeWatcher(start, watcher)) return;
 
       this.refreshLocalModuleConfigForChanges(changes);
       this.recordChanges(changes);
     } catch (error) {
-      await this.fallbackFromNativeWatcher(generation, error);
+      this.handleNativeError(start, watcher, error);
     } finally {
       this.activeCallbacks -= 1;
     }
-  }
-
-  private async reconcileNativeWatcherWithPendingInvalidations(generation: number): Promise<void> {
-    const invalidatedPaths = this.popNativeInvalidations();
-    if (invalidatedPaths.length === 0) return;
-
-    await this.reconcileNativeWatcher(generation, invalidatedPaths);
   }
 
   private popNativeInvalidations(): SnapshotInvalidation[] {
@@ -858,30 +883,35 @@ export class FileWatcher {
     return invalidations;
   }
 
-  private async fallbackFromNativeWatcher(generation: number, error: unknown): Promise<void> {
-    if (!this.isCurrentNativeSetup(generation)) return;
+  private handleNativeError(start: WatcherStart, watcher: NativeRecursiveWatcher, error: unknown): void {
+    if (!this.isCurrentNativeWatcher(start, watcher)) return;
+    this.trackNativeTask(start, this.fallbackFromNativeWatcher(start, watcher, error));
+  }
 
-    const watcher = this.nativeWatcher;
+  private async fallbackFromNativeWatcher(
+    start: WatcherStart, watcher: NativeRecursiveWatcher, error: unknown,
+  ): Promise<void> {
     const externalWatcher = this.watcher;
     this.nativeWatcher = null;
     this.watcher = null;
     this.nativeReconciler = null;
     this.nativeStarting = false;
     this.nativeInitializing = false;
-    this.nativeSetupGeneration += 1;
     if (this.nativeReconcileTimer) {
       clearTimeout(this.nativeReconcileTimer);
       this.nativeReconcileTimer = null;
     }
     this.nativeInvalidatedPaths.clear();
-    this.setStartupReadySignals(1);
+    if (start.readySignals === 0) this.resetReady(start);
+    else start.readySignals = 1;
 
     console.warn("[codebase-index] Native recursive watcher failed; using Chokidar fallback.", error);
-    await watcher?.stop();
-    await externalWatcher?.close();
-    if (this.onChanges) {
-      this.createWatcher();
+    try {
+      await watcher.stop();
+    } finally {
+      await externalWatcher?.close();
     }
+    if (this.currentStart === start) this.createWatcher();
   }
 
   private handleChange(watcher: FSWatcher, type: FileChangeType, filePath: string): void {
@@ -1082,17 +1112,19 @@ export class FileWatcher {
   }
 
   private scheduleFlush(): void {
+    const start = this.currentStart;
+    if (!start) return;
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
     }
 
     this.debounceTimer = setTimeout(() => {
-      this.flush();
+      void this.flush(start);
     }, this.debounceMs);
   }
 
   isBusy(): boolean {
-    return this.activeCallbacks > 0 || this.resolveReady !== null || this.nativeStarting
+    return this.activeCallbacks > 0 || (this.currentStart?.readySignals ?? 0) > 0 || this.nativeStarting
       || this.nativeInitializing || this.nativeInvalidatedPaths.size > 0
       || this.chokidarRecovery !== null
       || (this.chokidarReconciliation !== null && (
@@ -1102,8 +1134,8 @@ export class FileWatcher {
       || this.nativeReconcileTimer !== null || this.pendingChanges.size > 0;
   }
 
-  private async flush(): Promise<void> {
-    if (this.pendingChanges.size === 0 || !this.onChanges || this.chokidarRecovery !== null) {
+  private async flush(start: WatcherStart): Promise<void> {
+    if (this.currentStart !== start || this.pendingChanges.size === 0 || this.chokidarRecovery !== null) {
       return;
     }
 
@@ -1115,7 +1147,7 @@ export class FileWatcher {
 
     try {
       this.activeCallbacks += 1;
-      await this.onChanges(changes);
+      await start.handler(changes);
     } catch (error) {
       console.error("Error handling file changes:", error);
     } finally {
@@ -1124,6 +1156,22 @@ export class FileWatcher {
   }
 
   async stop(): Promise<void> {
+    this.readinessFailure = null;
+    const failedDrains = [...this.failedStartDrains];
+    try {
+      if (this.currentStart) await this.stopStart(this.currentStart);
+    } finally {
+      // Automatic rollback already reports cleanup errors; explicit stop must join it.
+      await Promise.allSettled(failedDrains);
+    }
+  }
+
+  private async stopStart(start: WatcherStart): Promise<void> {
+    this.currentStart = null;
+    if (start.readySignals > 0) {
+      start.ready.reject(watcherStopped());
+    }
+
     if (this.debounceTimer) {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
@@ -1143,34 +1191,42 @@ export class FileWatcher {
     this.retireChokidarReconciliation(false);
     this.chokidarRecovery = null;
     this.recoveryTask = null;
-    const resolveReady = this.resolveReady;
     this.watcher = null;
     this.nativeWatcher = null;
     this.nativeReconciler = null;
     this.nativeStarting = false;
     this.nativeInitializing = false;
-    this.nativeSetupGeneration += 1;
     this.pendingClose = null;
-    this.resolveReady = null;
-    this.readyPromise = null;
     this.pendingChanges.clear();
-    this.onChanges = null;
-    await Promise.all([watcher?.close(), nativeWatcher?.stop(), pendingClose, recoveryTask, chokidarReconciliationTask]);
-
-    resolveReady?.();
+    const results = await Promise.allSettled([
+      watcher?.close(), nativeWatcher?.stop(), pendingClose, recoveryTask, chokidarReconciliationTask,
+      ...start.nativeTasks,
+    ]);
+    for (const result of results) {
+      if (result.status === "rejected") throw result.reason;
+    }
   }
 
   isRunning(): boolean {
-    return this.watcher !== null || this.nativeWatcher !== null || this.nativeStarting;
+    return this.currentStart !== null;
   }
 
-  async waitUntilReady(): Promise<void> {
-    let ready = this.readyPromise;
-    while (ready) {
-      await ready;
-      // An EMFILE polling fallback replaces the promise while the first ready is still resolving.
-      if (this.readyPromise === ready) return;
-      ready = this.readyPromise;
+  waitUntilReady(): Promise<void> {
+    const start = this.currentStart;
+    if (!start && !this.readinessFailure) return Promise.resolve();
+    const wait = start ? this.waitForStart(start) : Promise.reject(this.readinessFailure?.error);
+    // Shutdown may cancel a wait even if a direct caller has not attached a handler.
+    void wait.catch(() => undefined);
+    return wait;
+  }
+
+  private async waitForStart(start: WatcherStart): Promise<void> {
+    for (;;) {
+      const ready = start.ready;
+      await ready.promise;
+      if (this.currentStart !== start) throw watcherStopped();
+      // A fallback can replace the promise while the old ready signal is resolving.
+      if (start.ready === ready) return;
     }
   }
 }
