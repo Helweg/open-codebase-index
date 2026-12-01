@@ -107,9 +107,13 @@ describe("FileWatcher EMFILE recovery", () => {
     await watcher.stop();
   });
 
-  it.each(["ignore read", "path registration"] as const)(
-    "retires a failed polling replacement after a fault in %s and permits an independent restart",
-    async (fault) => {
+  it.each([
+    { fault: "ignore read", closeOrder: "original first" },
+    { fault: "path registration", closeOrder: "original first" },
+    { fault: "path registration", closeOrder: "replacement first" },
+  ] as const)(
+    "retires a failed polling replacement after a $fault fault with $closeOrder cleanup",
+    async ({ fault, closeOrder }) => {
       vi.useFakeTimers();
       const root = fs.mkdtempSync(path.join(os.tmpdir(), "watcher-emfile-"));
       const ignorePath = path.join(root, ".gitignore");
@@ -128,12 +132,16 @@ describe("FileWatcher EMFILE recovery", () => {
         if (faultArmed && fault === "path registration" && this.options.usePolling) failSetup();
         return this;
       });
+      let originalCloseFinished = false;
+      let replacementCloseFinished = false;
       const closeSpy = vi.spyOn(FSWatcher.prototype, "close").mockImplementation(function (this: FSWatcher) {
         if (this === addSpy.mock.instances[0]) {
           faultArmed = true;
-          return originalClose.promise;
+          return originalClose.promise.then(() => { originalCloseFinished = true; });
         }
-        if (this === addSpy.mock.instances[1] && this.options.usePolling) return replacementClose.promise;
+        if (this === addSpy.mock.instances[1] && this.options.usePolling) {
+          return replacementClose.promise.then(() => { replacementCloseFinished = true; });
+        }
         return Promise.resolve();
       });
       const readFileSync = fs.readFileSync;
@@ -144,6 +152,7 @@ describe("FileWatcher EMFILE recovery", () => {
       syncBuiltinESMExports();
       vi.spyOn(console, "warn").mockImplementation(() => undefined);
       vi.spyOn(console, "error").mockImplementation(() => undefined);
+      let stop: Promise<void> | null = null;
 
       try {
         const failedHandler = vi.fn();
@@ -171,12 +180,20 @@ describe("FileWatcher EMFILE recovery", () => {
         expect(watcher.isRunning()).toBe(false);
 
         let stopSettled = false;
-        const stop = watcher.stop().then(() => { stopSettled = true; });
+        stop = watcher.stop().then(() => { stopSettled = true; });
         await nextTurn();
         expect(stopSettled).toBe(false);
-        if (replacement) {
+        if (replacement && closeOrder === "original first") {
           originalClose.resolve();
+          await originalClose.promise;
           await nextTurn();
+          expect(originalCloseFinished).toBe(true);
+          expect(stopSettled).toBe(false);
+        } else if (replacement) {
+          replacementClose.resolve();
+          await replacementClose.promise;
+          await nextTurn();
+          expect(replacementCloseFinished).toBe(true);
           expect(stopSettled).toBe(false);
         }
 
@@ -190,10 +207,6 @@ describe("FileWatcher EMFILE recovery", () => {
           stale.emit("ready");
           stale.emit("add", path.join(root, "stale.ts"));
         }
-        originalClose.resolve();
-        replacementClose.resolve();
-        await stop;
-        expect(restartReady).toBe(false);
 
         restarted.emit("ready");
         await ready;
@@ -204,13 +217,34 @@ describe("FileWatcher EMFILE recovery", () => {
         await vi.waitFor(() => {
           expect(handler).toHaveBeenCalledExactlyOnceWith([{ type: "add", path: changePath }]);
         }, { timeout: 4000, interval: 100 });
+        expect(restartReady).toBe(true);
+        expect(stopSettled).toBe(false);
+
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(handler).toHaveBeenCalledExactlyOnceWith([{ type: "add", path: changePath }]);
         expect(failedHandler).not.toHaveBeenCalled();
+
+        if (replacement && closeOrder === "original first") replacementClose.resolve();
+        else originalClose.resolve();
+        if (replacement && closeOrder === "replacement first") originalClose.resolve();
+        await vi.waitFor(() => { expect(stopSettled).toBe(true); }, { timeout: 4000, interval: 100 });
+        if (stop) await stop;
+        expect(originalCloseFinished).toBe(true);
+        if (replacement) expect(replacementCloseFinished).toBe(true);
+
+        for (const stale of replacement ? [original, replacement] : [original]) {
+          stale.emit("ready");
+          stale.emit("add", path.join(root, "stale-after-cleanup.ts"));
+        }
+        await vi.advanceTimersByTimeAsync(1000);
+        expect(handler).toHaveBeenCalledExactlyOnceWith([{ type: "add", path: changePath }]);
       } finally {
         originalClose.resolve();
         replacementClose.resolve();
         readSpy.mockRestore();
         syncBuiltinESMExports();
         try {
+          if (stop) await stop;
           await watcher.stop();
         } finally {
           fs.rmSync(root, { recursive: true, force: true });
