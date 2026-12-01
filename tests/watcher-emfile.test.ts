@@ -1,5 +1,10 @@
 import { FSWatcher } from "chokidar";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import fs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import * as os from "node:os";
+import * as path from "node:path";
+import { setImmediate as nextTurn } from "node:timers/promises";
 
 import { parseConfig } from "../src/config/schema.js";
 import { FileWatcher } from "../src/watcher/file-watcher.js";
@@ -101,6 +106,118 @@ describe("FileWatcher EMFILE recovery", () => {
     expect(replacementReady).toBe(true);
     await watcher.stop();
   });
+
+  it.each(["ignore read", "path registration"] as const)(
+    "retires a failed polling replacement after a fault in %s and permits an independent restart",
+    async (fault) => {
+      vi.useFakeTimers();
+      const root = fs.mkdtempSync(path.join(os.tmpdir(), "watcher-emfile-"));
+      const ignorePath = path.join(root, ".gitignore");
+      fs.writeFileSync(ignorePath, "ignored/\n");
+      const watcher = new FileWatcher(root, parseConfig({ include: ["**/*.ts"] }), "opencode", { backend: "chokidar" });
+      const originalClose = Promise.withResolvers<void>();
+      const replacementClose = Promise.withResolvers<void>();
+      const setupError = new Error(`Polling replacement ${fault} failed`);
+      let faultArmed = false;
+      const observePendingReady = vi.fn(() => watcher.waitUntilReady());
+      const failSetup = (): never => {
+        observePendingReady();
+        throw setupError;
+      };
+      const addSpy = vi.spyOn(FSWatcher.prototype, "add").mockImplementation(function (this: FSWatcher) {
+        if (faultArmed && fault === "path registration" && this.options.usePolling) failSetup();
+        return this;
+      });
+      const closeSpy = vi.spyOn(FSWatcher.prototype, "close").mockImplementation(function (this: FSWatcher) {
+        if (this === addSpy.mock.instances[0]) {
+          faultArmed = true;
+          return originalClose.promise;
+        }
+        if (this === addSpy.mock.instances[1] && this.options.usePolling) return replacementClose.promise;
+        return Promise.resolve();
+      });
+      const readFileSync = fs.readFileSync;
+      const readSpy = vi.spyOn(fs, "readFileSync").mockImplementation((file, options) => {
+        if (faultArmed && fault === "ignore read" && file === ignorePath) failSetup();
+        return readFileSync(file, options);
+      });
+      syncBuiltinESMExports();
+      vi.spyOn(console, "warn").mockImplementation(() => undefined);
+      vi.spyOn(console, "error").mockImplementation(() => undefined);
+
+      try {
+        const failedHandler = vi.fn();
+        watcher.start(failedHandler);
+        const original = addSpy.mock.instances[0] as FSWatcher;
+        expect(original.options.usePolling).toBe(false);
+        original.emit("ready");
+        await watcher.waitUntilReady();
+
+        expect(() => original.emit("error", Object.assign(new Error("too many open files"), { code: "EMFILE" })))
+          .not.toThrow();
+        expect(closeSpy.mock.instances[0]).toBe(original);
+        expect(observePendingReady).toHaveBeenCalledTimes(1);
+        const replacement = addSpy.mock.instances[1] as FSWatcher | undefined;
+        if (fault === "path registration") {
+          expect(replacement?.options.usePolling).toBe(true);
+          expect(closeSpy.mock.instances).toEqual([original, replacement]);
+        } else {
+          expect(replacement).toBeUndefined();
+          expect(closeSpy.mock.instances).toEqual([original]);
+        }
+        for (const ready of [observePendingReady.mock.results[0].value, watcher.waitUntilReady()]) {
+          await expect(Promise.race([ready, nextTurn()])).rejects.toBe(setupError);
+        }
+        expect(watcher.isRunning()).toBe(false);
+
+        let stopSettled = false;
+        const stop = watcher.stop().then(() => { stopSettled = true; });
+        await nextTurn();
+        expect(stopSettled).toBe(false);
+        if (replacement) {
+          originalClose.resolve();
+          await nextTurn();
+          expect(stopSettled).toBe(false);
+        }
+
+        faultArmed = false;
+        const handler = vi.fn();
+        watcher.start(handler);
+        const restarted = addSpy.mock.instances.at(-1) as FSWatcher;
+        let restartReady = false;
+        const ready = watcher.waitUntilReady().then(() => { restartReady = true; });
+        for (const stale of replacement ? [original, replacement] : [original]) {
+          stale.emit("ready");
+          stale.emit("add", path.join(root, "stale.ts"));
+        }
+        originalClose.resolve();
+        replacementClose.resolve();
+        await stop;
+        expect(restartReady).toBe(false);
+
+        restarted.emit("ready");
+        await ready;
+        const changePath = path.join(root, "restarted.ts");
+        fs.writeFileSync(changePath, "export const restarted = true;\n");
+        restarted.emit("add", changePath);
+        // The real snapshot reconciles the leaf before scheduling the delivery debounce.
+        await vi.waitFor(() => {
+          expect(handler).toHaveBeenCalledExactlyOnceWith([{ type: "add", path: changePath }]);
+        }, { timeout: 4000, interval: 100 });
+        expect(failedHandler).not.toHaveBeenCalled();
+      } finally {
+        originalClose.resolve();
+        replacementClose.resolve();
+        readSpy.mockRestore();
+        syncBuiltinESMExports();
+        try {
+          await watcher.stop();
+        } finally {
+          fs.rmSync(root, { recursive: true, force: true });
+        }
+      }
+    },
+  );
 
   it("preserves a new start while an older stop is still closing", async () => {
     vi.useFakeTimers();
