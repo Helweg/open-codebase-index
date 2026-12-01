@@ -1,17 +1,33 @@
-name: CI
+name: OCBI 554 CI experiment
+run-name: OCBI-554 ${{ inputs.marker }} ${{ inputs.regime }} ${{ inputs.arm }}
 
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
+    inputs:
+      marker:
+        description: Unique experiment receipt marker
+        type: string
+        required: true
+      regime:
+        description: Cache access
+        type: choice
+        options: [cold, warm]
+        required: true
+      arm:
+        description: Build path
+        type: choice
+        options: [baseline, reuse, control]
+        required: true
 
 permissions:
   contents: read
 
+env:
+  OCBI_554_SOURCE: 7f2241b62521bd54b4a75530414c3d52db26671c
+
 jobs:
   path-semantics:
+    if: github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-554-ci-experiment' && github.run_attempt == 1 && inputs.arm != 'control'
     strategy:
       fail-fast: false
       matrix:
@@ -20,12 +36,39 @@ jobs:
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7f2241b62521bd54b4a75530414c3d52db26671c
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: ${{ matrix.node }}
-          cache: 'npm'
+          package-manager-cache: false
+
+      - name: Record source, toolchain and npm cache identity
+        id: npm-cache
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$OCBI_554_SOURCE"
+          git hash-object package-lock.json
+          node --version
+          npm --version
+          printf 'path=%s\n' "$(npm config get cache | tr -d '\r')" >> "$GITHUB_OUTPUT"
+      - name: Restore normal npm cache (read only)
+        if: inputs.regime == 'warm'
+        id: npm-restore
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ runner.arch == 'ARM64' && 'arm64' || 'x64' }}-npm-${{ hashFiles('package-lock.json') }}
+          fail-on-cache-miss: true
+      - name: Require exact normal npm cache hit
+        if: inputs.regime == 'warm'
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.npm-restore.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
 
       - name: Install dependencies
         run: npm ci
@@ -40,20 +83,50 @@ jobs:
         run: npm run benchmark:watcher
 
   test:
+    if: github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-554-ci-experiment' && github.run_attempt == 1
+    env:
+      CARGO_INCREMENTAL: '0'
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        node: ['22', '24']
+        node: ${{ fromJSON(inputs.arm == 'control' && '["22"]' || '["22","24"]') }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7f2241b62521bd54b4a75530414c3d52db26671c
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: ${{ matrix.node }}
-          cache: 'npm'
+          package-manager-cache: false
+
+      - name: Record source, toolchain and npm cache identity
+        id: npm-cache
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$OCBI_554_SOURCE"
+          git hash-object package-lock.json native/Cargo.lock
+          node --version
+          npm --version
+          printf 'path=%s\n' "$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore normal npm cache (read only)
+        if: inputs.regime == 'warm'
+        id: npm-restore
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: node-cache-Linux-x64-npm-${{ hashFiles('package-lock.json') }}
+          fail-on-cache-miss: true
+      - name: Require exact normal npm cache hit
+        if: inputs.regime == 'warm'
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.npm-restore.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9
@@ -62,9 +135,18 @@ jobs:
           components: clippy, rustfmt
 
       - name: Cache Cargo
+        if: inputs.regime == 'warm'
+        id: cargo-restore
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae
         with:
           workspaces: native -> target
+          save-if: 'false'
+      - name: Require exact normal Cargo cache hit
+        if: inputs.regime == 'warm'
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cargo-restore.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
 
       - name: Install dependencies
         run: npm ci
@@ -83,7 +165,11 @@ jobs:
 
       - name: Build native module
         working-directory: native
+        env:
+          OCBI_554_ARM: ${{ inputs.arm }}
         run: |
+          if [[ "$OCBI_554_ARM" != baseline ]]; then export RUSTFLAGS='-C target-cpu=generic'; fi
+          printf 'Native build RUSTFLAGS=%s\n' "${RUSTFLAGS-}"
           cargo build --release
           npx napi build --release --platform
 
@@ -102,8 +188,37 @@ jobs:
       - name: Validate frozen cross-repo source evidence against pinned revisions
         run: npm run benchmark:cross-repo:sources:check
 
-      - name: Run tests with coverage
-        run: npm run test:coverage
+      - name: Repeat native build for baseline coverage
+        if: inputs.arm == 'baseline'
+        run: node scripts/run-build-native-with-rustflags.mjs
+
+      - name: Repeat TypeScript build for baseline coverage
+        if: inputs.arm == 'baseline'
+        run: npm run build:ts
+
+      - name: Record and load the native binary used for coverage
+        shell: bash
+        run: |
+          sha256sum native/codebase-index-native.linux-x64-gnu.node
+          find dist -type f -print0 | sort -z | xargs -0 sha256sum | sha256sum
+          node -e 'const p=require.resolve("./native/codebase-index-native.linux-x64-gnu.node"); if (!Object.keys(require(p)).length) process.exit(1); console.log("Loaded "+p)'
+
+      - name: Run tests with coverage (Vitest only)
+        shell: bash
+        env:
+          OCBI_554_ARM: ${{ inputs.arm }}
+          OCBI_554_NODE: ${{ matrix.node }}
+        run: |
+          if [[ "$OCBI_554_ARM" == control && "$OCBI_554_NODE" == 22 ]]; then
+            test ! -e tests/ocbi-554-disposable-control.test.ts
+            trap 'rm -f tests/ocbi-554-disposable-control.test.ts' EXIT
+            printf '%s\n' 'import { expect, test } from "vitest";' \
+              'test("OCBI-554 deliberate failure", () => expect("OCBI-554 observed").toBe("OCBI-554 expected failure"));' \
+              > tests/ocbi-554-disposable-control.test.ts
+            npm --ignore-scripts run test:coverage -- tests/ocbi-554-disposable-control.test.ts
+          else
+            npm --ignore-scripts run test:coverage
+          fi
 
       - name: Smoke-test packed CLI and TypeScript consumer identities
         run: |
@@ -210,6 +325,7 @@ jobs:
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '22.22.0'
+          package-manager-cache: false
 
       - name: Smoke-test minimum supported runtime
         if: matrix.node == '22'
@@ -220,16 +336,46 @@ jobs:
           npm run smoke:package -- --consumer-only
 
   macos-consumer:
+    if: github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-554-ci-experiment' && github.run_attempt == 1 && inputs.arm != 'control'
+    env:
+      CARGO_INCREMENTAL: '0'
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 7f2241b62521bd54b4a75530414c3d52db26671c
+          persist-credentials: false
 
       - name: Setup Node.js
         uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
         with:
           node-version: '24'
-          cache: 'npm'
+          package-manager-cache: false
+
+      - name: Record source, toolchain and npm cache identity
+        id: npm-cache
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$OCBI_554_SOURCE"
+          git hash-object package-lock.json native/Cargo.lock
+          node --version
+          npm --version
+          printf 'path=%s\n' "$(npm config get cache)" >> "$GITHUB_OUTPUT"
+      - name: Restore normal npm cache (read only)
+        if: inputs.regime == 'warm'
+        id: npm-restore
+        uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: ${{ steps.npm-cache.outputs.path }}
+          key: node-cache-macOS-arm64-npm-${{ hashFiles('package-lock.json') }}
+          fail-on-cache-miss: true
+      - name: Require exact normal npm cache hit
+        if: inputs.regime == 'warm'
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.npm-restore.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9
@@ -237,9 +383,18 @@ jobs:
           toolchain: stable
 
       - name: Cache Cargo
+        if: inputs.regime == 'warm'
+        id: cargo-restore
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae
         with:
           workspaces: native -> target
+          save-if: 'false'
+      - name: Require exact normal Cargo cache hit
+        if: inputs.regime == 'warm'
+        shell: bash
+        env:
+          CACHE_HIT: ${{ steps.cargo-restore.outputs.cache-hit }}
+        run: test "$CACHE_HIT" = true
 
       - name: Install dependencies
         run: npm ci
