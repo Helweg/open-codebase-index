@@ -1,0 +1,86 @@
+name: Watcher smoke trial 555 (ctx_337396b53ee4)
+run-name: ${{ github.event.head_commit.message }}
+
+on:
+  push:
+    branches: [ocbi-555-watcher-pilot]
+
+permissions:
+  contents: read
+
+jobs:
+  watcher-trial-555:
+    name: Trial 555 (${{ matrix.os }}, Node ${{ matrix.node }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+        node: ['22.22.0', '24.14.0']
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Verify trigger and record checkout
+        id: source
+        run: |
+          head=$(git rev-parse HEAD)
+          test "$head" = "$GITHUB_SHA"
+          marker=$(git log -1 --format=%B)
+          case "$marker" in
+            'ocbi-555-ctx_337396b53ee4 pair-1 baseline'|'ocbi-555-ctx_337396b53ee4 pair-2 baseline') arm=baseline ;;
+            'ocbi-555-ctx_337396b53ee4 pair-1 pilot'|'ocbi-555-ctx_337396b53ee4 pair-2 pilot') arm=pilot ;;
+            *) echo 'Unrecognized trial commit message' >&2; exit 1 ;;
+          esac
+          tree=$(git rev-parse 'HEAD^{tree}')
+          printf 'marker=%s\nhead=%s\ntree=%s\n' "$marker" "$head" "$tree"
+          printf 'arm=%s\n' "$arm" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: ${{ matrix.node }}
+          package-manager-cache: false
+
+      - name: Capture runner and dependency inputs
+        env:
+          EXPECTED_NODE: ${{ matrix.node }}
+        run: |
+          test "$(node --version)" = "v$EXPECTED_NODE"
+          printf 'ImageOS=%s ImageVersion=%s RUNNER_OS=%s RUNNER_ARCH=%s\n' \
+            "${ImageOS:-unknown}" "${ImageVersion:-unknown}" "$RUNNER_OS" "$RUNNER_ARCH"
+          uname -a
+          node -e 'console.log(JSON.stringify({ node: process.version, platform: process.platform, arch: process.arch }))'
+          npm --version
+          git rev-parse 'HEAD:package-lock.json' 'HEAD:benchmarks/watcher.ts' 'HEAD:tests/watcher-smoke.test.ts'
+
+      - name: Install dependencies
+        id: install
+        env:
+          NPM_CONFIG_CACHE: ${{ runner.temp }}/watcher-trial-555-npm
+        run: npm ci
+
+      - name: Test canonical path semantics
+        run: npx vitest run tests/canonical-path.test.ts
+
+      - name: Record recursive native watcher capability
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: npx vitest run tests/watcher-platform-capability.test.ts
+
+      - name: Measure native watcher behavior
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        run: |
+          unset CHOKIDAR_USEPOLLING CHOKIDAR_INTERVAL
+          npm run benchmark:watcher
+
+      - name: Smoke-test real FileWatcher events
+        if: ${{ !cancelled() && steps.install.outcome == 'success' && steps.source.outputs.arm == 'pilot' }}
+        run: |
+          unset CHOKIDAR_USEPOLLING CHOKIDAR_INTERVAL
+          npx vitest run tests/watcher-smoke.test.ts --reporter=verbose --no-color
