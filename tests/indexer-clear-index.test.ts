@@ -20,6 +20,41 @@ function projectIdentityHash(projectRoot: string): string {
   return hashContent(canonicalPath(projectRoot)).slice(0, 16);
 }
 
+function fullClearMetadataKeys(projectRoot: string): string[] {
+  const identity = projectIdentityHash(projectRoot);
+  return [
+    "index.version",
+    "index.pathStorageVersion",
+    "index.embeddingProvider",
+    "index.embeddingModel",
+    "index.embeddingDimensions",
+    "index.embeddingStrategyVersion",
+    `index.embeddingStrategyVersion.${identity}`,
+    `index.forceReembed.${identity}`,
+    `index.globalBranchMigration.${identity}`,
+    "index.createdAt",
+    "index.updatedAt",
+  ];
+}
+
+function seedFullClearMetadata(db: Database, projectRoot: string): string {
+  for (const key of fullClearMetadataKeys(projectRoot)) {
+    if (db.getMetadata(key) === null) db.setMetadata(key, "fixture");
+  }
+  db.setMetadata("index.unrelated", "keep");
+  const schemaVersion = db.getMetadata("schema_version");
+  expect(schemaVersion).not.toBeNull();
+  return schemaVersion!;
+}
+
+function expectClearedMetadata(db: Database, projectRoot: string, schemaVersion: string): void {
+  for (const key of fullClearMetadataKeys(projectRoot)) {
+    expect(db.getMetadata(key), key).toBeNull();
+  }
+  expect(db.getMetadata("schema_version")).toBe(schemaVersion);
+  expect(db.getMetadata("index.unrelated")).toBe("keep");
+}
+
 describe("indexer clearIndex force rebuild", () => {
   let tempDir: string;
   let sourceFile: string;
@@ -120,7 +155,10 @@ describe("indexer clearIndex force rebuild", () => {
     return trackIndexer(new Indexer(projectRoot, config, "opencode"));
   }
 
-  it("clears persisted embeddings before a force rebuild with new dimensions", async () => {
+  it("resets full clear metadata and clears persisted embeddings before a force rebuild with new dimensions", async () => {
+    vi.stubEnv("HOME", tempHome);
+    vi.stubEnv("USERPROFILE", tempHome);
+
     embeddingDimensions = 8;
     const originalIndexer = createIndexer(tempDir, 8);
     const originalStats = await originalIndexer.index();
@@ -130,15 +168,17 @@ describe("indexer clearIndex force rebuild", () => {
     const dbPath = path.join(tempDir, ".opencode", "index", "codebase.db");
     const seededDb = trackDb(new Database(dbPath));
     expect(seededDb.getStats().embeddingCount).toBeGreaterThan(0);
+    const schemaVersion = seedFullClearMetadata(seededDb, tempDir);
 
     embeddingDimensions = 4;
     const rebuiltIndexer = createIndexer(tempDir, 4);
     await rebuiltIndexer.clearIndex();
 
-    const clearedDb = trackDb(new Database(dbPath));
+    const clearedDb = trackDb(Database.openReadOnly(dbPath));
     expect(clearedDb.getStats().embeddingCount).toBe(0);
     expect(clearedDb.getStats().chunkCount).toBe(0);
     expect(clearedDb.getStats().branchChunkCount).toBe(0);
+    expectClearedMetadata(clearedDb, tempDir, schemaVersion);
 
     const rebuiltStats = await rebuiltIndexer.index();
     expect(rebuiltStats.failedChunks).toBe(0);
@@ -160,6 +200,13 @@ describe("indexer clearIndex force rebuild", () => {
   it("releases the mutation lease when force indexing is cancelled at the clear barrier", async () => {
     const indexer = createIndexer(tempDir, 8);
     await indexer.index();
+    const dbPath = path.join(tempDir, ".opencode", "index", "codebase.db");
+    const seededDb = trackDb(new Database(dbPath));
+    const branch = seededDb.getAllBranches()[0]!;
+    const branchChunkIds = seededDb.getBranchChunkIds(branch);
+    expect(branchChunkIds.length).toBeGreaterThan(0);
+    seededDb.setMetadata("index.version", "clear-barrier-fixture");
+
     const barrier = Promise.withResolvers<void>();
     const enteredBarrier = Promise.withResolvers<void>();
     const internals = indexer as unknown as {
@@ -180,6 +227,9 @@ describe("indexer clearIndex force rebuild", () => {
 
     await expect(operation).rejects.toBeInstanceOf(OperationCancelledError);
     expect(fs.existsSync(path.join(tempDir, ".opencode", "index", "indexing.lock"))).toBe(false);
+    const cancelledDb = trackDb(Database.openReadOnly(dbPath));
+    expect(cancelledDb.getBranchChunkIds(branch)).toEqual(branchChunkIds);
+    expect(cancelledDb.getMetadata("index.version")).toBe("clear-barrier-fixture");
   });
 
   it("releases the mutation lease when a health-check heartbeat cancels the operation", async () => {
@@ -642,7 +692,7 @@ describe("indexer clearIndex force rebuild", () => {
     expect(db.getChunksByFile(projectBFile).length).toBeGreaterThan(0);
   });
 
-  it("allows an incompatible global force reset when the current project is the only indexed tenant", async () => {
+  it("resets full clear metadata on an incompatible global force reset when the current project is the only indexed tenant", async () => {
     vi.stubEnv("HOME", tempHome);
     vi.stubEnv("USERPROFILE", tempHome);
 
@@ -655,14 +705,19 @@ describe("indexer clearIndex force rebuild", () => {
     embeddingDimensions = 8;
     await createIndexer(projectA, 8, "global").index();
 
+    const dbPath = path.join(tempHome, ".opencode", "global-index", "codebase.db");
+    const seededDb = trackDb(new Database(dbPath));
+    expect(seededDb.getStats().embeddingCount).toBeGreaterThan(0);
+    const schemaVersion = seedFullClearMetadata(seededDb, projectA);
+
     embeddingDimensions = 4;
     const rebuiltIndexer = createIndexer(projectA, 4, "global");
     await rebuiltIndexer.clearIndex();
 
-    const dbPath = path.join(tempHome, ".opencode", "global-index", "codebase.db");
-    const db = trackDb(new Database(dbPath));
+    const db = trackDb(Database.openReadOnly(dbPath));
     expect(db.getStats().embeddingCount).toBe(0);
     expect(db.getStats().chunkCount).toBe(0);
+    expectClearedMetadata(db, projectA, schemaVersion);
 
     const rebuiltStats = await rebuiltIndexer.index();
     expect(rebuiltStats.failedChunks).toBe(0);

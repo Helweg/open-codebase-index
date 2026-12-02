@@ -6903,6 +6903,24 @@ export class Indexer {
     });
   }
 
+  private resetCompleteClearMetadata(database: Database, originatingProjectRoot?: string): void {
+    database.deleteMetadata("index.version");
+    database.deleteMetadata("index.pathStorageVersion");
+    database.deleteMetadata("index.embeddingProvider");
+    database.deleteMetadata("index.embeddingModel");
+    database.deleteMetadata("index.embeddingDimensions");
+    database.deleteMetadata("index.embeddingStrategyVersion");
+    // Global recovery resolves the origin here, after the shared keys have been deleted.
+    const projectIdentityHash = originatingProjectRoot === undefined
+      ? this.projectIdentityHash
+      : this.getProjectIdentityHash(originatingProjectRoot);
+    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
+    database.deleteMetadata(this.getProjectForceReembedMetadataKey(projectIdentityHash));
+    database.deleteMetadata(this.getLegacyMigrationMetadataKey(projectIdentityHash));
+    database.deleteMetadata("index.createdAt");
+    database.deleteMetadata("index.updatedAt");
+  }
+
   private clearGlobalIndexDataUnlocked(projectRoot = this.projectRoot): void {
     const { store, invertedIndex, database } = this.requireLoadedIndexState();
     const clearedBranchKeys = database.getAllBranches();
@@ -6923,18 +6941,7 @@ export class Indexer {
     }
     this.clearFailedBatchState();
 
-    database.deleteMetadata("index.version");
-    database.deleteMetadata("index.pathStorageVersion");
-    database.deleteMetadata("index.embeddingProvider");
-    database.deleteMetadata("index.embeddingModel");
-    database.deleteMetadata("index.embeddingDimensions");
-    database.deleteMetadata("index.embeddingStrategyVersion");
-    const projectIdentityHash = this.getProjectIdentityHash(projectRoot);
-    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey(projectIdentityHash));
-    database.deleteMetadata(this.getProjectForceReembedMetadataKey(projectIdentityHash));
-    database.deleteMetadata(this.getLegacyMigrationMetadataKey(projectIdentityHash));
-    database.deleteMetadata("index.createdAt");
-    database.deleteMetadata("index.updatedAt");
+    this.resetCompleteClearMetadata(database, projectRoot);
 
     this.indexCompatibility = this.config.indexing.mode === "structural"
       ? { compatible: true }
@@ -7069,17 +7076,7 @@ export class Indexer {
       this.publishClearedStructuralKeywordCatalog(invertedIndex, database);
     }
 
-    database.deleteMetadata("index.version");
-    database.deleteMetadata("index.pathStorageVersion");
-    database.deleteMetadata("index.embeddingProvider");
-    database.deleteMetadata("index.embeddingModel");
-    database.deleteMetadata("index.embeddingDimensions");
-    database.deleteMetadata("index.embeddingStrategyVersion");
-    database.deleteMetadata(this.getProjectEmbeddingStrategyMetadataKey());
-    database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-    database.deleteMetadata(this.getLegacyMigrationMetadataKey());
-    database.deleteMetadata("index.createdAt");
-    database.deleteMetadata("index.updatedAt");
+    this.resetCompleteClearMetadata(database);
 
     this.indexCompatibility = this.config.indexing.mode === "structural"
       ? { compatible: true }
