@@ -8,6 +8,7 @@ on:
         options:
           - baseline
           - candidate
+          - candidate-coverage-failure
         required: true
       marker:
         description: Unique attempt receipt
@@ -115,7 +116,7 @@ jobs:
         run: npx vitest run tests/watcher-platform-capability.test.ts
       - name: Measure native watcher behavior
         run: npm run benchmark:watcher
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && startsWith(inputs.marker, 'ocbi-558-') && (((inputs.arm == 'baseline' || inputs.arm == 'candidate') && inputs.marker != 'ocbi-558-coverage-failure-once') || (inputs.arm == 'candidate-coverage-failure' && inputs.marker == 'ocbi-558-coverage-failure-once')) }}
   test:
     timeout-minutes: 45
     strategy:
@@ -191,7 +192,7 @@ jobs:
         run: |
           cargo build --release
           npx napi build --release --platform
-        if: inputs.arm == 'candidate'
+        if: inputs.arm == 'candidate' || inputs.arm == 'candidate-coverage-failure'
       - name: Build TypeScript
         run: npm run build:ts
       - name: Run typecheck
@@ -206,6 +207,8 @@ jobs:
         run: npm run test:coverage
         if: inputs.arm == 'baseline'
       - name: Run tests with coverage
+        env:
+          FAILURE_CONTROL: ${{ inputs.arm == 'candidate-coverage-failure' && matrix.node == '22' }}
         run: |
           for output in dist/cli.js dist/cbi.js; do
             if [ ! -s "$output" ]; then
@@ -215,8 +218,22 @@ jobs:
           done
           node -e 'require(`./native/codebase-index-native.linux-${process.arch}-gnu.node`)'
           # Skip the prerequisite builds in pretest:coverage, not the coverage script.
+          if [ "$FAILURE_CONTROL" = true ]; then
+            test "$GITHUB_WORKFLOW_REF" = 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial'
+            test "$(git rev-parse HEAD)" = 53c74d935e3546a427892f0723a4693032d064a3
+            git diff --exit-code HEAD -- tests package.json vitest.config.ts
+            node -e 'require("node:assert/strict").strictEqual(process.versions.node.split(".")[0], "22")'
+            fault=tests/ocbi-558-coverage-failure-control.test.ts
+            (set -o noclobber; : > "$fault")
+            trap 'rm -- "$fault"' EXIT
+            printf '%s\n' \
+              'import { expect, test } from "vitest";' \
+              'test("OCBI_558_COVERAGE_FAILURE_CONTROL", () => {' \
+              '  expect(false, "OCBI_558_COVERAGE_FAILURE_CONTROL").toBe(true);' \
+              '});' > "$fault"
+          fi
           npm --ignore-scripts run test:coverage
-        if: inputs.arm == 'candidate'
+        if: inputs.arm == 'candidate' || inputs.arm == 'candidate-coverage-failure'
       - name: Trial post-coverage build output receipt
         shell: bash
         run: |
@@ -338,7 +355,7 @@ jobs:
         run: |
           node scripts/smoke-test-built-cli.mjs
           npm run smoke:package -- --consumer-only
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && startsWith(inputs.marker, 'ocbi-558-') && (((inputs.arm == 'baseline' || inputs.arm == 'candidate') && inputs.marker != 'ocbi-558-coverage-failure-once') || (inputs.arm == 'candidate-coverage-failure' && inputs.marker == 'ocbi-558-coverage-failure-once')) }}
   macos-consumer:
     runs-on: macos-latest
     timeout-minutes: 45
@@ -397,6 +414,6 @@ jobs:
             ${{ runner.temp }}/package-compat-macos/report.json
           if-no-files-found: warn
           retention-days: 14
-    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && startsWith(inputs.marker, 'ocbi-558-') && (((inputs.arm == 'baseline' || inputs.arm == 'candidate') && inputs.marker != 'ocbi-558-coverage-failure-once') || (inputs.arm == 'candidate-coverage-failure' && inputs.marker == 'ocbi-558-coverage-failure-once')) }}
 run-name: "OCBI #558 ${{ inputs.marker }} ${{ inputs.arm }}"
 cache-mode: read
