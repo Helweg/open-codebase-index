@@ -35,14 +35,14 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          ref: ${{ inputs.arm == 'baseline' && '8a9f0ead0a51e9dbe50761d9a69a2e3bf8b23332' || '53c74d935e3546a427892f0723a4693032d064a3' }}
           persist-credentials: false
       - &a1
         name: Trial source receipt
         shell: bash
         env:
-          sha: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
-          tree: ${{ inputs.arm == 'baseline' && 'a1b233793ba5851081c7eb17c13541c0642b5535' || 'f12a70dddcf4cec9edf7f6c9ec64bd1b891dd9ac' }}
+          sha: ${{ inputs.arm == 'baseline' && '8a9f0ead0a51e9dbe50761d9a69a2e3bf8b23332' || '53c74d935e3546a427892f0723a4693032d064a3' }}
+          tree: ${{ inputs.arm == 'baseline' && '89880d9c8aca6b3e58ff6f6fe017fbf2360439f7' || 'bf1c28813637c803c82e6d152fe5d7da3f7fb222' }}
           workflowBlob: ${{ inputs.arm == 'baseline' && '548fc2ddf133c45d0144976e4c311ae91dd05c52' || '7688081e5b090ce815193a651ff804f408db5ad2' }}
           workflowSha256: ${{ inputs.arm == 'baseline' && 'a7f7cc3969e4629ece51e1211b9a318c27410da4a5b9940246d300d050655090' || '5e3a30e9e1a981968ecc5fcf831bbc64f536bb015722663dcc47efcc4c66de9c' }}
           npmLockSha256: ${{ inputs.arm == 'baseline' && 'f0a84b79806ff488d5ef207e73ecf5734eb5335e1a6e8320ee2b8ea6fe998ec2' || 'f0a84b79806ff488d5ef207e73ecf5734eb5335e1a6e8320ee2b8ea6fe998ec2' }}
@@ -128,7 +128,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          ref: ${{ inputs.arm == 'baseline' && '8a9f0ead0a51e9dbe50761d9a69a2e3bf8b23332' || '53c74d935e3546a427892f0723a4693032d064a3' }}
           persist-credentials: false
       - *a1
       - name: Setup Node.js
@@ -345,7 +345,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          ref: ${{ inputs.arm == 'baseline' && '8a9f0ead0a51e9dbe50761d9a69a2e3bf8b23332' || '53c74d935e3546a427892f0723a4693032d064a3' }}
           persist-credentials: false
       - *a1
       - name: Setup Node.js
