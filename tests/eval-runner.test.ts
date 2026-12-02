@@ -7,7 +7,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { runEvaluation, runSweep } from "../src/eval/runner.js";
 import { loadParsedConfig } from "../src/eval/runner-config.js";
-import { Indexer } from "../src/indexer/index.js";
+import type { EvalRunOptions } from "../src/eval/types.js";
+import { Indexer, type StatusResult } from "../src/indexer/index.js";
 import { resolveCodebaseContext } from "../src/tools/context.js";
 import * as operationRuntime from "../src/tools/operation-runtime.js";
 import { resetAutoIndexCoordinatorsForTests } from "../src/utils/auto-index.js";
@@ -980,6 +981,134 @@ describe("eval runner", () => {
     expect(result.perQuery[1].results).toEqual(expect.arrayContaining([
       expect.objectContaining({ name: callerName, graphDirection: "caller" }),
     ]));
+  });
+
+  describe("structural CI", () => {
+    const configPath = "eval-structural.json";
+    const datasetPath = "benchmarks/golden/structural.json";
+    const budgetPath = "benchmarks/budgets/structural.json";
+    const outputRoot = "benchmarks/results";
+    let options: EvalRunOptions;
+
+    beforeEach(() => {
+      options = { projectRoot: tempDir, configPath, datasetPath, budgetPath, outputRoot, ciMode: true, reindex: false };
+      writeFileSync(path.join(tempDir, configPath), JSON.stringify({
+        scope: "project",
+        indexPath: path.join(tempDir, ".opencode", "index"),
+        embeddingProvider: "custom",
+        customProvider: { baseUrl: "http://localhost:11434/v1", model: "fixture", dimensions: 8 },
+        indexing: { mode: "structural", watchFiles: false, autoIndex: false, autoGc: false, requireProjectMarker: false },
+        search: { minScore: 0 },
+      }));
+      writeFileSync(path.join(tempDir, budgetPath), JSON.stringify({
+        name: "structural-hit", thresholds: { minHitAt5: 1 },
+      }));
+    });
+
+    afterEach(() => {
+      expect(fetchSpy).not.toHaveBeenCalled();
+    });
+
+    function writeQuery(expected: { filePath: string; symbol: string; branch?: string }): void {
+      writeFileSync(path.join(tempDir, datasetPath), JSON.stringify({
+        version: "2.3.0", name: "structural",
+        queries: [{
+          id: "rank-hybrid", query: "find rankHybridResults", queryType: "definition", retrievalMode: "context",
+          args: { symbol: "rankHybridResults" }, expected,
+        }],
+      }));
+    }
+
+    async function readIndexStatus(): Promise<StatusResult> {
+      const indexer = new Indexer(tempDir, loadParsedConfig(tempDir, configPath), "opencode");
+      try {
+        return await indexer.getStatus();
+      } finally {
+        await indexer.close();
+      }
+    }
+
+    function expectArtifacts(outputDir: string, hitAt5: number, gateReport: string): void {
+      const summary = JSON.parse(readFileSync(path.join(outputDir, "summary.json"), "utf-8"));
+      expect(summary.metrics.hitAt5).toBe(hitAt5);
+      const perQuery = JSON.parse(readFileSync(path.join(outputDir, "per-query.json"), "utf-8"));
+      expect(perQuery.queries).toEqual([expect.objectContaining({ hitAt5: hitAt5 === 1 })]);
+      expect(readFileSync(path.join(outputDir, "summary.md"), "utf-8")).toContain(gateReport);
+    }
+
+    it.each([false, true])("passes on a ready zero-vector catalog (reindex: %s)", async (reindex) => {
+      writeQuery({ filePath: "src/indexer/index.ts", symbol: "rankHybridResults" });
+      const result = await runEvaluation({ ...options, reindex });
+
+      const status = await readIndexStatus();
+      expect(status).toMatchObject({ indexed: true, mode: "structural", vectorCount: 0 });
+      expect(status.branchReadiness?.activeCatalogChunkCount).toBeGreaterThan(0);
+      expect(result.perQuery[0]?.hitAt1).toBe(true);
+      expect(result.perQuery[0]?.results[0]).toMatchObject({
+        filePath: path.join(tempDir, "src", "indexer", "index.ts"), name: "rankHybridResults",
+      });
+      expect(result.gate).toMatchObject({ passed: true, violations: [] });
+      expectArtifacts(result.outputDir, 1, "- Result: PASS");
+    });
+
+    it("writes normal artifacts when a ready catalog violates the hit budget", async () => {
+      writeQuery({ filePath: "src/missing.ts", symbol: "missingEvidence" });
+      const result = await runEvaluation(options);
+
+      const message = "Hit@5 0.0000 is below minimum 1.0000";
+      expect(result.gate).toMatchObject({ passed: false, violations: [{ metric: "minHitAt5", message }] });
+      expectArtifacts(result.outputDir, 0, `minHitAt5: ${message}`);
+    });
+
+    async function expectReadinessFailure(): Promise<void> {
+      // The runner's branch check would throw a different error on query-loop entry.
+      writeQuery({ filePath: "src/indexer/index.ts", symbol: "rankHybridResults", branch: "wrong-branch" });
+      await expect(runEvaluation(options)).rejects.toThrow(
+        /^Evaluation structural index is not ready: the active branch catalog is empty or unusable\.$/,
+      );
+      expect(existsSync(path.join(tempDir, outputRoot))).toBe(false);
+    }
+
+    it("rejects empty structural input before querying or writing output", async () => {
+      rmSync(path.join(tempDir, "src"), { recursive: true });
+      await expectReadinessFailure();
+    });
+
+    it("rejects an empty active catalog despite retained chunks on another branch", async () => {
+      for (const name of Object.keys(process.env)) {
+        if (/^GIT_/i.test(name)) vi.stubEnv(name, undefined);
+      }
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+      vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
+      vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
+      const hooksPath = path.join(tempDir, "empty-hooks");
+      mkdirSync(hooksPath);
+      const git = (...args: string[]) => execFileSync("git", [
+        "-c", "user.name=Eval Test", "-c", "user.email=eval@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${hooksPath}`, ...args,
+      ], { cwd: tempDir, stdio: "pipe" });
+      git("init", "--template=", "-b", "empty");
+      git("commit", "--allow-empty", "-m", "Empty source");
+      git("switch", "-c", "retained");
+      git("add", "--", "src");
+      git("commit", "-m", "Searchable source");
+
+      const retainedIndexer = new Indexer(tempDir, loadParsedConfig(tempDir, configPath), "opencode");
+      try {
+        await retainedIndexer.index();
+        const status = await retainedIndexer.getStatus();
+        expect(status).toMatchObject({ currentBranch: "retained", indexed: true });
+        expect(status.branchReadiness?.activeCatalogChunkCount).toBeGreaterThan(0);
+      } finally {
+        await retainedIndexer.close();
+      }
+      git("switch", "empty");
+      await expectReadinessFailure();
+
+      const status = await readIndexStatus();
+      expect(status).toMatchObject({ currentBranch: "empty", branchReadiness: { activeCatalogChunkCount: 0 } });
+      expect(status.indexedChunkCount).toBeGreaterThan(0);
+    });
   });
 
   it("fails fast when reindexing produces no searchable vectors", async () => {
