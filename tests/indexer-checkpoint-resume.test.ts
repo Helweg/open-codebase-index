@@ -136,6 +136,24 @@ describe("indexer checkpoint resume", () => {
     };
   }
 
+  function writeInterruptedGlobalClearLease(kbDir: string): void {
+    // The recorded scope belongs to A, not whichever project reclaims the lease.
+    const deadProcess = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+    const lockPath = path.join(indexDir, "indexing.lock");
+    fs.mkdirSync(lockPath, { recursive: true });
+    fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
+      pid: deadProcess.pid!,
+      hostname: os.hostname(),
+      startedAt: new Date().toISOString(),
+      operation: "clear",
+      token: "11111111-1111-4111-8111-111111111111",
+      recoveryProtocolVersion: 1,
+      projectRoot: projectDir,
+      scopedRoots: [canonicalPath(projectDir), canonicalPath(kbDir)],
+      clearRecovery: getClearRecoveryState(),
+    }));
+  }
+
   beforeEach(() => {
     failEmbeddingText = null;
     projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-project-"));
@@ -1063,23 +1081,7 @@ describe("indexer checkpoint resume", () => {
     await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
     await createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).index();
 
-    // Simulate a crashed clear started by project A: the lease records the
-    // originating project scope so the recovery replays the clear against A
-    // instead of the project that reclaims the lease.
-    const deadProcess = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
-    const lockPath = path.join(indexDir, "indexing.lock");
-    fs.mkdirSync(lockPath, { recursive: true });
-    fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
-      pid: deadProcess.pid!,
-      hostname: os.hostname(),
-      startedAt: new Date().toISOString(),
-      operation: "clear",
-      token: "11111111-1111-4111-8111-111111111111",
-      recoveryProtocolVersion: 1,
-      projectRoot: projectDir,
-      scopedRoots: [canonicalPath(projectDir), canonicalPath(kbDir)],
-      clearRecovery: getClearRecoveryState(),
-    }));
+    writeInterruptedGlobalClearLease(kbDir);
 
     // Project B reclaims the lease. The recovery must clear A's data (and the
     // shared knowledge base) while preserving B's checkpointed data. B's run
@@ -1112,6 +1114,70 @@ describe("indexer checkpoint resume", () => {
     fs.rmSync(projectBDir, { recursive: true, force: true });
     fs.rmSync(kbDir, { recursive: true, force: true });
     fs.rmSync(tempHome, { recursive: true, force: true });
+  });
+
+  it("replays full clear metadata against the indexed origin when an unindexed project reclaims the lease", async () => {
+    const tempHome = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-home-"));
+    vi.stubEnv("HOME", tempHome);
+    vi.stubEnv("USERPROFILE", tempHome);
+    const { projectBDir, kbDir } = setupGlobalScope();
+
+    function projectMetadataKeys(projectRoot: string): string[] {
+      const identity = projectIdentityHash(projectRoot);
+      return [
+        `index.embeddingStrategyVersion.${identity}`,
+        `index.forceReembed.${identity}`,
+        `index.globalBranchMigration.${identity}`,
+      ];
+    }
+
+    const resetKeys = [
+      "index.version",
+      "index.pathStorageVersion",
+      "index.embeddingProvider",
+      "index.embeddingModel",
+      "index.embeddingDimensions",
+      "index.embeddingStrategyVersion",
+      ...projectMetadataKeys(projectDir),
+      "index.createdAt",
+      "index.updatedAt",
+    ];
+    const preservedKeys = [...projectMetadataKeys(projectBDir), "index.unrelated"];
+    const dbPath = path.join(indexDir, "codebase.db");
+
+    try {
+      // Only A has catalog rows or vectors; B contributes metadata sentinels only.
+      await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
+      const seededDb = new Database(dbPath);
+      try {
+        expect(seededDb.getChunksByName("alphaOne").length).toBeGreaterThan(0);
+        for (const key of resetKeys) {
+          if (seededDb.getMetadata(key) === null) seededDb.setMetadata(key, "origin-fixture");
+        }
+        for (const key of preservedKeys) seededDb.setMetadata(key, "keep");
+      } finally {
+        seededDb.close();
+      }
+
+      writeInterruptedGlobalClearLease(kbDir);
+      const retry = await createGlobalIndexer(projectBDir, "checkpoint-test-model", kbDir).retryFailedBatches();
+      expect(retry.remaining).toBe(0);
+
+      const db = Database.openReadOnly(dbPath);
+      try {
+        expect(db.getStats().chunkCount).toBe(0);
+        expect(db.getStats().branchChunkCount).toBe(0);
+        expect(db.getStats().embeddingCount).toBe(0);
+        for (const key of resetKeys) expect(db.getMetadata(key), key).toBeNull();
+        for (const key of preservedKeys) expect(db.getMetadata(key), key).toBe("keep");
+      } finally {
+        db.close();
+      }
+    } finally {
+      fs.rmSync(projectBDir, { recursive: true, force: true });
+      fs.rmSync(kbDir, { recursive: true, force: true });
+      fs.rmSync(tempHome, { recursive: true, force: true });
+    }
   });
 
   it("cross-project clear recovery preserves the reclaiming project branch catalog", async () => {
