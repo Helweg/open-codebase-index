@@ -83,6 +83,8 @@ jobs:
 
       - name: Build native module
         working-directory: native
+        env:
+          RUSTFLAGS: '-C target-cpu=generic'
         run: |
           cargo build --release
           npx napi build --release --platform
@@ -103,7 +105,16 @@ jobs:
         run: npm run benchmark:cross-repo:sources:check
 
       - name: Run tests with coverage
-        run: npm run test:coverage
+        run: |
+          for output in dist/cli.js dist/cbi.js; do
+            if [ ! -s "$output" ]; then
+              echo "Missing or empty TypeScript build output: $output" >&2
+              exit 1
+            fi
+          done
+          node -e 'require(`./native/codebase-index-native.linux-${process.arch}-gnu.node`)'
+          # Skip the prerequisite builds in pretest:coverage, not the coverage script.
+          npm --ignore-scripts run test:coverage
 
       - name: Smoke-test packed CLI and TypeScript consumer identities
         run: |
