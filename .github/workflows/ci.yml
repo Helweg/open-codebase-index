@@ -1,109 +1,210 @@
 name: CI
-
 on:
   workflow_dispatch:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
-
+    inputs:
+      arm:
+        description: Frozen source arm
+        type: choice
+        options:
+          - baseline
+          - candidate
+        required: true
+      marker:
+        description: Unique attempt receipt
+        type: string
+        required: true
+      workflow_sha:
+        description: Preverified immutable dispatcher commit SHA
+        type: string
+        required: true
 permissions:
   contents: read
-
 jobs:
   path-semantics:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
-        node: ['22', '24']
+        os:
+          - ubuntu-latest
+          - macos-latest
+          - windows-latest
+        node:
+          - "22"
+          - "24"
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          persist-credentials: false
+      - &a1
+        name: Trial source receipt
+        shell: bash
+        env:
+          sha: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          tree: ${{ inputs.arm == 'baseline' && 'a1b233793ba5851081c7eb17c13541c0642b5535' || 'f12a70dddcf4cec9edf7f6c9ec64bd1b891dd9ac' }}
+          workflowBlob: ${{ inputs.arm == 'baseline' && '548fc2ddf133c45d0144976e4c311ae91dd05c52' || '7688081e5b090ce815193a651ff804f408db5ad2' }}
+          workflowSha256: ${{ inputs.arm == 'baseline' && 'a7f7cc3969e4629ece51e1211b9a318c27410da4a5b9940246d300d050655090' || '5e3a30e9e1a981968ecc5fcf831bbc64f536bb015722663dcc47efcc4c66de9c' }}
+          npmLockSha256: ${{ inputs.arm == 'baseline' && 'f0a84b79806ff488d5ef207e73ecf5734eb5335e1a6e8320ee2b8ea6fe998ec2' || 'f0a84b79806ff488d5ef207e73ecf5734eb5335e1a6e8320ee2b8ea6fe998ec2' }}
+          cargoLockSha256: ${{ inputs.arm == 'baseline' && 'c08e7ca85097b7c67cb0c552a7e130c94a1c25c930f5e809e00eb6c1a8f25bf6' || 'c08e7ca85097b7c67cb0c552a7e130c94a1c25c930f5e809e00eb6c1a8f25bf6' }}
+        run: |
+          node -e '
+              const {execFileSync} = require("node:child_process");
+              const {createHash} = require("node:crypto");
+              const fs = require("node:fs");
+              const git = (...args) => execFileSync("git", args);
+              const hash = data => createHash("sha256").update(data).digest("hex");
+              const actual = {sha: String(git("rev-parse", "HEAD")).trim(),
+                tree: String(git("rev-parse", "HEAD^{tree}")).trim(),
+                workflowBlob: String(git("rev-parse", "HEAD:.github/workflows/ci.yml")).trim(),
+                workflowSha256: hash(git("show", "HEAD:.github/workflows/ci.yml")),
+                npmLockSha256: hash(git("show", "HEAD:package-lock.json")),
+                cargoLockSha256: hash(git("show", "HEAD:native/Cargo.lock"))};
+              console.log(JSON.stringify({actual, workflow: process.env.GITHUB_WORKFLOW_REF,
+                workflowSha: process.env.GITHUB_WORKFLOW_SHA,
+                runId: process.env.GITHUB_RUN_ID, attempt: process.env.GITHUB_RUN_ATTEMPT,
+                checkoutLocks: ["package-lock.json", "native/Cargo.lock"].map(file => [file, hash(fs.readFileSync(file))])}));
+              for (const [key, value] of Object.entries(actual)) require("node:assert/strict").strictEqual(value, process.env[key], key);
+              git("diff", "--exit-code", "HEAD", "--", ".github/workflows/ci.yml", "package-lock.json", "native/Cargo.lock");
+            '
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ matrix.node }}
-          cache: 'npm'
-
+          package-manager-cache: false
+      - &a2
+        name: Trial toolchain receipt
+        shell: bash
+        run: |
+          printf "runner=%s/%s image=%s/%s\n" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          node --version
+          npm --version
+      - &a3
+        name: Trial npm cache path and architecture
+        id: trial-npm-config
+        shell: bash
+        run: |
+          node -e '
+              const cache = require("node:child_process").execSync("npm config get cache", {encoding: "utf8"}).trim();
+              if (!cache || /[\r\n]/.test(cache)) throw Error("Missing or invalid npm cache path");
+              require("node:fs").appendFileSync(process.env.GITHUB_OUTPUT, "path=" + cache + "\narch=" + require("node:os").arch() + "\n");
+            '
+      - &a4
+        name: Trial restore npm cache
+        id: trial-npm-restore
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25
+        with:
+          path: ${{ steps.trial-npm-config.outputs.path }}
+          key: node-cache-${{ runner.os }}-${{ steps.trial-npm-config.outputs.arch }}-npm-${{ hashFiles('package-lock.json') }}
+          fail-on-cache-miss: "true"
+      - &a5
+        name: Trial verify exact npm cache
+        shell: bash
+        env:
+          EXACT: ${{ steps.trial-npm-restore.outputs.cache-hit }}
+          REQUESTED: ${{ steps.trial-npm-restore.outputs.cache-primary-key }}
+          MATCHED: ${{ steps.trial-npm-restore.outputs.cache-matched-key }}
+        run: |
+          printf "npm exact=%s requested=%s matched=%s\n" "$EXACT" "$REQUESTED" "$MATCHED"
+          test "$EXACT" = true && test -n "$MATCHED" && test "$MATCHED" = "$REQUESTED"
       - name: Install dependencies
         run: npm ci
-
       - name: Test canonical path semantics
         run: npx vitest run tests/canonical-path.test.ts
-
       - name: Record recursive native watcher capability
         run: npx vitest run tests/watcher-platform-capability.test.ts
-
       - name: Measure native watcher behavior
         run: npm run benchmark:watcher
-
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
   test:
     timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
-        node: ['22', '24']
+        node:
+          - "22"
+          - "24"
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          persist-credentials: false
+      - *a1
       - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
           node-version: ${{ matrix.node }}
-          cache: 'npm'
-
+          package-manager-cache: false
+      - *a2
+      - *a3
+      - *a4
+      - *a5
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9
         with:
           toolchain: stable
           components: clippy, rustfmt
-
       - name: Cache Cargo
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae
         with:
           workspaces: native -> target
-
+          save-if: "false"
+        id: trial-cargo-restore
+      - &a6
+        name: Trial verify exact Cargo cache
+        shell: bash
+        env:
+          EXACT: ${{ steps.trial-cargo-restore.outputs.cache-hit }}
+        run: |
+          printf "Cargo exact=%s; read requested/matched keys in Cache Cargo log\n" "$EXACT"
+          test "$EXACT" = true
+      - &a7
+        name: Trial Rust and build toolchain receipt
+        shell: bash
+        run: |
+          rustc -vV
+          cargo -V
+          cc --version
+          c++ --version
       - name: Install dependencies
         run: npm ci
-
       - name: Check Rust formatting
         working-directory: native
         run: cargo fmt --check
-
       - name: Run Clippy
         working-directory: native
         run: cargo clippy -- -D warnings
-
       - name: Run Rust tests
         working-directory: native
         run: cargo test
-
       - name: Build native module
         working-directory: native
-        env:
-          RUSTFLAGS: '-C target-cpu=generic'
         run: |
           cargo build --release
           npx napi build --release --platform
-
+        if: inputs.arm == 'baseline'
+      - name: Build native module
+        working-directory: native
+        env:
+          RUSTFLAGS: -C target-cpu=generic
+        run: |
+          cargo build --release
+          npx napi build --release --platform
+        if: inputs.arm == 'candidate'
       - name: Build TypeScript
         run: npm run build:ts
-
       - name: Run typecheck
         run: npm run typecheck
-
       - name: Run lint
         run: npm run lint
-
       - name: Validate frozen cross-repo benchmark inputs and comparator contracts
         run: npm run benchmark:cross-repo:check
-
       - name: Validate frozen cross-repo source evidence against pinned revisions
         run: npm run benchmark:cross-repo:sources:check
-
+      - name: Run tests with coverage
+        run: npm run test:coverage
+        if: inputs.arm == 'baseline'
       - name: Run tests with coverage
         run: |
           for output in dist/cli.js dist/cbi.js; do
@@ -115,23 +216,35 @@ jobs:
           node -e 'require(`./native/codebase-index-native.linux-${process.arch}-gnu.node`)'
           # Skip the prerequisite builds in pretest:coverage, not the coverage script.
           npm --ignore-scripts run test:coverage
-
+        if: inputs.arm == 'candidate'
+      - name: Trial post-coverage build output receipt
+        shell: bash
+        run: |
+          node --input-type=module -e '
+              import {readdirSync, readFileSync} from "node:fs";
+              import {createHash} from "node:crypto";
+              import {createRequire} from "node:module";
+              const addon = "native/codebase-index-native.linux-" + process.arch + "-gnu.node";
+              createRequire(import.meta.url)(process.cwd() + "/" + addon);
+              const files = readdirSync("dist", {recursive: true, withFileTypes: true})
+                .filter(entry => entry.isFile()).map(entry => entry.parentPath + "/" + entry.name).sort();
+              if (!files.includes("dist/cli.js") || !files.includes("dist/cbi.js")) throw Error("Missing CLI outputs");
+              for (const file of [addon, ...files]) console.log(createHash("sha256").update(readFileSync(file)).digest("hex"), file);
+            '
       - name: Smoke-test packed CLI and TypeScript consumer identities
         run: |
           packed="${RUNNER_TEMP}/packed-cli-node-${{ matrix.node }}"
           npm run smoke:package -- --output-dir "$packed"
           node scripts/publish-validated-packages.mjs "$packed/validated-packages.json" --check-only
-
       - name: Check published-to-candidate index compatibility
         if: matrix.node == '24'
         run: |
           npm run smoke:compatibility -- \
             --packages "${RUNNER_TEMP}/packed-cli-node-${{ matrix.node }}/validated-packages.json" \
             --output-dir "${RUNNER_TEMP}/package-compat-node-${{ matrix.node }}"
-
       - name: Upload package compatibility evidence
         if: always() && matrix.node == '24'
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: package-compat-linux-node-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -141,30 +254,26 @@ jobs:
             ${{ runner.temp }}/package-compat-node-${{ matrix.node }}/report.json
           if-no-files-found: warn
           retention-days: 14
-
       - name: Report watcher capture status
         if: failure()
         run: node scripts/report-watcher-captures.mjs
-
       - name: Upload watcher capture status
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: watcher-capture-status-node-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ocbi-watcher-capture-status/
           if-no-files-found: error
           retention-days: 14
-
       - name: Upload watcher failure diagnostics
         if: failure()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: watcher-failures-node-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ocbi-watcher-failures/
           if-no-files-found: ignore
           include-hidden-files: true
           retention-days: 14
-
       - name: Start mock embeddings server for eval smoke
         run: |
           node scripts/eval-mock-embeddings-server.mjs > /tmp/eval-mock-embeddings.log 2>&1 &
@@ -182,100 +291,103 @@ jobs:
             echo "Mock embeddings server failed health check"
             exit 1
           fi
-
       - name: Run eval harness smoke check (mock embeddings)
         run: |
           npm run eval:smoke -- --output "${RUNNER_TEMP}/eval-smoke/node-${{ matrix.node }}"
-
       - name: Upload eval smoke outputs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: eval-smoke-node-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/eval-smoke/node-${{ matrix.node }}
           if-no-files-found: warn
           retention-days: 14
-
       - name: Run pre-edit context eval gate (mock embeddings)
         run: |
           npm run eval:pre-edit:ci -- --output "${RUNNER_TEMP}/eval-pre-edit/node-${{ matrix.node }}"
-
       - name: Upload pre-edit context eval outputs
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: eval-pre-edit-node-${{ matrix.node }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/eval-pre-edit/node-${{ matrix.node }}
           if-no-files-found: warn
           retention-days: 14
-
       - name: Stop mock embeddings server
         if: always()
         run: |
           if [ -f /tmp/eval-mock-embeddings.pid ]; then
             kill "$(cat /tmp/eval-mock-embeddings.pid)" || true
           fi
-
       - name: Setup minimum supported Node.js
         if: matrix.node == '22'
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
         with:
-          node-version: '22.22.0'
-
+          node-version: 22.22.0
+      - name: Trial toolchain receipt
+        shell: bash
+        run: |
+          printf "runner=%s/%s image=%s/%s\n" "$RUNNER_OS" "$RUNNER_ARCH" "${ImageOS:-unknown}" "${ImageVersion:-unknown}"
+          node --version
+          npm --version
+        if: matrix.node == '22'
       - name: Smoke-test minimum supported runtime
         if: matrix.node == '22'
         env:
-          npm_config_engine_strict: 'true'
+          npm_config_engine_strict: "true"
         run: |
           node scripts/smoke-test-built-cli.mjs
           npm run smoke:package -- --consumer-only
-
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
   macos-consumer:
     runs-on: macos-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Setup Node.js
-        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
-          node-version: '24'
-          cache: 'npm'
-
+          ref: ${{ inputs.arm == 'baseline' && '7f2241b62521bd54b4a75530414c3d52db26671c' || 'edc8ddb2cd291b5b6ba036b1c2a79bd324cd393e' }}
+          persist-credentials: false
+      - *a1
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: "24"
+          package-manager-cache: false
+      - *a2
+      - *a3
+      - *a4
+      - *a5
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@efa25f7f19611383d5b0ccf2d1c8914531636bf9
         with:
           toolchain: stable
-
       - name: Cache Cargo
         uses: Swatinem/rust-cache@42dc69e1aa15d09112580998cf2ef0119e2e91ae
         with:
           workspaces: native -> target
-
+          save-if: "false"
+        id: trial-cargo-restore
+      - *a6
+      - *a7
       - name: Install dependencies
         run: npm ci
-
       - name: Build native module and TypeScript
         run: npm run build
-
       - name: Test native-backed context and omp contracts
         run: npx vitest run tests/tools-utils.test.ts tests/context-evidence-acceptance.test.ts tests/omp-package.test.ts
-
       - name: Smoke-test packed MCP and omp entrypoints
         run: |
           packed="${RUNNER_TEMP}/packed-cli-macos"
           npm run smoke:package -- --output-dir "$packed"
           node scripts/publish-validated-packages.mjs "$packed/validated-packages.json" --check-only
-
       - name: Check published-to-candidate index compatibility
         run: |
           npm run smoke:compatibility -- \
             --packages "${RUNNER_TEMP}/packed-cli-macos/validated-packages.json" \
             --output-dir "${RUNNER_TEMP}/package-compat-macos"
-
       - name: Upload package compatibility evidence
         if: always()
-        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         with:
           name: package-compat-macos-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
@@ -285,3 +397,6 @@ jobs:
             ${{ runner.temp }}/package-compat-macos/report.json
           if-no-files-found: warn
           retention-days: 14
+    if: ${{ github.event_name == 'workflow_dispatch' && github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-558-isolated-trial' && github.workflow_ref == 'Helweg/open-codebase-index/.github/workflows/ci.yml@refs/heads/ocbi-558-isolated-trial' && github.workflow_sha == github.sha && github.sha == inputs.workflow_sha && github.run_attempt == '1' && (inputs.arm == 'baseline' || inputs.arm == 'candidate') && startsWith(inputs.marker, 'ocbi-558-') }}
+run-name: "OCBI #558 ${{ inputs.marker }} ${{ inputs.arm }}"
+cache-mode: read
