@@ -1028,6 +1028,36 @@ describe("eval runner", () => {
       }
     }
 
+    async function indexFixture(): Promise<StatusResult> {
+      const indexer = new Indexer(tempDir, loadParsedConfig(tempDir, configPath), "opencode");
+      try {
+        await indexer.index();
+        return await indexer.getStatus();
+      } finally {
+        await indexer.close();
+      }
+    }
+
+    function initFixtureGit(branch: string): (...args: string[]) => Buffer {
+      for (const name of Object.keys(process.env)) {
+        if (/^GIT_/i.test(name)) vi.stubEnv(name, undefined);
+      }
+      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
+      vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
+      vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
+      const gitConfigHome = path.join(tempDir, "git-config-home");
+      mkdirSync(gitConfigHome);
+      vi.stubEnv("XDG_CONFIG_HOME", gitConfigHome);
+      const hooksPath = path.join(tempDir, "empty-hooks");
+      mkdirSync(hooksPath);
+      const git = (...args: string[]) => execFileSync("git", [
+        "-c", "user.name=Eval Test", "-c", "user.email=eval@example.invalid",
+        "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${hooksPath}`, ...args,
+      ], { cwd: tempDir, stdio: "pipe" });
+      git("init", "--template=", "-b", branch);
+      return git;
+    }
+
     function expectArtifacts(outputDir: string, hitAt5: number, gateReport: string): void {
       const summary = JSON.parse(readFileSync(path.join(outputDir, "summary.json"), "utf-8"));
       expect(summary.metrics.hitAt5).toBe(hitAt5);
@@ -1037,12 +1067,31 @@ describe("eval runner", () => {
     }
 
     it.each([false, true])("passes on a ready zero-vector catalog (reindex: %s)", async (reindex) => {
+      if (reindex) {
+        const git = initFixtureGit("active");
+        git("add", "--", "src");
+        git("commit", "-m", "Active source");
+        git("switch", "-c", "retained");
+        writeFileSync(path.join(tempDir, "src", "retained-only.ts"), "export function retainedOnly() { return 42; }\n");
+        git("add", "--", "src/retained-only.ts");
+        git("commit", "-m", "Retained-only source");
+        await indexFixture();
+        git("switch", "active");
+        const before = await readIndexStatus();
+        expect(before.branchReadiness?.activeCatalogChunkCount).toBe(0);
+        expect(before.indexedChunkCount).toBeGreaterThan(0);
+      }
+
       writeQuery({ filePath: "src/indexer/index.ts", symbol: "rankHybridResults" });
       const result = await runEvaluation({ ...options, reindex });
 
       const status = await readIndexStatus();
       expect(status).toMatchObject({ indexed: true, mode: "structural", vectorCount: 0 });
       expect(status.branchReadiness?.activeCatalogChunkCount).toBeGreaterThan(0);
+      if (reindex) {
+        // Incremental indexing preserves other branch catalogs; a force rebuild clears them.
+        expect(status.indexedChunkCount).toBe(status.branchReadiness?.activeCatalogChunkCount);
+      }
       expect(result.perQuery[0]?.hitAt1).toBe(true);
       expect(result.perQuery[0]?.results[0]).toMatchObject({
         filePath: path.join(tempDir, "src", "indexer", "index.ts"), name: "rankHybridResults",
@@ -1075,33 +1124,15 @@ describe("eval runner", () => {
     });
 
     it("rejects an empty active catalog despite retained chunks on another branch", async () => {
-      for (const name of Object.keys(process.env)) {
-        if (/^GIT_/i.test(name)) vi.stubEnv(name, undefined);
-      }
-      vi.stubEnv("GIT_CONFIG_NOSYSTEM", "1");
-      vi.stubEnv("GIT_ATTR_NOSYSTEM", "1");
-      vi.stubEnv("GIT_CONFIG_GLOBAL", path.join(tempDir, "fixture.gitconfig"));
-      const hooksPath = path.join(tempDir, "empty-hooks");
-      mkdirSync(hooksPath);
-      const git = (...args: string[]) => execFileSync("git", [
-        "-c", "user.name=Eval Test", "-c", "user.email=eval@example.invalid",
-        "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${hooksPath}`, ...args,
-      ], { cwd: tempDir, stdio: "pipe" });
-      git("init", "--template=", "-b", "empty");
+      const git = initFixtureGit("empty");
       git("commit", "--allow-empty", "-m", "Empty source");
       git("switch", "-c", "retained");
       git("add", "--", "src");
       git("commit", "-m", "Searchable source");
 
-      const retainedIndexer = new Indexer(tempDir, loadParsedConfig(tempDir, configPath), "opencode");
-      try {
-        await retainedIndexer.index();
-        const status = await retainedIndexer.getStatus();
-        expect(status).toMatchObject({ currentBranch: "retained", indexed: true });
-        expect(status.branchReadiness?.activeCatalogChunkCount).toBeGreaterThan(0);
-      } finally {
-        await retainedIndexer.close();
-      }
+      const retainedStatus = await indexFixture();
+      expect(retainedStatus).toMatchObject({ currentBranch: "retained", indexed: true });
+      expect(retainedStatus.branchReadiness?.activeCatalogChunkCount).toBeGreaterThan(0);
       git("switch", "empty");
       await expectReadinessFailure();
 
