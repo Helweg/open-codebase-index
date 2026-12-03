@@ -49,7 +49,10 @@ pub(crate) fn function_wrapper_chunk_proofs(
     let chunks_by_start: HashMap<_, _> = chunks
         .iter()
         .filter(|chunk| {
-            matches!(chunk.chunk_type.as_str(), "export_statement" | "decorated_definition")
+            matches!(
+                chunk.chunk_type.as_str(),
+                "export_statement" | "decorated_definition"
+            )
         })
         .map(|chunk| ((chunk.start_line, chunk.start_col), chunk))
         .collect();
@@ -149,7 +152,13 @@ fn parse_file_chunks(
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
 
-    extract_chunks(&tree, content, &language, lines_per_chunk, function_wrappers)
+    extract_chunks(
+        &tree,
+        content,
+        &language,
+        lines_per_chunk,
+        function_wrappers,
+    )
 }
 
 pub fn parse_file_as_text_internal(
