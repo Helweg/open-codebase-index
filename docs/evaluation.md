@@ -246,7 +246,9 @@ Default script (explicitly scoped to the smoke dataset):
 npx tsx src/cli.ts eval run --dataset benchmarks/golden/small.json --ci --budget benchmarks/budgets/default.json --against benchmarks/baselines/eval-baseline-summary.json
 ```
 
-CI mode fails fast when a reindex run produces no searchable vectors, and the command exits non-zero when configured thresholds regress beyond tolerance.
+CI mode checks readiness after indexing, with or without `--reindex`. A structural index can enforce budgets without embeddings when the active branch catalog is indexed and contains searchable chunks. An empty or unusable active catalog fails before retrieval and produces no evaluation artifacts, even if other branches have indexed chunks. Hybrid CI still requires searchable vectors in both single runs and sweeps.
+
+Ready indexes write the usual evaluation artifacts even when a budget fails. The command exits non-zero when configured thresholds regress beyond tolerance.
 
 ### CI integration in GitHub Actions
 

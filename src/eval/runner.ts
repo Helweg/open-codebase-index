@@ -384,7 +384,11 @@ export async function runEvaluation(options: EvalRunOptions): Promise<EvalRunRes
 
     if (options.ciMode) {
       const indexStatus = await indexer.getStatus();
-      if (!indexStatus.indexed || indexStatus.vectorCount === 0) {
+      if (effectiveConfig.indexing.mode === "structural") {
+        if (!indexStatus.indexed || (indexStatus.branchReadiness?.activeCatalogChunkCount ?? 0) <= 0) {
+          throw new Error("Evaluation structural index is not ready: the active branch catalog is empty or unusable.");
+        }
+      } else if (!indexStatus.indexed || indexStatus.vectorCount === 0) {
         const failedBatchDetails = indexStatus.failedBatchesCount > 0
           ? ` ${indexStatus.failedBatchesCount} embedding batch(es) failed; diagnostics: ${indexStatus.failedBatchesPath ?? "unavailable"}.`
           : "";
