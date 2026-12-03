@@ -142,7 +142,7 @@ See `ARCHITECTURE.md` for data flow and design details.
 
 Shared behavior belongs below `src/adapters/`. Host adapters should translate host schemas and lifecycle events into shared operations rather than reimplement indexing or search.
 
-- **OpenCode:** `src/index.ts` re-exports `src/adapters/opencode.ts`.
+- **OpenCode:** `src/index.ts` combines the v2 plugin definition from `src/adapters/opencode-v2.ts` with the v1 plugin callback from `src/adapters/opencode.ts` as `server`.
 - **MCP:** `src/mcp-server.ts` re-exports `src/adapters/mcp/server.ts` `src/adapters/mcp/cli.ts` owns stdio transport.
 - **Pi:** public compatibility facades `src/pi-extension.ts`  `src/pi-call-graph.ts` delegate to `src/adapters/pi/`, which re-exports the shared core in `src/adapters/shared/`.
 - **omp:** `src/omp-extension.ts` re-exports `src/adapters/omp/extension.js`, a thin wrapper over the same shared tool/session core that injects omp's TypeBox-style builder (`pi.typebox.Type`) when the host exposes one. omp keeps the Pi host mode and `.codebase-index/` storage. Its `before_agent_start` hook appends guidance as a separate block in omp's `string[]` prompt; Pi retains its string-valued prompt hook.

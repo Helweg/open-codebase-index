@@ -99,7 +99,9 @@ If you are unsure, aim for **semantic parsing first**. It is much easier to land
 
 Named function expressions use the grammar's explicit `name` field, including normal, async, generator and async-generator expressions. They produce canonical `function` symbols and chunks even inside assignments, exports, object properties and enclosing declarations; existing container chunks remain available. Named expressions do not take an assignment target's name. Anonymous normal expressions do not borrow parameter, property or body identifiers; anonymous generators retain legitimate variable bindings.
 
-Parser version `2` uses the existing branch-scoped JavaScript migration marker. Ordinary non-forced indexing reparses unchanged `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` files to repair persisted symbols and chunks. Unrelated language catalogs and cached embeddings are retained; the global symbol-extractor version is unchanged.
+Parser version `2` introduced the named-function-expression repair described above.
+
+The current branch-scoped migration marker is defined by `BRANCH_MIGRATION_VERSIONS.javaScriptParser` in [`src/indexer/index.ts`](../src/indexer/index.ts). If the marker is missing or stale for a branch, ordinary non-forced indexing reparses unchanged `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` files to refresh persisted symbols, chunks and call edges. This JavaScript migration leaves unrelated language catalogs and cached embeddings intact and does not require a global symbol-extractor version bump.
 
 ## Ruby declaration maintenance
 
