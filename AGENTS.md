@@ -47,7 +47,7 @@ npm run build && npm run typecheck && npm run lint && npm run test:run
 
 ```text
 src/
-├── index.ts                    # Thin OpenCode facade; re-exports adapters/opencode
+├── index.ts                    # Thin OpenCode plugin entry point
 ├── mcp-server.ts               # Thin MCP facade; re-exports createMcpServer
 ├── cli.ts                      # CLI facade for MCP, eval, and visualization commands
 ├── adapters/
