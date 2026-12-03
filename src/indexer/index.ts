@@ -5380,6 +5380,10 @@ export class Indexer {
             return { prepared, descriptor, sourceContent: prepared.kind === "source" ? Buffer.from(bytes).toString("utf-8") : "" };
           } catch (error) {
             if (isOperationInterruption(error)) throw error;
+            if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+              // Omit freshness so the next run retries even after reopening.
+              currentFileHashes.delete(descriptor.storedPath);
+            }
             const diagnostic = error instanceof PdfExtractionError
               ? `[${error.details.code}] ${error.message}`
               : getErrorMessage(error);
