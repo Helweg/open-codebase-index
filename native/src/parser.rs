@@ -34,17 +34,23 @@ struct FunctionWrapper {
     fragments: Vec<ChunkStart>,
 }
 
+#[derive(Default)]
+struct FunctionProvenance {
+    wrappers: Vec<FunctionWrapper>,
+    merged_starts: HashMap<ChunkStart, ChunkStart>,
+}
+
 pub(crate) fn function_wrapper_chunk_proofs(
     file_path: &str,
     content: &str,
 ) -> Result<Vec<crate::FunctionWrapperChunkProof>> {
-    let mut wrappers = Vec::new();
+    let mut provenance = FunctionProvenance::default();
     // The line-window setting only affects text fallback, which cannot emit wrappers.
     let chunks = parse_file_chunks(
         file_path,
         content,
         crate::DEFAULT_LINES_PER_CHUNK as usize,
-        Some(&mut wrappers),
+        Some(&mut provenance),
     )?;
     let chunks_by_start: HashMap<_, _> = chunks
         .iter()
@@ -56,13 +62,24 @@ pub(crate) fn function_wrapper_chunk_proofs(
         })
         .map(|chunk| ((chunk.start_line, chunk.start_col), chunk))
         .collect();
+    let FunctionProvenance {
+        wrappers,
+        merged_starts,
+    } = provenance;
     Ok(wrappers
         .into_iter()
         .filter_map(|wrapper| {
             let mut covered = wrapper.start;
             let mut header_count = 0;
             let mut chunk_keys = Vec::new();
+            let mut previous_start = None;
             for start in wrapper.fragments {
+                // A merged chunk keeps its first constituent's start.
+                let start = merged_starts.get(&start).copied().unwrap_or(start);
+                if previous_start == Some(start) {
+                    continue;
+                }
+                previous_start = Some(start);
                 let Some(chunk) = chunks_by_start.get(&start) else {
                     continue;
                 };
@@ -98,7 +115,7 @@ fn parse_file_chunks(
     file_path: &str,
     content: &str,
     lines_per_chunk: usize,
-    function_wrappers: Option<&mut Vec<FunctionWrapper>>,
+    function_wrappers: Option<&mut FunctionProvenance>,
 ) -> Result<Vec<CodeChunk>> {
     let ext = Path::new(file_path)
         .extension()
@@ -481,7 +498,7 @@ fn extract_chunks(
     source: &str,
     language: &Language,
     lines_per_chunk: usize,
-    function_wrappers: Option<&mut Vec<FunctionWrapper>>,
+    mut function_wrappers: Option<&mut FunctionProvenance>,
 ) -> Result<Vec<CodeChunk>> {
     let mut chunks = Vec::new();
     let root = tree.root_node();
@@ -494,14 +511,17 @@ fn extract_chunks(
         &mut chunks,
         0,
         false,
-        function_wrappers,
+        function_wrappers.as_mut().map(|proof| &mut proof.wrappers),
     );
 
     if chunks.is_empty() {
         return Ok(chunk_by_lines(source, language, lines_per_chunk));
     }
 
-    merge_small_chunks(&mut chunks);
+    merge_small_chunks(
+        &mut chunks,
+        function_wrappers.map(|proof| &mut proof.merged_starts),
+    );
     if *language == Language::Swift {
         deduplicate_chunks_by_span_and_content(&mut chunks);
     }
@@ -1656,7 +1676,10 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
     }
 }
 
-fn merge_small_chunks(chunks: &mut Vec<CodeChunk>) {
+fn merge_small_chunks(
+    chunks: &mut Vec<CodeChunk>,
+    mut merged_starts: Option<&mut HashMap<ChunkStart, ChunkStart>>,
+) {
     if chunks.len() < 2 {
         return;
     }
@@ -1695,6 +1718,12 @@ fn merge_small_chunks(chunks: &mut Vec<CodeChunk>) {
             && cur.content.len() + chunk.content.len() <= MAX_CHUNK_SIZE
             && cur.end_line + 1 >= chunk.start_line
         {
+            if let Some(starts) = merged_starts.as_deref_mut() {
+                starts.insert(
+                    (chunk.start_line, chunk.start_col),
+                    (cur.start_line, cur.start_col),
+                );
+            }
             cur.content.push_str("\n\n");
             cur.content.push_str(&chunk.content);
             cur.end_line = chunk.end_line;

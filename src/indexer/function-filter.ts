@@ -1,5 +1,5 @@
 import type { Database } from "../native/database.js";
-import type { ChunkMetadata } from "../native/types.js";
+import type { ChunkMetadata, SymbolData } from "../native/types.js";
 import type { RankedCandidate } from "./search-ranking.js";
 import { readFile } from "node:fs/promises";
 import { native } from "../native/binding.js";
@@ -36,11 +36,13 @@ const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
 
 export class FunctionWrapperFilter {
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
+  private readonly pythonSymbolsByFile = new Map<string, SymbolData[]>();
 
   constructor(
     private readonly resolveSourcePath: (storedPath: string) => string,
     private readonly database: Database,
     private readonly branchChunkIds: ReadonlySet<string> | null,
+    private readonly branchSymbolIds: ReadonlySet<string> | null = null,
   ) {}
 
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
@@ -69,6 +71,25 @@ export class FunctionWrapperFilter {
     return keys;
   }
 
+  private isFreePythonFunction(id: string, filePath: string): boolean {
+    let symbols = this.pythonSymbolsByFile.get(filePath);
+    if (!symbols) {
+      symbols = this.database.getSymbolsByFile(filePath);
+      this.pythonSymbolsByFile.set(filePath, symbols);
+    }
+
+    const declaration = symbols.find((symbol) => symbol.id === id);
+    if (!declaration) return false;
+    return !symbols.some((owner) =>
+      owner.id !== id
+      && (owner.kind === "class_definition" || owner.kind === "function_definition")
+      && (!this.branchSymbolIds || this.branchSymbolIds.has(owner.id))
+      && (owner.startLine < declaration.startLine
+        || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
+      && (owner.endLine > declaration.endLine
+        || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)));
+  }
+
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
     let filesToRead: Set<string> | undefined;
     for (const { metadata } of candidates) {
@@ -83,12 +104,13 @@ export class FunctionWrapperFilter {
     }
     return candidates.filter(({ id, metadata }) => {
       const kind: string = metadata.chunkType;
-      // The symbol-definition lane uses its symbol ID as the hash. Some
-      // grammars report methods as function definitions there, even when
-      // chunk traversal stops at the class or implementation container.
+      // Symbol-only candidates can contain declarations that chunk traversal
+      // skipped. Python's indexed enclosing declarations distinguish methods
+      // and nested definitions from free functions without requiring source.
       if (id === metadata.hash
         && (kind === "function_definition" || kind === "function_item")) {
-        return false;
+        return kind === "function_definition" && metadata.language === "python"
+          && this.isFreePythonFunction(id, metadata.filePath);
       }
       return !isFunctionWrapper(kind)
         || this.keysByFile.get(metadata.filePath)?.has(

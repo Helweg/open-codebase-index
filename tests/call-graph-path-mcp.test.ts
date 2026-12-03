@@ -116,10 +116,36 @@ func RunDirect() {
   }
 });
 
+function copyFrozenFixture(source: string, destination: string): void {
+  fs.cpSync(source, destination, {
+    recursive: true,
+    filter: (entry) => {
+      if (fs.lstatSync(entry).isSymbolicLink()) {
+        throw new Error(`Frozen MCP fixture must not contain symlinks: ${entry}`);
+      }
+      return true;
+    },
+  });
+}
+
+it("rejects links into files outside a frozen MCP fixture", () => {
+  rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-fixture-isolation-"));
+  const source = path.join(rawRoot, "source");
+  fs.mkdirSync(path.join(source, ".codebase-index"), { recursive: true });
+  const outside = path.join(rawRoot, "outside.txt");
+  fs.writeFileSync(outside, "outside");
+  fs.symlinkSync(outside, path.join(source, ".codebase-index", "config.json"));
+  const destination = path.join(rawRoot, "copy");
+
+  expect(() => copyFrozenFixture(source, destination)).toThrow(/must not contain symlinks/);
+  expect(fs.existsSync(path.join(destination, ".codebase-index", "config.json"))).toBe(false);
+  expect(fs.readFileSync(outside, "utf8")).toBe("outside");
+});
+
 it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {
   const savedRoot = process.env.OCBI_566_FIXTURE;
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-filter-")));
-  if (savedRoot) fs.cpSync(savedRoot, root, { recursive: true });
+  if (savedRoot) copyFrozenFixture(savedRoot, root);
 
   const sharedBody = Array.from({ length: 22 }, (_, i) =>
     `    console.log("split export fixture line ${i}: ${"x".repeat(90)}");`,
@@ -129,7 +155,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     "ordinary.ts": 'function ordinary() { return "ordinary standalone fixture"; }\n',
     "exported.ts": 'export /* declaration */ async function exported() { return "exported standalone fixture"; }\n',
     "expression.ts": 'const expr = function namedExpression() { return "expression standalone fixture"; };\n',
-    "ordinary.py": 'def python_function():\n    return "python definition standalone fixture"\n',
+    "ordinary.py": 'def python_function():\n    return "python definition standalone fixture"\n'
+      + (savedRoot ? "" : "\ndef short_free():\n    pass\n"),
     "interface.ts": "export interface ExportedControl { handler: () => void; description: string; }\n",
     "class.ts": "abstract class ClassControl {\n  execute() { return 'method should not be classified as a free function'; }\n}\n",
     ...(!savedRoot && {
@@ -140,6 +167,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       "methods/python-class.py": 'class PythonControl:\n    def python_method_only(self):\n        return "indexed symbol, not a free function"\n',
       "split-class.ts": `export default class {\n  static {\n${sharedBody}\n  }\n}\n`,
       "merged.ts": 'export function first() { return "first merged function"; }\nexport interface FollowingControl { description: string; }\n',
+      "merged-reverse.ts": 'export interface PrecedingControl { description: string; }\nexport function last() { return "last merged function"; }\n',
       "split.ts": `export function split() {\n${Array.from({ length: 22 }, (_, i) =>
         `  console.log("split export function fixture line ${i}: ${"x".repeat(90)}");`,
       ).join("\n")}\n}\n`,
@@ -159,7 +187,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
     if (!acceptingIndexWrites) expect(input).toEqual([
-      expect.stringMatching(/^(retrieve implementation fixtures|return fixture|python_method_only)$/),
+      expect.stringMatching(/^(retrieve implementation fixtures|return fixture|python_method_only|short_free)$/),
     ]);
     return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
   });
@@ -191,10 +219,14 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       ["find_similar", { code }],
     ] as const;
     for (const [name, input] of tools) {
-      const retrieve = async (filters: Record<string, string> = {}, payload: object = input) => {
+      const retrieveText = async (filters: Record<string, string>, payload: object) => {
         const result = await client!.callTool({ name, arguments: { ...payload, limit: 30, ...filters } });
         const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
         expect(result.isError, text).not.toBe(true);
+        return text;
+      };
+      const retrieve = async (filters: Record<string, string> = {}, payload: object = input) => {
+        const text = await retrieveText(filters, payload);
         return [...text.matchAll(/^\[\d+\] (\w+)(?: "[^"]+")? in .*[/\\]([^/\\:]+):\d+-\d+/gm)]
           .map(([, kind, file]) => `${kind}:${file}`)
           .sort();
@@ -213,6 +245,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "decorated_definition:decorated.py",
           "export_statement:anonymous-class.ts",
           "export_statement:anonymous.ts",
+          "export_statement:merged-reverse.ts",
           "export_statement:merged.ts",
           "export_statement:split-class.ts",
           "export_statement:split-class.ts",
@@ -240,6 +273,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         ...(!savedRoot ? [
           "decorated_definition:decorated.py",
           "export_statement:anonymous.ts",
+          "export_statement:merged-reverse.ts",
           "export_statement:merged.ts",
           "export_statement:split.ts",
           "export_statement:split.ts",
@@ -255,6 +289,11 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           const inClassFixture = { directory: "methods" };
           expect(await retrieve(inClassFixture, method)).toContain("function_definition:python-class.py");
           expect(await retrieve({ ...inClassFixture, ...functionFilter }, method)).toEqual([]);
+          const freeFunction = { query: "short_free" };
+          const pythonFunctions = { fileType: "py" };
+          const shortFreeFunction = /function_definition "short_free" in /;
+          expect(await retrieveText(pythonFunctions, freeFunction)).toMatch(shortFreeFunction);
+          expect.soft(await retrieveText({ ...pythonFunctions, ...functionFilter }, freeFunction)).toMatch(shortFreeFunction);
         }
 
         const splitClass = path.join(root, "split-class.ts");
@@ -262,7 +301,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           // Both declarations emit export_statement fragments with identical
           // interior bytes and line spans. Only the indexed header was a class.
           fs.writeFileSync(splitClass, `export default function () {\n  {\n${sharedBody}\n  }\n}\n`);
-          expect(await retrieve(functionFilter), `${name}: stale split class header`).toEqual(expectedFunctions);
+          expect.soft(await retrieve(functionFilter), `${name}: stale split class header`).toEqual(expectedFunctions);
         } finally {
           fs.writeFileSync(splitClass, files["split-class.ts"]!);
         }

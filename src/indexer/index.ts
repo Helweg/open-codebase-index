@@ -6424,6 +6424,7 @@ export class Indexer {
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? branchChunkIds : null,
+          branchSymbolIds,
         )
       : undefined;
     let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
