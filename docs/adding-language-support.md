@@ -101,7 +101,7 @@ Named function expressions use the grammar's explicit `name` field, including no
 
 Parser version `2` introduced the named-function-expression repair described above.
 
-The current branch-scoped migration marker is defined by `BRANCH_MIGRATION_VERSIONS.javaScriptParser` in [`src/indexer/index.ts`](../src/indexer/index.ts). If the marker is missing or stale for a branch, ordinary non-forced indexing reparses unchanged `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` files to refresh persisted symbols, chunks and call edges. This JavaScript migration leaves unrelated language catalogs and cached embeddings intact and does not require a global symbol-extractor version bump.
+The current branch-scoped migration marker is defined by `BRANCH_MIGRATION_VERSIONS.javaScriptParser` in [`src/indexer/index.ts`](../src/indexer/index.ts). If the marker is missing or stale for a branch, ordinary non-forced indexing reparses unchanged `.js`, `.jsx`, `.mjs`, `.cjs`, `.ts`, `.tsx`, `.mts` and `.cts` files to refresh persisted symbols, chunks and call edges. This JavaScript migration leaves unrelated language catalogs intact and does not require a global symbol-extractor version bump. Indexing can reuse applicable cached embeddings and collect orphaned embeddings.
 
 ## Ruby declaration maintenance
 
