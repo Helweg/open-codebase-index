@@ -180,8 +180,8 @@ SOFTWARE.
 The existing OpenCode tool helper and plugin public type declarations are bundled
 into this package. `@opencode-ai/plugin` is build-time only. The dependency-free
 `@opencode-ai/sdk-v1` npm alias retains the exact `@opencode-ai/sdk@1.19.6`
-package identity for public v1 client declarations, independently of the separately
-versioned `@opencode-ai/sdk` dependency.
+package identity for public v1 client declarations. Its MIT notice is also
+included in the alias. No OpenCode SDK JavaScript is distributed.
 
 ```text
 MIT License
@@ -206,6 +206,13 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 ```
+
+## Private MCP server bundle
+
+The packed `dist/mcp-licenses/` directory contains the original, versioned
+license notices for the bundled MCP SDK server code, AJV, AJV Formats,
+fast-deep-equal, fast-uri, json-schema-traverse, and zod-to-json-schema.
+These notices are copied from the exact locked npm inputs during package staging.
 
 ## Zod 4.1.8 declaration ABI only
 

@@ -4,6 +4,7 @@ import { builtinModules } from "node:module";
 import * as path from "node:path";
 import { rollup } from "rollup";
 import { dts } from "rollup-plugin-dts";
+import { sdkAlias, sdkDeclarationManifest } from "./packed-dependencies.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
 const manifest = JSON.parse(readFileSync(path.join(root, "package.json"), "utf8"));
@@ -26,7 +27,7 @@ for (const file of data.files) {
 const legacyEntry = path.join(assetRoot, data.entry);
 const pluginToolTypes = path.join(root, "node_modules", "@opencode-ai", "plugin", "dist", "tool.d.ts");
 const pluginManifest = JSON.parse(readFileSync(path.join(root, "node_modules", "@opencode-ai", "plugin", "package.json"), "utf8"));
-if (manifest.dependencies["@opencode-ai/sdk-v1"] !== `npm:@opencode-ai/sdk@${pluginManifest.dependencies["@opencode-ai/sdk"]}`) {
+if (sdkDeclarationManifest.version !== pluginManifest.dependencies[sdkDeclarationManifest.name]) {
   throw new Error("The v1 declaration SDK alias must match the OpenCode plugin's exact SDK dependency");
 }
 function isPluginToolDeclaration(importer) {
@@ -35,7 +36,7 @@ function isPluginToolDeclaration(importer) {
 const bundle = await rollup({
   input: path.join(root, "src/index.ts"),
   external(name, importer) {
-    // Let resolveId preserve the v1 host's SDK identity instead of rebinding to the runtime SDK.
+    // Let resolveId retain the host SDK's nominal identity through the packed types-only alias.
     if (name === "@opencode-ai/sdk" || name.startsWith("@opencode-ai/sdk/")) return false;
     if (name === "zod" && isPluginToolDeclaration(importer)) return false;
     return name.startsWith("node:") || builtins.has(name)
@@ -45,7 +46,7 @@ const bundle = await rollup({
     name: "opencode-declaration-abi",
     resolveId(name, importer) {
       if (name === "@opencode-ai/sdk" || name.startsWith("@opencode-ai/sdk/")) {
-        return { id: name.replace("@opencode-ai/sdk", "@opencode-ai/sdk-v1"), external: true };
+        return { id: name.replace("@opencode-ai/sdk", sdkAlias), external: true };
       }
       if (name !== "zod" || !isPluginToolDeclaration(importer)) return null;
       return { id: legacyEntry, external: true };

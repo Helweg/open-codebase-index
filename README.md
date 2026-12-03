@@ -285,6 +285,10 @@ npm run test:run
 
 `npm run smoke:package` checks both package identities, standalone consumers, and upstream SDK interoperability on a supported development runtime. At the minimum consumer runtime, use `npm_config_engine_strict=true npm run smoke:package -- --consumer-only`: it retains standalone type, runtime, CLI, MCP, and omp checks without installing the upstream host plugin. Its empty `sdkInteropTypes` results are not sufficient for publication.
 
+The release workflow publishes the exact tarballs from this smoke command. Pack
+through this command, not `npm pack` at the source root: staging adds the
+declaration-only OpenCode SDK alias and notices for the private MCP server bundle.
+
 Pi integration tests use the development host `@earendil-works/pi-coding-agent`
 1.3 or newer and its `emitBeforeAgentStart(trigger, systemPromptOptions)` API.
 This test-host floor does not narrow the optional Pi peer contract or change the

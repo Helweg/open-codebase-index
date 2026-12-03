@@ -4,16 +4,14 @@ import { describe, expect, it } from "vitest";
 import { parseHostMode } from "../src/config/host.js";
 
 describe("Codex plugin host mode", () => {
-  it("ships MCP CLI runtime dependencies for clean npx installs", () => {
+  it("ships Zod as a runtime dependency and exposes the local MCP link command", () => {
     const packageJson = JSON.parse(fs.readFileSync("package.json", "utf-8")) as {
       dependencies?: Record<string, string>;
       devDependencies?: Record<string, string>;
       scripts?: Record<string, string>;
     };
 
-    expect(packageJson.dependencies?.["@modelcontextprotocol/sdk"]).toBeTruthy();
     expect(packageJson.dependencies?.zod).toBeTruthy();
-    expect(packageJson.devDependencies?.["@modelcontextprotocol/sdk"]).toBeUndefined();
     expect(packageJson.devDependencies?.zod).toBeUndefined();
     expect(packageJson.scripts?.["dev:link-mcp"]).toBe("node scripts/link-local-mcp-bin.mjs");
   });

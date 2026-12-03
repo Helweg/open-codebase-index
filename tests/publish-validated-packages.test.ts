@@ -49,7 +49,7 @@ function receipt() {
     return {
       name, version, tarball,
       integrity: `sha512-${createHash("sha512").update(bytes).digest("base64")}`,
-      validation: { runtime: true, types: typeResult(path.join(scratch, `install-${name}`), name), sdkInteropTypes },
+      validation: { runtime: true, dependencyIsolation: { standaloneExternal: {} }, types: typeResult(path.join(scratch, `install-${name}`), name), sdkInteropTypes },
     };
   });
   return { schemaVersion: 1, version, packages };
@@ -72,6 +72,15 @@ it("accepts a complete receipt for both identities without publishing", () => {
 });
 
 describe.each(names)("publication proof for %s", (name) => {
+  it("rejects a receipt that still has an external runtime dependency", () => {
+    const proof = receipt();
+    const entry = proof.packages.find((entry) => entry.name === name)!;
+    entry.validation.dependencyIsolation.standaloneExternal = { "node_modules/cross-spawn": "7.0.6" };
+    const result = checkOnly(proof);
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain("Publication requires packed dependency isolation checks");
+  });
+
   it.each(["deduplicated", "nested"])("rejects missing %s evidence", (layout) => {
     const proof = receipt();
     const { validation } = proof.packages.find((entry) => entry.name === name)!;
