@@ -56,6 +56,7 @@ import {
   rankSemanticOnlyResults,
   type RankedCandidate,
 } from "./search-ranking.js";
+import { FunctionWrapperFilter, matchesChunkType } from "./function-filter.js";
 export {
   applyCommunityBoost,
   fuseResultsRrf,
@@ -1264,7 +1265,7 @@ function matchesHardSearchFilters(
     return false;
   }
 
-  if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
+  if (options?.chunkType && !matchesChunkType(candidate.metadata, options.chunkType)) {
     return false;
   }
 
@@ -6418,8 +6419,19 @@ export class Indexer {
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
-    const scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
-    const scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    const functionWrappers = options?.chunkType === "function"
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? branchChunkIds : null,
+        )
+      : undefined;
+    let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
+    let scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    if (functionWrappers) {
+      scopedSemanticCandidates = await functionWrappers.filter(scopedSemanticCandidates);
+      scopedKeywordCandidates = await functionWrappers.filter(scopedKeywordCandidates);
+    }
 
     if (this.config.scope !== "global" && branchChunkIds && !hasInitializedBranchCatalog) {
       this.logger.search("warn", "Branch prefilter skipped because branch catalog is empty", {
@@ -6511,9 +6523,10 @@ export class Indexer {
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
-    const baseFiltered = tiered.filter((r) =>
+    let baseFiltered = tiered.filter((r) =>
       matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot)
     );
+    if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
     let communityRanked = baseFiltered;
     if (this.config.search.communityBoost > 0) {
@@ -6549,11 +6562,12 @@ export class Indexer {
       : communityRanked
     ).slice(0, maxResults);
 
-    const identifierFallback = (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0)
-      ? buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
-        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot))
-        .slice(0, maxResults)
-      : [];
+    let identifierFallback: RankedCandidate[] = [];
+    if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
+      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
+        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot));
+      identifierFallback = (functionWrappers ? await functionWrappers.filter(candidates) : candidates).slice(0, maxResults);
+    }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
 
@@ -7503,7 +7517,7 @@ export class Indexer {
       prioritizeSourcePaths: false,
     });
 
-    const filtered = ranked.filter((r) => {
+    const scoped = ranked.filter((r) => {
       if (r.score < this.config.search.minScore) return false;
 
       if (excludedStoredFile) {
@@ -7511,7 +7525,14 @@ export class Indexer {
       }
 
       return matchesHardSearchFilters(r, options, this.projectRoot);
-    }).slice(0, limit);
+    });
+    const filtered = (options?.chunkType === "function"
+      ? await new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? branchChunkIds : null,
+        ).filter(scoped)
+      : scoped).slice(0, limit);
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {

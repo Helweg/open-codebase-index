@@ -79,6 +79,21 @@ pub fn parse_files(
     .map_err(|e| Error::from_reason(e.to_string()))
 }
 
+#[napi(object)]
+pub struct FunctionWrapperChunkProof {
+    pub header_count: u32,
+    pub chunk_keys: Vec<String>,
+}
+
+#[napi]
+pub fn get_function_wrapper_chunk_proofs(
+    file_path: String,
+    content: String,
+) -> Result<Vec<FunctionWrapperChunkProof>> {
+    parser::function_wrapper_chunk_proofs(&file_path, &content)
+        .map_err(|e| Error::from_reason(e.to_string()))
+}
+
 #[napi]
 pub fn hash_content(content: String) -> String {
     hasher::xxhash_content(&content)

@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 #[cfg(debug_assertions)]
@@ -22,6 +22,80 @@ pub fn parse_file_internal(
     file_path: &str,
     content: &str,
     lines_per_chunk: usize,
+) -> Result<Vec<CodeChunk>> {
+    parse_file_chunks(file_path, content, lines_per_chunk, None)
+}
+
+type ChunkStart = (u32, u32);
+
+struct FunctionWrapper {
+    start: ChunkStart,
+    header_end: ChunkStart,
+    fragments: Vec<ChunkStart>,
+}
+
+pub(crate) fn function_wrapper_chunk_proofs(
+    file_path: &str,
+    content: &str,
+) -> Result<Vec<crate::FunctionWrapperChunkProof>> {
+    let mut wrappers = Vec::new();
+    // The line-window setting only affects text fallback, which cannot emit wrappers.
+    let chunks = parse_file_chunks(
+        file_path,
+        content,
+        crate::DEFAULT_LINES_PER_CHUNK as usize,
+        Some(&mut wrappers),
+    )?;
+    let chunks_by_start: HashMap<_, _> = chunks
+        .iter()
+        .filter(|chunk| {
+            matches!(chunk.chunk_type.as_str(), "export_statement" | "decorated_definition")
+        })
+        .map(|chunk| ((chunk.start_line, chunk.start_col), chunk))
+        .collect();
+    Ok(wrappers
+        .into_iter()
+        .filter_map(|wrapper| {
+            let mut covered = wrapper.start;
+            let mut header_count = 0;
+            let mut chunk_keys = Vec::new();
+            for start in wrapper.fragments {
+                let Some(chunk) = chunks_by_start.get(&start) else {
+                    continue;
+                };
+                if header_count == 0 {
+                    if start > covered {
+                        return None;
+                    }
+                    covered = (chunk.end_line, chunk.end_col);
+                    if covered >= wrapper.header_end {
+                        header_count = chunk_keys.len() + 1;
+                    }
+                }
+                chunk_keys.push(format!(
+                    "{}:{}:{}:{}",
+                    chunk.chunk_type,
+                    chunk.start_line,
+                    chunk.end_line,
+                    crate::hasher::xxhash_content(&chunk.content),
+                ));
+            }
+            if header_count == 0 {
+                return None;
+            }
+            Some(crate::FunctionWrapperChunkProof {
+                header_count: header_count as u32,
+                chunk_keys,
+            })
+        })
+        .collect())
+}
+
+fn parse_file_chunks(
+    file_path: &str,
+    content: &str,
+    lines_per_chunk: usize,
+    function_wrappers: Option<&mut Vec<FunctionWrapper>>,
 ) -> Result<Vec<CodeChunk>> {
     let ext = Path::new(file_path)
         .extension()
@@ -75,7 +149,7 @@ pub fn parse_file_internal(
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
 
-    extract_chunks(&tree, content, &language, lines_per_chunk)
+    extract_chunks(&tree, content, &language, lines_per_chunk, function_wrappers)
 }
 
 pub fn parse_file_as_text_internal(
@@ -215,7 +289,7 @@ fn parse_file_with_symbols_internal(
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
-    let chunks = extract_chunks(&tree, content, &language, lines_per_chunk)?;
+    let chunks = extract_chunks(&tree, content, &language, lines_per_chunk, None)?;
     let symbols = extract_symbols(&tree, content, &language);
     let include_constructor_owners = test_syntax.is_some();
     if let Some(syntax) = test_syntax {
@@ -398,12 +472,21 @@ fn extract_chunks(
     source: &str,
     language: &Language,
     lines_per_chunk: usize,
+    function_wrappers: Option<&mut Vec<FunctionWrapper>>,
 ) -> Result<Vec<CodeChunk>> {
     let mut chunks = Vec::new();
     let root = tree.root_node();
     let mut cursor = root.walk();
 
-    extract_semantic_nodes(&mut cursor, source, language, &mut chunks, 0, false);
+    extract_semantic_nodes(
+        &mut cursor,
+        source,
+        language,
+        &mut chunks,
+        0,
+        false,
+        function_wrappers,
+    );
 
     if chunks.is_empty() {
         return Ok(chunk_by_lines(source, language, lines_per_chunk));
@@ -439,6 +522,32 @@ fn deduplicate_chunks_by_span_and_content(chunks: &mut Vec<CodeChunk>) {
     });
 }
 
+fn function_wrapper_header_end(node: tree_sitter::Node<'_>) -> Option<ChunkStart> {
+    let declaration = match node.kind() {
+        "export_statement" => node
+            .child_by_field_name("declaration")
+            .or_else(|| node.child_by_field_name("value")),
+        "decorated_definition" => node.child_by_field_name("definition"),
+        _ => return None,
+    }?;
+    if !matches!(
+        declaration.kind(),
+        "function_declaration"
+            | "function_definition"
+            | "function_expression"
+            | "function"
+            | "generator_function_declaration"
+            | "generator_function"
+            | "arrow_function"
+    ) {
+        return None;
+    }
+    let end = declaration
+        .child_by_field_name("body")
+        .map_or_else(|| declaration.end_position(), |body| body.start_position());
+    Some((end.row as u32 + 1, end.column as u32))
+}
+
 fn extract_semantic_nodes(
     cursor: &mut tree_sitter::TreeCursor,
     source: &str,
@@ -446,6 +555,7 @@ fn extract_semantic_nodes(
     chunks: &mut Vec<CodeChunk>,
     depth: usize,
     named_expressions_only: bool,
+    mut function_wrappers: Option<&mut Vec<FunctionWrapper>>,
 ) {
     #[cfg(debug_assertions)]
     let start = Instant::now();
@@ -551,11 +661,26 @@ fn extract_semantic_nodes(
                     name,
                     language: language.as_str().to_string(),
                 };
+                let first = chunks.len();
 
                 if content.len() <= MAX_CHUNK_SIZE {
                     chunks.push(chunk);
                 } else {
                     split_large_chunk(chunk, chunks);
+                }
+                // Query-only provenance: retain original wrapper identity through
+                // splitting, then match the syntax-bearing prefix after merging.
+                if let Some(wrappers) = function_wrappers.as_deref_mut() {
+                    if let Some(header_end) = function_wrapper_header_end(node) {
+                        wrappers.push(FunctionWrapper {
+                            start: (start_line, start_col),
+                            header_end,
+                            fragments: chunks[first..]
+                                .iter()
+                                .map(|chunk| (chunk.start_line, chunk.start_col))
+                                .collect(),
+                        });
+                    }
                 }
             }
         }
@@ -594,6 +719,7 @@ fn extract_semantic_nodes(
                 chunks,
                 depth + 1,
                 named_expressions_only || (find_nested_expressions && !should_descend),
+                function_wrappers.as_deref_mut(),
             );
             cursor.goto_parent();
         }

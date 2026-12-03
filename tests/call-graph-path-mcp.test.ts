@@ -115,3 +115,179 @@ func RunDirect() {
     }
   }
 });
+
+it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {
+  const savedRoot = process.env.OCBI_566_FIXTURE;
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-filter-")));
+  if (savedRoot) fs.cpSync(savedRoot, root, { recursive: true });
+
+  const sharedBody = Array.from({ length: 22 }, (_, i) =>
+    `    console.log("split export fixture line ${i}: ${"x".repeat(90)}");`,
+  ).join("\n");
+
+  const files = {
+    "ordinary.ts": 'function ordinary() { return "ordinary standalone fixture"; }\n',
+    "exported.ts": 'export /* declaration */ async function exported() { return "exported standalone fixture"; }\n',
+    "expression.ts": 'const expr = function namedExpression() { return "expression standalone fixture"; };\n',
+    "ordinary.py": 'def python_function():\n    return "python definition standalone fixture"\n',
+    "interface.ts": "export interface ExportedControl { handler: () => void; description: string; }\n",
+    "class.ts": "abstract class ClassControl {\n  execute() { return 'method should not be classified as a free function'; }\n}\n",
+    ...(!savedRoot && {
+      "anonymous.ts": 'export default function () { return "anonymous function without an indexed symbol"; }\n',
+      "anonymous-class.ts": 'export default class { field = "anonymous class without an indexed symbol"; }\n',
+      "decorated.py": '@trace\ndef decorated():\n    return "decorated Python function definition"\n',
+      "decorated-class.py": '@trace\nclass DecoratedControl:\n    field = "decorated Python class"\n',
+      "methods/python-class.py": 'class PythonControl:\n    def python_method_only(self):\n        return "indexed symbol, not a free function"\n',
+      "split-class.ts": `export default class {\n  static {\n${sharedBody}\n  }\n}\n`,
+      "merged.ts": 'export function first() { return "first merged function"; }\nexport interface FollowingControl { description: string; }\n',
+      "split.ts": `export function split() {\n${Array.from({ length: 22 }, (_, i) =>
+        `  console.log("split export function fixture line ${i}: ${"x".repeat(90)}");`,
+      ).join("\n")}\n}\n`,
+    }),
+  };
+  const fixtureConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts", "**/*.py"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { minScore: 0 },
+  });
+  const query = "retrieve implementation fixtures";
+  const methodQuery = "python_method_only";
+  const code = "return fixture";
+  let acceptingIndexWrites = !savedRoot;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    if (!acceptingIndexWrites) expect(input).toEqual([
+      expect.stringMatching(/^(retrieve implementation fixtures|return fixture|python_method_only)$/),
+    ]);
+    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+  });
+
+  try {
+    key = getIndexerCacheKey(root, host);
+    if (!savedRoot) {
+      fs.mkdirSync(path.join(root, "methods"));
+      for (const [file, content] of Object.entries(files)) fs.writeFileSync(path.join(root, file), content);
+      fs.mkdirSync(path.join(root, ".codebase-index"));
+      fs.writeFileSync(path.join(root, ".codebase-index", "config.json"), JSON.stringify(fixtureConfig));
+      const writer = createMcpServer(root, fixtureConfig, host);
+      try {
+        await getIndexerForProject(root, host).index();
+      } finally {
+        await writer.close();
+        await indexerCache.get(key)?.close();
+        indexerCache.delete(key);
+      }
+    }
+    acceptingIndexWrites = false;
+    server = createMcpServer(root, fixtureConfig, host);
+    client = new Client({ name: "function-filter-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    const tools = [
+      ["codebase_search", { query }],
+      ["find_similar", { code }],
+    ] as const;
+    for (const [name, input] of tools) {
+      const retrieve = async (filters: Record<string, string> = {}, payload: object = input) => {
+        const result = await client!.callTool({ name, arguments: { ...payload, limit: 30, ...filters } });
+        const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(result.isError, text).not.toBe(true);
+        return [...text.matchAll(/^\[\d+\] (\w+)(?: "[^"]+")? in .*[/\\]([^/\\:]+):\d+-\d+/gm)]
+          .map(([, kind, file]) => `${kind}:${file}`)
+          .sort();
+      };
+      expect(await retrieve(), name).toEqual([
+        "class_declaration:class.ts",
+        "export_statement:exported.ts",
+        "export_statement:interface.ts",
+        "function:expression.ts",
+        "function_declaration:ordinary.ts",
+        "function_definition:ordinary.py",
+        "method_definition:class.ts",
+        ...(!savedRoot ? [
+          "class_definition:python-class.py",
+          "decorated_definition:decorated-class.py",
+          "decorated_definition:decorated.py",
+          "export_statement:anonymous-class.ts",
+          "export_statement:anonymous.ts",
+          "export_statement:merged.ts",
+          "export_statement:split-class.ts",
+          "export_statement:split-class.ts",
+          "export_statement:split-class.ts",
+          "export_statement:split.ts",
+          "export_statement:split.ts",
+          "export_statement:split.ts",
+        ] : []),
+      ].sort());
+      expect(await retrieve({ fileType: "py" }), name).toEqual([
+        ...(!savedRoot ? [
+          "class_definition:python-class.py",
+          "decorated_definition:decorated-class.py",
+          "decorated_definition:decorated.py",
+        ] : []),
+        "function_definition:ordinary.py",
+      ]);
+      const invalid = await client.callTool({ name, arguments: { ...input, chunkType: "function_declaration" } });
+      expect(invalid.isError, name).toBe(true);
+      const expectedFunctions = [
+        "export_statement:exported.ts",
+        "function:expression.ts",
+        "function_declaration:ordinary.ts",
+        "function_definition:ordinary.py",
+        ...(!savedRoot ? [
+          "decorated_definition:decorated.py",
+          "export_statement:anonymous.ts",
+          "export_statement:merged.ts",
+          "export_statement:split.ts",
+          "export_statement:split.ts",
+          "export_statement:split.ts",
+        ] : []),
+      ];
+      const functionFilter = { chunkType: "function" };
+      expect.soft(await retrieve(functionFilter), name).toEqual(expectedFunctions.sort());
+
+      if (!savedRoot) {
+        if (name === "codebase_search") {
+          const method = { query: methodQuery };
+          const inClassFixture = { directory: "methods" };
+          expect(await retrieve(inClassFixture, method)).toContain("function_definition:python-class.py");
+          expect(await retrieve({ ...inClassFixture, ...functionFilter }, method)).toEqual([]);
+        }
+
+        const splitClass = path.join(root, "split-class.ts");
+        try {
+          // Both declarations emit export_statement fragments with identical
+          // interior bytes and line spans. Only the indexed header was a class.
+          fs.writeFileSync(splitClass, `export default function () {\n  {\n${sharedBody}\n  }\n}\n`);
+          expect(await retrieve(functionFilter), `${name}: stale split class header`).toEqual(expectedFunctions);
+        } finally {
+          fs.writeFileSync(splitClass, files["split-class.ts"]!);
+        }
+      }
+
+      const exported = path.join(root, "exported.ts");
+      const exportedInterface = path.join(root, "interface.ts");
+      const ordinary = path.join(root, "ordinary.ts");
+      const withoutExported = expectedFunctions.filter((hit) => hit !== "export_statement:exported.ts");
+      try {
+        // Same line and kind, different bytes. Neither replacement is indexed.
+        fs.writeFileSync(exported, files["exported.ts"].replace("standalone", "replacement"));
+        fs.writeFileSync(exportedInterface, files["exported.ts"]);
+        expect.soft(await retrieve(functionFilter), `${name}: stale wrappers`).toEqual(withoutExported);
+
+        fs.unlinkSync(exported);
+        fs.unlinkSync(ordinary);
+        expect.soft(await retrieve(functionFilter), `${name}: missing wrapper and direct declaration`).toEqual(withoutExported);
+      } finally {
+        fs.writeFileSync(exported, files["exported.ts"]);
+        fs.writeFileSync(exportedInterface, files["interface.ts"]);
+        fs.writeFileSync(ordinary, files["ordinary.ts"]);
+      }
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
