@@ -2,11 +2,11 @@
 
 `open-codebase-index` requires Node.js 22.22 or newer and is the preferred package identity. Node.js 24 LTS is recommended. `opencode-codebase-index` remains a supported legacy package alias, and `open-codebase-index-mcp` is the preferred binary alias.
 
-The published package includes the MCP server dependencies and native binaries for supported platforms.
+The published package bundles the MCP server code it uses and includes native binaries for supported platforms. It does not install an external MCP SDK, OpenCode SDK runtime, or `cross-spawn`. A co-installed OpenCode host manages its own dependencies; this package does not replace or patch them.
 
 Both identities expose the same root plugin object (`id`, `setup`, and the v1 `server` callback). Root declarations are generated from the implementation: ESM imports resolve `dist/index.d.ts`, while CommonJS consumers resolve `dist/index.d.cts` and access the object's `default` export. Packed consumer checks use TypeScript 5.9.3 with strict NodeNext resolution and `skipLibCheck: false`; this is the tested compiler version, not a claimed minimum TypeScript version.
 
-The v1 `server` declaration retains the exact SDK used by `@opencode-ai/plugin@1.19.6` through the `@opencode-ai/sdk-v1` npm alias (`@opencode-ai/sdk@1.19.6`). This preserves upstream client-class identity independently of the runtime `@opencode-ai/sdk` pin. For each published identity, release validation requires real host `Plugin` assignment in both SDK layouts: the consumer root matches the host plugin's SDK pin for deduplication, or pins SDK 1.19.5 to force the plugin's SDK 1.19.6 to be nested. These fixture pins do not follow the runtime SDK pin. Standalone installs require neither the build-only OpenCode plugin, its Effect dependency, nor its legacy Zod runtime. The consumer Node.js minimum remains 22.22.0; source-install requirements are documented under [Development](../README.md#development).
+The v1 `server` declaration retains the exact SDK used by `@opencode-ai/plugin@1.19.6` through the package-local, declaration-only `@opencode-ai/sdk-v1` npm alias (`@opencode-ai/sdk@1.19.6`). This preserves upstream client-class identity without shipping SDK JavaScript. For each published identity, release validation requires real host `Plugin` assignment in both SDK layouts: the consumer root matches the host plugin's SDK pin for deduplication, or pins SDK 1.19.5 to force the plugin's SDK 1.19.6 to be nested. Standalone installs require neither the build-only OpenCode plugin, its Effect dependency, nor its legacy Zod runtime. The consumer Node.js minimum remains 22.22.0; source-install requirements are documented under [Development](../README.md#development).
 
 ## OpenCode
 

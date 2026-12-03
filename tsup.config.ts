@@ -10,6 +10,7 @@ export default defineConfig({
   treeshake: false,
   bundle: true,
   noExternal: [
+    "@modelcontextprotocol/sdk",
     "@opencode-ai/plugin",
     "chokidar",
     "ignore",
@@ -18,7 +19,6 @@ export default defineConfig({
     "unicode-case-folding",
   ],
   external: [
-    "@modelcontextprotocol/sdk",
     "zod",
     "@earendil-works/pi-coding-agent",
     "typebox",

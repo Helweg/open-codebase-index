@@ -6,6 +6,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { checkPackedTypes } from "./check-packed-types.mjs";
+import { sdkAlias, stagePackedDependencies, verifyPackedConsumerGraph, verifyPackedRuntime } from "./packed-dependencies.mjs";
 import { packedSdkFixtures } from "./packed-sdk-fixtures.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
@@ -94,12 +95,15 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
   const timer = setTimeout(() => { void transport.close(); }, 10_000);
   try {
     await client.connect(transport);
+    assert.equal(client.getServerVersion()?.name, catalog.product.current.mcpServerName);
     const listed = await client.listTools();
     for (const name of ["index_status", "codebase_context"]) {
       assert.ok(listed.tools.some((tool) => tool.name === name), `Missing MCP tool ${name}`);
     }
+    const status = await client.callTool({ name: "index_status", arguments: {} });
+    assert.notEqual(status.isError, true, JSON.stringify(status));
     writeFileSync(path.join(scratchRoot, `command-${++commandNumber}.json`), JSON.stringify({
-      command: executable, initialize: client.getServerVersion(), tools: listed.tools.map((tool) => tool.name),
+      command: executable, initialize: client.getServerVersion(), tools: listed.tools.map((tool) => tool.name), status,
     }, null, 2), { flag: "wx", mode: 0o600 });
   } finally {
     clearTimeout(timer);
@@ -132,6 +136,7 @@ async function smokeIdentity(identity, expectedBinaries) {
       ? ["--repository-url", `https://github.com/${process.env.GITHUB_REPOSITORY}`]
       : []),
   ], repositoryRoot);
+  stagePackedDependencies(repositoryRoot, stageRoot);
 
   const packOutput = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json"], stageRoot));
   assert.ok(Array.isArray(packOutput) && packOutput.length === 1, "Expected one packed identity");
@@ -159,9 +164,18 @@ async function smokeIdentity(identity, expectedBinaries) {
   const installed = JSON.parse(readFileSync(path.join(installedRoot, "package.json"), "utf8"));
   assert.equal(installed.name, packed.name);
   assert.equal(installed.version, packed.version);
-  const v1Sdk = JSON.parse(readFileSync(path.join(installRoot, "node_modules", "@opencode-ai", "sdk-v1", "package.json"), "utf8"));
-  assert.equal(v1Sdk.name, "@opencode-ai/sdk", "The v1 alias must preserve upstream package identity");
-  assert.equal(`npm:${v1Sdk.name}@${v1Sdk.version}`, manifest.dependencies["@opencode-ai/sdk-v1"]);
+  const standaloneExternal = verifyPackedConsumerGraph(installRoot, identity.packageName);
+  assert.equal(consumerLock.packages[`node_modules/${identity.packageName}`].integrity, integrity);
+  verifyPackedRuntime(repositoryRoot, installedRoot, packed.files);
+  run(process.execPath, ["--input-type", "module", "-e", `
+    import assert from "node:assert/strict";
+    import { createRequire } from "node:module";
+    const require = createRequire(import.meta.url);
+    for (const specifier of [${JSON.stringify(sdkAlias)}, ${JSON.stringify(`${sdkAlias}/v2`)}]) {
+      assert.throws(() => require.resolve(specifier), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+      await assert.rejects(import(specifier), { code: "ERR_PACKAGE_PATH_NOT_EXPORTED" });
+    }
+  `], path.join(installedRoot, "dist"));
   assert.ok(!Object.entries(consumerLock.packages).some(([key, value]) =>
     key.endsWith("node_modules/zod") && value.version === "4.1.8"),
   "Standalone consumer must not install the legacy Zod runtime");
@@ -207,10 +221,24 @@ async function smokeIdentity(identity, expectedBinaries) {
   for (const { sdkVersion, expectedLayout, installRoot: sdkInteropRoot } of sdkFixtures) {
     mkdirSync(sdkInteropRoot);
     writeFileSync(path.join(sdkInteropRoot, "package.json"), "{\"private\":true}\n", { flag: "wx", mode: 0o600 });
-    run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", tarballPath,
+    const installArgs = ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact"];
+    const hostDependencies = [
       `typescript@${lock.packages["node_modules/typescript"].version}`,
       `@types/node@${lock.packages["node_modules/@types/node"].version}`,
-      `@opencode-ai/plugin@${hostPlugin.version}`, `@opencode-ai/sdk@${sdkVersion}`], sdkInteropRoot);
+      `@opencode-ai/plugin@${hostPlugin.version}`, `@opencode-ai/sdk@${sdkVersion}`,
+    ];
+    const preexisting = expectedLayout === "nested";
+    if (preexisting) {
+      run("npm", [...installArgs, ...hostDependencies], sdkInteropRoot);
+      writeFileSync(path.join(sdkInteropRoot, "host-only-lock.json"),
+        readFileSync(path.join(sdkInteropRoot, "package-lock.json")), { flag: "wx" });
+    }
+    run("npm", [...installArgs, tarballPath, ...(preexisting ? [] : hostDependencies)], sdkInteropRoot);
+    const hostExternal = verifyPackedConsumerGraph(sdkInteropRoot, identity.packageName, { host: true });
+    if (preexisting) {
+      const before = JSON.parse(readFileSync(path.join(sdkInteropRoot, "host-only-lock.json"), "utf8"));
+      for (const [entry, version] of Object.entries(hostExternal)) assert.equal(before.packages[entry]?.version, version);
+    }
     const nestedSdk = path.join(sdkInteropRoot, "node_modules", "@opencode-ai", "plugin", "node_modules", "@opencode-ai", "sdk", "package.json");
     const hostSdkLayout = existsSync(nestedSdk) ? "nested" : "deduplicated";
     assert.equal(hostSdkLayout, expectedLayout, `${identity.packageName}: unexpected host SDK layout for SDK ${sdkVersion}`);
@@ -220,7 +248,7 @@ async function smokeIdentity(identity, expectedBinaries) {
       assert.equal(JSON.parse(readFileSync(nestedSdk, "utf8")).version, hostSdkVersion, "Unexpected nested host SDK version");
     }
     sdkInteropTypes.push({
-      pluginVersion: hostPlugin.version, sdkVersion, hostSdkLayout,
+      pluginVersion: hostPlugin.version, sdkVersion, hostSdkLayout, preexisting, hostExternal,
       ...checkPackedTypes(sdkInteropRoot, identity.packageName, { sdkInterop: true }),
     });
   }
@@ -266,7 +294,7 @@ async function smokeIdentity(identity, expectedBinaries) {
   }
   return {
     name: packed.name, version: packed.version, tarball: tarballPath, integrity,
-    validation: { types, sdkInteropTypes, runtime: true, cliAliases: expectedBinaries, omp },
+    validation: { types, sdkInteropTypes, runtime: true, dependencyIsolation: { standaloneExternal }, cliAliases: expectedBinaries, omp },
   };
 }
 

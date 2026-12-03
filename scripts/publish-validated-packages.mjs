@@ -36,6 +36,7 @@ function verifyArchive(entry) {
   const integrity = `sha512-${createHash("sha512").update(readFileSync(entry.tarball)).digest("base64")}`;
   assert.equal(integrity, entry.integrity, `Validated tarball changed: ${entry.name}`);
   assert.equal(entry.validation.runtime, true);
+  assert.deepEqual(entry.validation.dependencyIsolation?.standaloneExternal, {}, "Publication requires packed dependency isolation checks");
   const { types, sdkInteropTypes } = entry.validation;
   const fixtures = packedSdkFixtures(artifactRoot, entry.name, hostSdkVersion);
   assert.deepEqual(sdkInteropTypes.map((result) => result.hostSdkLayout).sort(),

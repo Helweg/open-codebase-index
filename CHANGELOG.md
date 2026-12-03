@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.0 and `minimatch` 11.0.8.
 - **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.
 - **Chokidar polling recovery**: Report full-source replacement setup failures through readiness, drain failed watchers on stop, and allow an independent restart.
 - **Explicit context evaluation**: Match live exact-symbol spelling and strict misses without changing evaluation branch scope or opt-in filter recovery.

@@ -1,0 +1,80 @@
+{
+  "source": "https://registry.npmjs.org/@opencode-ai/sdk/-/sdk-1.19.6.tgz",
+  "integrity": "sha512-jYV7s+Tlc5jDILOyWFIgISkPlfk7z3ByqeC8/T9aESZBgSZosQR784U2UoM3ZrJ8S0LJ2cB+IA9xZN7Jj8tnhQ==",
+  "manifest": {
+    "name": "@opencode-ai/sdk",
+    "version": "1.19.6",
+    "type": "module",
+    "license": "MIT",
+    "exports": {
+      ".": {
+        "types": "./dist/index.d.ts"
+      },
+      "./client": {
+        "types": "./dist/client.d.ts"
+      },
+      "./server": {
+        "types": "./dist/server.d.ts"
+      },
+      "./v2": {
+        "types": "./dist/v2/index.d.ts"
+      },
+      "./v2/client": {
+        "types": "./dist/v2/client.d.ts"
+      },
+      "./v2/gen/client": {
+        "types": "./dist/v2/gen/client/index.d.ts"
+      },
+      "./v2/server": {
+        "types": "./dist/v2/server.d.ts"
+      },
+      "./v2/types": {
+        "types": "./dist/v2/gen/types.gen.d.ts"
+      }
+    }
+  },
+  "files": {
+    "dist/client.d.ts": "84edb938f2b673df750cf83e9516218404e9df7e32e66f2f063c813d7f4d0e62",
+    "dist/error-interceptor.d.ts": "474627780ed8bae0145261f0a88ecaabcfd694619f8ab2d28eeee6f4826663de",
+    "dist/gen/client.gen.d.ts": "30243dd321042c89cab45896e85d4d7c0fd8e0ba184e9b2163201945eaed71be",
+    "dist/gen/client/client.gen.d.ts": "358599da1d31542e1d3ebf35a4a98665395ea8eaf0063826b8838974f7e826e5",
+    "dist/gen/client/index.d.ts": "06240cf9eca32a7ea5436ee67c8420bc1ddacfaf0d28cd17d09dd56a65c8fb9a",
+    "dist/gen/client/types.gen.d.ts": "11f6e61b31e0c89eae79ce790895bf85b918572c32c2de45998f7cbacbb3b963",
+    "dist/gen/client/utils.gen.d.ts": "77fed0312d2ec2b08afb890b7760b5f2328f6e09065ea05b5fc35d5294fbb434",
+    "dist/gen/core/auth.gen.d.ts": "96135fbf1dab9f857c9df88a191fdc435517f7a5b021d09cad0c290a1dcec436",
+    "dist/gen/core/bodySerializer.gen.d.ts": "44fd7a3b2fac384971e638548c227835a2f8c3c2232edff7e0f951a0e136e562",
+    "dist/gen/core/params.gen.d.ts": "d23fac93be3afb1c83269864f13b5e5fc246b05cb21b7e019e38403e4ef1aba5",
+    "dist/gen/core/pathSerializer.gen.d.ts": "c36ce4ffa39eae9d8d5f3262bbff170f55b375156bc4eeadadfeede2820aa4c2",
+    "dist/gen/core/queryKeySerializer.gen.d.ts": "60d1baa9e7b198ea9221564bc5000c97fd9fb9a9d74974cb08f0176192612b2b",
+    "dist/gen/core/serverSentEvents.gen.d.ts": "c41ccf7ec4fecea9d6e5b72ae7f20c91bbe85a8a82caada5ae8a3bc5a56c8926",
+    "dist/gen/core/types.gen.d.ts": "80498d31235c22ee711a9fb6f0ca2bcb8fbf5c9a787f3d3a76962b440df70013",
+    "dist/gen/core/utils.gen.d.ts": "46f46fcafdf1b4e003679a35ee1a2d9c3a7e31b780fb437903fb1a6273483d52",
+    "dist/gen/sdk.gen.d.ts": "5f71dae22207eb5119b2e005e046c0404a29454292e07c68668e39c9931414cd",
+    "dist/gen/types.gen.d.ts": "1fdbed5b58ed5882b411cc9b1b03fdfe2fb131b0be39a0fd2622d12ab6f50f0f",
+    "dist/index.d.ts": "2a7a35e3f1ead49569fe0423ae65055184f9384b97999cd90bb99878f727e585",
+    "dist/process.d.ts": "c7161c6e432b693b10f7f1da0e93914989a096a909ec4e0bff5f145f0a505ae3",
+    "dist/server.d.ts": "579f61b51c0e5dc0119ab49fc536130749280c7a23e489e753fcce08c229ce2c",
+    "dist/v2/client.d.ts": "ebecace662aaffcd20a58288732234a4de54cbafc59bb53314045413198ae467",
+    "dist/v2/data.d.ts": "959d11f9a71a4ddd293ec3771cbfbc209d0cd889f43ef6dd277ab36cfe840d87",
+    "dist/v2/gen/client.gen.d.ts": "c1af887105801d15dd6eeb88cb42e680d33e4a1d7cb6372011b3224bd81d7c4d",
+    "dist/v2/gen/client/client.gen.d.ts": "358599da1d31542e1d3ebf35a4a98665395ea8eaf0063826b8838974f7e826e5",
+    "dist/v2/gen/client/index.d.ts": "55122db1dc0aa0340759af31319c40309930899ee2d67c82cd0d3cfc68b3c29c",
+    "dist/v2/gen/client/types.gen.d.ts": "195f3b24f9e7125de4e53a487e5e8608ae791ef6f6465800592d124769d707c4",
+    "dist/v2/gen/client/utils.gen.d.ts": "53be801bc15e23f6ebb90c6675ad1803a6488f19b0b36c11f309e9899e74e75f",
+    "dist/v2/gen/core/auth.gen.d.ts": "96135fbf1dab9f857c9df88a191fdc435517f7a5b021d09cad0c290a1dcec436",
+    "dist/v2/gen/core/bodySerializer.gen.d.ts": "010b37dfe9c2cbc48d874bcab4074917ea836e630dc577a9e2d03e97da2236e5",
+    "dist/v2/gen/core/params.gen.d.ts": "210945863764365e1e6b4e9c7e6fdd76e3b4aac91f38b7a5a0830ac112d57ac3",
+    "dist/v2/gen/core/pathSerializer.gen.d.ts": "c36ce4ffa39eae9d8d5f3262bbff170f55b375156bc4eeadadfeede2820aa4c2",
+    "dist/v2/gen/core/queryKeySerializer.gen.d.ts": "60d1baa9e7b198ea9221564bc5000c97fd9fb9a9d74974cb08f0176192612b2b",
+    "dist/v2/gen/core/serverSentEvents.gen.d.ts": "844af05b12599165533995c74c309effc0106729f86e8596c2c9ec4868b80d94",
+    "dist/v2/gen/core/types.gen.d.ts": "997352ab110eb2f15bd22e39882b9bfcf884b84b4d57cc0d24dd9037b36681c5",
+    "dist/v2/gen/core/utils.gen.d.ts": "6be7640d8a8bcbeb9054bf83ab782d68e4cd761f3738bf776615d5ae9b729cbd",
+    "dist/v2/gen/sdk.gen.d.ts": "787778c8b1d5b93961e7f05d5038029d1d1b424b481e82b6e6e215cb08e92d9e",
+    "dist/v2/gen/types.gen.d.ts": "0334cc32a830a6bdc65336f32020528af37dc0a9711d115cbbc23a192f59185c",
+    "dist/v2/index.d.ts": "1a75e7fdab2642c0d8b2f5b79c112ef6b6be5e070c636539e7c6d80f787b206e",
+    "dist/v2/server.d.ts": "579f61b51c0e5dc0119ab49fc536130749280c7a23e489e753fcce08c229ce2c"
+  },
+  "licenseSource": "https://raw.githubusercontent.com/anomalyco/opencode/v1.19.6/LICENSE",
+  "licenseSha256": "625f0f619133f89bbbb2abe37369613dfa1885eba1e50d02170deb62bb42cb6b",
+  "licenseText": "MIT License\n\nCopyright (c) 2025 opencode\n\nPermission is hereby granted, free of charge, to any person obtaining a copy\nof this software and associated documentation files (the \"Software\"), to deal\nin the Software without restriction, including without limitation the rights\nto use, copy, modify, merge, publish, distribute, sublicense, and/or sell\ncopies of the Software, and to permit persons to whom the Software is\nfurnished to do so, subject to the following conditions:\n\nThe above copyright notice and this permission notice shall be included in all\ncopies or substantial portions of the Software.\n\nTHE SOFTWARE IS PROVIDED \"AS IS\", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR\nIMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,\nFITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE\nAUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER\nLIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,\nOUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE\nSOFTWARE.\n"
+}
