@@ -454,37 +454,80 @@ fn covering_groups(
     }
 }
 
+#[derive(Clone, Copy)]
+struct InlineLayout {
+    prefer_containment: bool,
+    separator: &'static str,
+}
+
+impl InlineLayout {
+    const CHOICES: [Self; 4] = [
+        Self {
+            prefer_containment: true,
+            separator: " ",
+        },
+        Self {
+            prefer_containment: true,
+            separator: "",
+        },
+        Self {
+            prefer_containment: false,
+            separator: " ",
+        },
+        Self {
+            prefer_containment: false,
+            separator: "",
+        },
+    ];
+
+    fn join(self, contained: bool) -> Option<&'static str> {
+        (!contained || !self.prefer_containment).then_some(self.separator)
+    }
+}
+
+struct CoverLayout {
+    eol: &'static str,
+    // Opening (prepend) and closing (append) joins are independent.
+    inline: [InlineLayout; 2],
+    equivalent: [u8; 2],
+}
+
+impl CoverLayout {
+    fn join(&mut self, edge: usize, contained: bool) -> Option<&'static str> {
+        let join = self.inline[edge].join(contained);
+        for (i, alternative) in InlineLayout::CHOICES.iter().enumerate() {
+            if alternative.join(contained) != join {
+                self.equivalent[edge] &= !(1 << i);
+            }
+        }
+        join
+    }
+}
+
 #[derive(Default)]
 struct CoverInput {
     text: String,
     line_starts: Vec<usize>,
     head: (usize, usize),
     prefix: String,
-    joined: bool,
+    normalized: String,
 }
 
 impl CoverInput {
-    fn include(&mut self, start: u32, end: u32, source: &str, eol: &str, inline: &str) -> bool {
+    fn include(&mut self, start: u32, end: u32, source: &str, layout: &mut CoverLayout) -> bool {
         let start = start as usize - 1;
         let end = end as usize - 1;
-        if end < self.line_starts.len() {
-            let line_end = self
-                .line_starts
-                .get(end + 1)
-                .map_or(self.text.len(), |offset| offset - 1);
-            // A match spans exactly the claimed lines, including any seam in
-            // the assembled windows. Line containment alone proves nothing.
-            if self.text[self.line_starts[start]..line_end].contains(source) {
-                return true;
-            }
-        }
+        let contained = self.contains(start, end, source);
         if start + 1 < self.line_starts.len() {
             let (line, offset) = self.head;
             if start != end || start != line {
-                return false;
+                return contained;
             }
-            // The longest group is considered first at this start line. An
-            // unmatched one-line row can supply bytes before that group.
+            // The longest group comes first. This row can either corroborate
+            // it or supply distinct bytes before its opening on the same line.
+            let Some(inline) = layout.join(0, contained) else {
+                return true;
+            };
             self.prefix.clear();
             self.prefix.push_str(source);
             self.prefix.push_str(inline);
@@ -493,20 +536,21 @@ impl CoverInput {
                 *position += self.prefix.len();
             }
             self.head.1 += self.prefix.len();
-            self.joined = true;
             return true;
         }
         if start < self.line_starts.len() {
-            // Only a shared boundary line can add bytes without a window
-            // overlap. The digest decides whether this adjacency was real.
+            // Keep the adjacent interpretation even if the same bytes occur
+            // inside the preceding group on this line.
+            let Some(inline) = layout.join(1, contained) else {
+                return true;
+            };
             self.text.push_str(inline);
-            self.joined = true;
         } else {
             if self.line_starts.is_empty() {
                 self.line_starts.push(0);
             }
             while self.line_starts.len() <= start {
-                self.text.push_str(eol);
+                self.text.push_str(layout.eol);
                 self.line_starts.push(self.text.len());
             }
         }
@@ -519,6 +563,32 @@ impl CoverInput {
         );
         self.text.push_str(source);
         true
+    }
+
+    fn contains(&mut self, start: usize, end: usize, source: &str) -> bool {
+        if end >= self.line_starts.len() {
+            return false;
+        }
+        let next_line = self.line_starts.get(end + 1).copied();
+        let line_end = next_line.map_or(self.text.len(), |offset| offset - 1);
+        let cover = &self.text[self.line_starts[start]..line_end];
+        if cover.contains(source) {
+            return true;
+        }
+        // A corroborating window may have been emitted by split_large_chunk.
+        // Apply its lines() semantics only to comparison, never to parser input.
+        let cover = &self.text[self.line_starts[start]..next_line.unwrap_or(line_end)];
+        if start == end || !cover.contains("\r\n") {
+            return false;
+        }
+        self.normalized.clear();
+        for (i, line) in cover.lines().enumerate() {
+            if i != 0 {
+                self.normalized.push('\n');
+            }
+            self.normalized.push_str(line);
+        }
+        self.normalized.contains(source)
     }
 }
 
@@ -593,90 +663,105 @@ fn replay_cover(
     }
     let mut input = CoverInput::default();
     let mut restored = String::new();
-    // Bounded layouts only: LF/CRLF, a single space or no separator at
-    // same-line joins, and the optional final delimiter.
-    let mut joined = [false; 2];
-    'layouts: for (i, (eol, inline)) in [("\n", " "), ("\r\n", " "), ("\n", ""), ("\r\n", "")]
-        .into_iter()
-        .enumerate()
-    {
-        if inline.is_empty() && !joined[i % 2] {
-            continue;
-        }
-        input.text.clear();
-        input.line_starts.clear();
-        input.joined = false;
-        for (&(first, last), layout) in plan.groups.iter().zip(&layouts) {
-            let row = &rows[first];
-            restored.clear();
-            let source = if let Some((pieces, merged_inline)) = layout {
-                if !restore_merged_source(
-                    row.source,
-                    pieces,
-                    if *merged_inline { " " } else { eol },
-                    &mut restored,
-                ) {
-                    return Ok(false);
-                }
-                &restored
-            } else if first != last {
-                restored.push_str(row.lines[0]);
-                let mut index = first;
-                let mut skip = 1;
-                loop {
-                    for line in &rows[index].lines[skip..] {
-                        restored.push_str(eol);
-                        restored.push_str(line);
-                    }
-                    let Some(continuation) = plan.next[index] else {
-                        break;
-                    };
-                    index = continuation;
-                    skip = OVERLAP_LINES;
-                }
-                &restored
-            } else {
-                row.source
-            };
-            if !input.include(
-                row.chunk.start_line,
-                rows[last].chunk.end_line,
-                source,
-                eol,
-                inline,
-            ) {
-                joined[i % 2] = input.joined;
-                continue 'layouts;
-            }
-        }
-        joined[i % 2] = input.joined;
-        for suffix in ["", eol] {
-            input.text.push_str(suffix);
-            if tried.iter().any(|source| source == &input.text) {
-                continue;
-            }
-            let hash = crate::hasher::xxhash_content(&input.text);
-            if witnesses
-                .iter()
-                .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
-            {
-                let (emitted, proof) = parse_function_wrapper_chunks(file_path, &input.text, true)?;
-                let retained_keys: HashSet<_> = rows.iter().map(|row| row.chunk.key()).collect();
-                let emitted_keys: Vec<_> =
-                    emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
-                let all_keys: HashSet<_> = emitted_keys.iter().collect();
-                if !retained_keys.iter().all(|key| all_keys.contains(key)) {
-                    // Collapse byte-identical digest matches across plans.
-                    tried.push(input.text.clone());
+    for eol in ["\n", "\r\n"] {
+        // At most four policies per edge, independent of the number of rows.
+        // Skip any policy that already made the same decisions in this plan.
+        let mut seen = [0; InlineLayout::CHOICES.len()];
+        for (i, opening) in InlineLayout::CHOICES.into_iter().enumerate() {
+            for (j, closing) in InlineLayout::CHOICES.into_iter().enumerate() {
+                if seen[i] & (1 << j) != 0 {
                     continue;
                 }
-                for wrapper in &proof.wrappers {
-                    let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
-                    if wrapper_keys.iter().all(|key| retained_keys.contains(key)) {
-                        keys.extend(wrapper_keys.iter().cloned());
+                let mut layout = CoverLayout {
+                    eol,
+                    inline: [opening, closing],
+                    equivalent: [0b1111; 2],
+                };
+                input.text.clear();
+                input.line_starts.clear();
+                let mut complete = true;
+                for (&(first, last), merged) in plan.groups.iter().zip(&layouts) {
+                    let row = &rows[first];
+                    restored.clear();
+                    let source = if let Some((pieces, merged_inline)) = merged {
+                        if !restore_merged_source(
+                            row.source,
+                            pieces,
+                            if *merged_inline { " " } else { eol },
+                            &mut restored,
+                        ) {
+                            return Ok(false);
+                        }
+                        &restored
+                    } else if first != last {
+                        restored.push_str(row.lines[0]);
+                        let mut index = first;
+                        let mut skip = 1;
+                        loop {
+                            for line in &rows[index].lines[skip..] {
+                                restored.push_str(eol);
+                                restored.push_str(line);
+                            }
+                            let Some(continuation) = plan.next[index] else {
+                                break;
+                            };
+                            index = continuation;
+                            skip = OVERLAP_LINES;
+                        }
+                        &restored
+                    } else {
+                        row.source
+                    };
+                    if !input.include(
+                        row.chunk.start_line,
+                        rows[last].chunk.end_line,
+                        source,
+                        &mut layout,
+                    ) {
+                        complete = false;
+                        break;
                     }
                 }
-                return Ok(true);
+                for (i, mask) in seen.iter_mut().enumerate() {
+                    if layout.equivalent[0] & (1 << i) != 0 {
+                        *mask |= layout.equivalent[1];
+                    }
+                }
+                if !complete {
+                    continue;
+                }
+                for suffix in ["", eol] {
+                    input.text.push_str(suffix);
+                    if tried.iter().any(|source| source == &input.text) {
+                        continue;
+                    }
+                    let hash = crate::hasher::xxhash_content(&input.text);
+                    if !witnesses
+                        .iter()
+                        .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
+                    {
+                        continue;
+                    }
+                    let (emitted, proof) =
+                        parse_function_wrapper_chunks(file_path, &input.text, true)?;
+                    let retained_keys: HashSet<_> =
+                        rows.iter().map(|row| row.chunk.key()).collect();
+                    let emitted_keys: Vec<_> =
+                        emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
+                    let all_keys: HashSet<_> = emitted_keys.iter().collect();
+                    if !retained_keys.iter().all(|key| all_keys.contains(key)) {
+                        // Collapse byte-identical digest matches across plans.
+                        tried.push(input.text.clone());
+                        continue;
+                    }
+                    for wrapper in &proof.wrappers {
+                        let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
+                        if wrapper_keys.iter().all(|key| retained_keys.contains(key)) {
+                            keys.extend(wrapper_keys.iter().cloned());
+                        }
+                    }
+                    return Ok(true);
+                }
             }
         }
     }
