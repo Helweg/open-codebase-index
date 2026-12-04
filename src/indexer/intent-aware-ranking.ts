@@ -484,14 +484,25 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
   return nested && (sameNamedSymbol || eitherWeakContainer);
 }
 
-function deduplicateEvidence(entries: ScoredCandidate[], eligible?: ReadonlySet<string>): ScoredCandidate[] {
+function deduplicateEvidence(
+  entries: ScoredCandidate[],
+  eligible?: ReadonlySet<string>,
+  replacements?: Map<string, RankedCandidate>,
+): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
   for (const entry of entries) {
-    if (eligible && !eligible.has(entry.candidate.id)) continue;
     const filePath = normalizePath(entry.candidate.metadata.filePath);
     const existing = byFile.get(filePath);
-    if (existing?.some((other) => areDuplicateFileEvidence(other.candidate, entry.candidate))) continue;
+    const duplicate = existing?.find((other) => areDuplicateFileEvidence(other.candidate, entry.candidate));
+    if (duplicate) {
+      const { candidate } = entry;
+      const original = duplicate.candidate;
+      if (eligible?.has(candidate.id) && !eligible.has(original.id) && !replacements?.has(original.id)) {
+        replacements?.set(original.id, candidate);
+      }
+      continue;
+    }
     selected.push(entry);
     if (existing) existing.push(entry);
     else byFile.set(filePath, [entry]);
@@ -563,17 +574,27 @@ export function rankIntentAwareCandidates(
     originalIndex: topN + index,
     nameMatch: nameMatchStrength(candidate.metadata.name, intent.identifierHints),
   }));
-  // Keep the original scoring positions. Remove ineligible evidence only
-  // before span deduplication can let it hide an eligible result.
-  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible);
+  // Keep the original ranking slots, including file diversity and exact-match
+  // positions. Only an evidence collision may substitute a function into a slot.
+  const replacements = eligible ? new Map<string, RankedCandidate>() : undefined;
+  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, replacements);
+  const results = (entries: ScoredCandidate[]): RankedCandidate[] => {
+    if (!eligible) return entries.map(({ candidate }) => candidate);
+    const filtered: RankedCandidate[] = [];
+    for (const { candidate } of entries) {
+      const selected = eligible.has(candidate.id) ? candidate : replacements?.get(candidate.id);
+      if (selected) filtered.push(selected);
+    }
+    return filtered;
+  };
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");
   if (!shouldDiversify || options?.diversifyByFile === false) {
-    return deduplicated.map((entry) => entry.candidate);
+    return results(deduplicated);
   }
   if (intent.primary !== "conceptual") {
-    return diversify(deduplicated, preserveExactMatches).map((entry) => entry.candidate);
+    return results(diversify(deduplicated, preserveExactMatches));
   }
   // Diversity is a tie-breaker among comparably relevant head candidates, not
   // permission for weak files (including the overfetch tail) to evict evidence.
@@ -585,5 +606,5 @@ export function rankIntentAwareCandidates(
   }
   const head = deduplicated.filter((entry) => headIds.has(entry.candidate.id));
   const tail = deduplicated.filter((entry) => !headIds.has(entry.candidate.id));
-  return [...diversify(head, preserveExactMatches), ...tail].map((entry) => entry.candidate);
+  return results([...diversify(head, preserveExactMatches), ...tail]);
 }

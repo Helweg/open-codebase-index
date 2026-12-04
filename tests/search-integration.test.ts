@@ -292,6 +292,42 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     expect(await paths({ ...excludeFirst, chunkType: "function" })).toEqual(["second.ts", "third.ts"]);
   });
 
+  it("preserves similarity file-diversity slots when filtering disjoint function evidence", async () => {
+    const root = path.join(tempDir, "diversity");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "a.ts"),
+      "class FirstClass { readonly control = 'original first vector hit'; }\n\nfunction laterA() { return 1; }\n");
+    fs.writeFileSync(path.join(root, "b.ts"), "function firstB() { return 2; }\n");
+    fs.writeFileSync(path.join(root, "c.ts"), "function firstC() { return 3; }\n");
+    const query = "examples for diversity";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("FirstClass") ? [1, 0, 0, 0]
+          : text.includes("firstB") ? [0.8, 0.6, 0, 0]
+          : text.includes("laterA") ? [0.6, 0.8, 0, 0]
+          : [0.28, 0.96, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 1 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const paths = async (limit: number, chunkType?: string) =>
+      (await indexer.findSimilar(query, limit, { filterByBranch: false, chunkType }))
+        .map((result) => path.basename(result.filePath));
+    expect(await paths(4)).toEqual(["a.ts", "b.ts", "c.ts", "a.ts"]);
+    expect.soft(await paths(4, "function")).toEqual(["b.ts", "c.ts", "a.ts"]);
+    expect.soft(await paths(2, "function")).toEqual(["b.ts", "c.ts"]);
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [

@@ -80,43 +80,23 @@ pub fn parse_files(
 }
 
 #[napi(object)]
-pub struct FunctionWrapperChunkProof {
-    pub header_count: u32,
-    pub chunk_keys: Vec<String>,
-}
-
-#[napi]
-pub fn get_function_wrapper_chunk_proofs(
-    file_path: String,
-    content: String,
-    require_complete_syntax: Option<bool>,
-) -> Result<Vec<FunctionWrapperChunkProof>> {
-    parser::function_wrapper_chunk_proofs(
-        &file_path,
-        &content,
-        require_complete_syntax.unwrap_or(false),
-        false,
-        0,
-    )
-    .map_err(|e| Error::from_reason(e.to_string()))
-}
-
-#[napi(object)]
-pub struct PersistedFunctionChunk {
+pub struct IndexedFunctionChunk {
     pub kind: String,
     pub name: Option<String>,
     pub start_line: u32,
     pub end_line: u32,
     pub hash: String,
-    pub source: String,
+    pub source: Option<String>,
 }
 
 #[napi]
-pub fn get_persisted_function_wrapper_chunk_keys(
+pub fn get_indexed_function_wrapper_chunk_keys(
     file_path: String,
-    chunks: Vec<PersistedFunctionChunk>,
+    chunks: Vec<IndexedFunctionChunk>,
+    snapshots: Vec<Vec<u32>>,
+    source: Option<String>,
 ) -> Result<Vec<String>> {
-    parser::persisted_function_wrapper_chunk_keys(&file_path, &chunks)
+    parser::indexed_function_wrapper_chunk_keys(&file_path, &chunks, &snapshots, source.as_deref())
         .map_err(|e| Error::from_reason(e.to_string()))
 }
 

@@ -33,6 +33,7 @@ type ChunkStart = (u32, u32);
 struct FunctionWrapper {
     header_last_fragment: usize,
     fragments: std::ops::Range<usize>,
+    opening_lines: (u32, u32),
     whole_input: bool,
 }
 
@@ -43,143 +44,271 @@ struct FunctionProvenance {
     require_complete_syntax: bool,
 }
 
-pub(crate) fn function_wrapper_chunk_proofs(
+fn parse_function_wrapper_chunks(
     file_path: &str,
     content: &str,
     require_complete_syntax: bool,
-    require_whole_input: bool,
-    line_offset: u32,
-) -> Result<Vec<crate::FunctionWrapperChunkProof>> {
+) -> Result<(Vec<CodeChunk>, FunctionProvenance)> {
     let mut provenance = FunctionProvenance {
         require_complete_syntax,
         ..Default::default()
     };
-    // The line-window setting only affects text fallback, which cannot emit wrappers.
+    // Text fallback cannot emit wrappers.
     let chunks = parse_file_chunks(
         file_path,
         content,
         crate::DEFAULT_LINES_PER_CHUNK as usize,
         Some(&mut provenance),
     )?;
-    if provenance.wrappers.is_empty() {
-        return Ok(Vec::new());
-    }
-    // Each emitted fragment maps to its final chunk, even when a nested
-    // declaration and a split continuation have identical coordinates.
-    let FunctionProvenance {
-        wrappers,
-        final_chunk_indices,
-        ..
-    } = provenance;
-    Ok(wrappers
-        .into_iter()
-        .filter(|wrapper| !require_whole_input || wrapper.whole_input)
-        .map(|wrapper| {
-            let first = final_chunk_indices[wrapper.fragments.start];
-            let last = final_chunk_indices[wrapper.fragments.end - 1];
-            let header_index = final_chunk_indices[wrapper.header_last_fragment];
-            // Merging maps a contiguous emitted span to a contiguous final span.
-            let chunk_keys = chunks[first..=last]
-                .iter()
-                .map(|chunk| {
-                    format!(
-                        "{}:{}:{}:{}",
-                        chunk.chunk_type,
-                        chunk.start_line + line_offset,
-                        chunk.end_line + line_offset,
-                        crate::hasher::xxhash_content(&chunk.content),
-                    )
-                })
-                .collect();
-            crate::FunctionWrapperChunkProof {
-                header_count: (header_index - first + 1) as u32,
-                chunk_keys,
-            }
-        })
-        .collect())
+    Ok((chunks, provenance))
+}
+
+fn row_key(kind: &str, name: Option<&str>, start_line: u32, end_line: u32, hash: &str) -> String {
+    format!(
+        "{kind}:{start_line}:{end_line}:{hash}:{}",
+        name.unwrap_or_default()
+    )
+}
+
+fn emitted_row_key(chunk: &CodeChunk, line_offset: u32) -> String {
+    row_key(
+        &chunk.chunk_type,
+        chunk.name.as_deref(),
+        chunk.start_line + line_offset,
+        chunk.end_line + line_offset,
+        &crate::hasher::xxhash_content(&chunk.content),
+    )
+}
+
+fn rules_out_continuation(start_line: u32, line_count: usize, line_aligned: bool) -> bool {
+    // A continuation starts at least one stride into the file and extends
+    // past the overlap. If it is merged, synthetic separators add lines.
+    start_line <= SPLIT_STEP_LINES as u32
+        || line_count <= OVERLAP_LINES
+        || (line_aligned && line_count > SPLIT_WINDOW_LINES)
 }
 
 struct VerifiedFragment<'a> {
-    chunk: &'a crate::PersistedFunctionChunk,
+    chunk: &'a crate::IndexedFunctionChunk,
+    source: &'a str,
     lines: Vec<&'a str>,
 }
 
-impl VerifiedFragment<'_> {
+impl<'a> VerifiedFragment<'a> {
+    fn new(chunk: &'a crate::IndexedFunctionChunk, source: &'a str) -> Option<Self> {
+        let line_span = chunk.end_line.checked_sub(chunk.start_line)? as usize + 1;
+        let lines: Vec<_> = source.split('\n').collect();
+        (chunk.start_line > 0 && lines.len() >= line_span).then_some(Self {
+            chunk,
+            source,
+            lines,
+        })
+    }
+
+    fn line_span(&self) -> usize {
+        (self.chunk.end_line - self.chunk.start_line) as usize + 1
+    }
+
+    fn line_aligned(&self) -> bool {
+        self.lines.len() == self.line_span()
+    }
+
+    fn has_indexed_opening(&self, siblings: &[&Self]) -> bool {
+        rules_out_continuation(self.chunk.start_line, self.lines.len(), self.line_aligned())
+            || siblings.iter().any(|preceding| {
+                // An indexed sibling can contradict a column-zero start:
+                // its tail would be part of the window's first full line.
+                preceding.chunk.start_line < self.chunk.start_line
+                    && preceding.lines.last().is_some_and(|tail| {
+                        let tail = tail.trim_end_matches('\r');
+                        !tail.is_empty() && !self.lines[0].contains(tail)
+                    })
+            })
+    }
+}
+
+impl crate::IndexedFunctionChunk {
     fn key(&self) -> String {
-        let chunk = self.chunk;
-        format!(
-            "{}:{}:{}:{}",
-            chunk.kind, chunk.start_line, chunk.end_line, chunk.hash
+        row_key(
+            &self.kind,
+            self.name.as_deref(),
+            self.start_line,
+            self.end_line,
+            &self.hash,
         )
     }
 }
 
-pub(crate) fn persisted_function_wrapper_chunk_keys(
+impl FunctionWrapper {
+    fn final_rows(&self, provenance: &FunctionProvenance) -> std::ops::RangeInclusive<usize> {
+        provenance.final_chunk_indices[self.fragments.start]
+            ..=provenance.final_chunk_indices[self.fragments.end - 1]
+    }
+
+    fn has_opening_inside_row(&self, first: &CodeChunk, line_offset: u32) -> bool {
+        let (start, end) = self.opening_lines;
+        // A later wrapper merged into the first row needs its own opening.
+        start == first.start_line
+            || rules_out_continuation(start + line_offset, (end - start + 1) as usize, true)
+    }
+}
+
+fn parser_reemits_wrapper(
     file_path: &str,
-    chunks: &[crate::PersistedFunctionChunk],
+    source: &str,
+    first_line: u32,
+    expected: &[String],
+    merged: bool,
+) -> Result<bool> {
+    let (emitted, proof) = parse_function_wrapper_chunks(file_path, source, true)?;
+    let line_offset = first_line - 1;
+    Ok(proof.wrappers.iter().any(|wrapper| {
+        let rows = &emitted[wrapper.final_rows(&proof)];
+        (merged || wrapper.whole_input)
+            && rows.len() == expected.len()
+            && wrapper.has_opening_inside_row(&rows[0], line_offset)
+            && rows
+                .iter()
+                .zip(expected)
+                .all(|(chunk, key)| emitted_row_key(chunk, line_offset) == *key)
+    }))
+}
+
+fn restore_merged_source(
+    file_path: &str,
+    fragment: &VerifiedFragment<'_>,
+) -> Result<Option<String>> {
+    // Locate synthetic separators between parser-emitted constituents, not
+    // blank lines inside declarations.
+    let (pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
+    let boundaries = pieces.len().saturating_sub(1);
+    if boundaries == 0 {
+        return Ok(None);
+    }
+    let surplus = fragment.lines.len() - fragment.line_span();
+    // Only replay geometries that establish a consistent source layout.
+    let separator = if surplus == boundaries {
+        '\n'
+    } else if surplus == 2 * boundaries {
+        ' '
+    } else {
+        return Ok(None);
+    };
+    let mut stored = fragment.source;
+    let mut restored = String::new();
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            let Some(remainder) = stored.strip_prefix("\n\n") else {
+                return Ok(None);
+            };
+            stored = remainder;
+            restored.push(separator);
+        }
+        let Some(remainder) = stored.strip_prefix(&piece.content) else {
+            return Ok(None);
+        };
+        stored = remainder;
+        restored.push_str(&piece.content);
+    }
+    Ok(stored.is_empty().then_some(restored))
+}
+
+pub(crate) fn indexed_function_wrapper_chunk_keys(
+    file_path: &str,
+    chunks: &[crate::IndexedFunctionChunk],
+    snapshots: &[Vec<u32>],
+    source: Option<&str>,
 ) -> Result<Vec<String>> {
+    let live = source
+        .map(|source| parse_function_wrapper_chunks(file_path, source, false))
+        .transpose()?;
+    let mut keys = HashSet::new();
+    for snapshot in snapshots {
+        let rows: Vec<_> = snapshot
+            .iter()
+            .filter_map(|&i| chunks.get(i as usize))
+            .collect();
+        prove_indexed_snapshot(file_path, &rows, live.as_ref(), &mut keys)?;
+    }
+    Ok(keys.into_iter().collect())
+}
+
+fn prove_indexed_snapshot(
+    file_path: &str,
+    chunks: &[&crate::IndexedFunctionChunk],
+    live: Option<&(Vec<CodeChunk>, FunctionProvenance)>,
+    keys: &mut HashSet<String>,
+) -> Result<()> {
     let fragments: Vec<_> = chunks
         .iter()
         .filter_map(|chunk| {
-            let lines: Vec<_> = chunk.source.split('\n').collect();
-            if chunk.start_line == 0
-                || chunk.end_line.checked_sub(chunk.start_line)? as usize + 1 != lines.len()
-                || crate::hasher::xxhash_content(&chunk.source) != chunk.hash
-            {
+            let source = chunk.source.as_deref()?;
+            if crate::hasher::xxhash_content(source) != chunk.hash {
                 return None;
             }
-            Some(VerifiedFragment { chunk, lines })
+            VerifiedFragment::new(chunk, source)
         })
         .collect();
+    if let Some((emitted, proof)) = live {
+        prove_live_function_rows(emitted, proof, chunks, &fragments, keys);
+    }
     let mut by_start = HashMap::<_, Vec<_>>::new();
     let mut by_end = HashMap::<_, Vec<_>>::new();
     for (index, fragment) in fragments.iter().enumerate() {
-        by_start
-            .entry(fragment.chunk.start_line)
-            .or_default()
-            .push(index);
+        if fragment.line_aligned() {
+            by_start
+                .entry(fragment.chunk.start_line)
+                .or_default()
+                .push(index);
+        }
         by_end
             .entry(fragment.chunk.end_line)
             .or_default()
-            .push(index);
+            .push(fragment);
     }
-    let mut keys = Vec::new();
     'anchors: for (index, first) in fragments.iter().enumerate() {
         let chunk = first.chunk;
+        let first_key = chunk.key();
+        let siblings = by_end.get(&chunk.start_line).map_or(&[][..], Vec::as_slice);
+        let already_proven = keys.contains(&first_key);
+        if (already_proven && first.lines.len() != SPLIT_WINDOW_LINES)
+            || !first.has_indexed_opening(siblings)
+        {
+            continue;
+        }
+        if !first.line_aligned() {
+            if already_proven {
+                continue;
+            }
+            if let Some(restored) = restore_merged_source(file_path, first)? {
+                if parser_reemits_wrapper(
+                    file_path,
+                    &restored,
+                    chunk.start_line,
+                    std::slice::from_ref(&first_key),
+                    true,
+                )? {
+                    keys.insert(first_key);
+                }
+            }
+            continue;
+        }
         if !matches!(
             chunk.kind.as_str(),
             "export_statement" | "decorated_definition"
         ) {
             continue;
         }
-        // A noninitial window begins at column zero, at least one stride
-        // into the file, and includes at least one line after the overlap.
-        // A branch-owned sibling ending on this line can also contradict a
-        // column-zero start: its last bytes must occur in that full first line.
-        let anchored = chunk.start_line <= SPLIT_STEP_LINES as u32
-            || first.lines.len() <= OVERLAP_LINES
-            || by_end.get(&chunk.start_line).is_some_and(|siblings| {
-                siblings.iter().any(|&sibling| {
-                    let preceding = &fragments[sibling];
-                    preceding.chunk.start_line < chunk.start_line
-                        && preceding.lines.last().is_some_and(|tail| {
-                            let tail = tail.trim_end_matches('\r');
-                            !tail.is_empty() && !first.lines[0].contains(tail)
-                        })
-                })
-            });
-        if !anchored {
-            continue;
-        }
-        let first_key = first.key();
-        let line_offset = chunk.start_line - 1;
-        let standalone =
-            function_wrapper_chunk_proofs(file_path, &chunk.source, true, true, line_offset)?;
-        if standalone
-            .iter()
-            .any(|proof| proof.chunk_keys == [first_key.as_str()])
+        if !already_proven
+            && parser_reemits_wrapper(
+                file_path,
+                first.source,
+                chunk.start_line,
+                std::slice::from_ref(&first_key),
+                false,
+            )?
         {
-            keys.push(first_key);
+            keys.insert(first_key);
             continue;
         }
 
@@ -212,7 +341,7 @@ pub(crate) fn persisted_function_wrapper_chunk_keys(
         if rest.is_empty() {
             continue;
         }
-        let mut source = chunk.source.clone();
+        let mut source = first.source.to_owned();
         let mut expected = Vec::with_capacity(rest.len() + 1);
         expected.push(first_key);
         for next in rest {
@@ -221,18 +350,67 @@ pub(crate) fn persisted_function_wrapper_chunk_keys(
                 source.push('\n');
                 source.push_str(line);
             }
-            expected.push(next.key());
+            expected.push(next.chunk.key());
         }
-        // Overlap is only a way to recover bytes. Admission requires a
-        // complete declaration in those bytes that re-emits every exact row.
-        if function_wrapper_chunk_proofs(file_path, &source, true, true, line_offset)?
-            .iter()
-            .any(|proof| proof.chunk_keys == expected)
+        // The splitter removes CRLF, but the decision to split used the
+        // original byte count. Either replay must emit exact indexed rows.
+        let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
+            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE
+            && !source.contains('\r');
+        if parser_reemits_wrapper(file_path, &source, chunk.start_line, &expected, false)?
+            || (crlf_crosses_threshold
+                && parser_reemits_wrapper(
+                    file_path,
+                    &source.replace('\n', "\r\n"),
+                    chunk.start_line,
+                    &expected,
+                    false,
+                )?)
         {
             keys.extend(expected);
         }
     }
-    Ok(keys)
+    Ok(())
+}
+
+fn prove_live_function_rows(
+    emitted: &[CodeChunk],
+    proof: &FunctionProvenance,
+    chunks: &[&crate::IndexedFunctionChunk],
+    retained: &[VerifiedFragment<'_>],
+    keys: &mut HashSet<String>,
+) {
+    if proof.wrappers.is_empty() {
+        return;
+    }
+    let indexed: HashMap<_, _> = chunks.iter().map(|row| (row.key(), row)).collect();
+    let matched: Vec<_> = emitted
+        .iter()
+        .map(|row| VerifiedFragment::new(indexed.get(&emitted_row_key(row, 0))?, &row.content))
+        .collect();
+    let mut by_end = HashMap::<_, Vec<_>>::new();
+    for row in retained.iter().chain(matched.iter().flatten()) {
+        by_end.entry(row.chunk.end_line).or_default().push(row);
+    }
+    for wrapper in &proof.wrappers {
+        let span = wrapper.final_rows(proof);
+        let start = *span.start();
+        let header = proof.final_chunk_indices[wrapper.header_last_fragment];
+        let Some(first) = &matched[start] else {
+            continue;
+        };
+        let siblings = by_end
+            .get(&first.chunk.start_line)
+            .map_or(&[][..], Vec::as_slice);
+        // Working bytes can prove the header, not the absence of an omitted
+        // opening in the indexed source.
+        if first.has_indexed_opening(siblings)
+            && wrapper.has_opening_inside_row(&emitted[start], 0)
+            && matched[start..=header].iter().all(Option::is_some)
+        {
+            keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));
+        }
+    }
 }
 
 fn parse_file_chunks(
@@ -848,6 +1026,7 @@ fn extract_semantic_nodes(
                                 wrappers.push(FunctionWrapper {
                                     header_last_fragment: first + offset,
                                     fragments: first..chunks.len(),
+                                    opening_lines: (start_line, chunks[first].end_line),
                                     whole_input: start_byte == 0 && end_byte == source.len(),
                                 });
                                 break;

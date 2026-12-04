@@ -72,8 +72,8 @@ export async function readRegularSource(sourcePath: string): Promise<string> {
   }
 }
 
-function wrapperKey(kind: string, startLine: number, endLine: number, hash: string): string {
-  return `${kind}:${startLine}:${endLine}:${hash}`;
+function wrapperKey({ chunkType, startLine, endLine, hash, name }: ChunkMetadata): string {
+  return `${chunkType}:${startLine}:${endLine}:${hash}:${name ?? ""}`;
 }
 
 const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
@@ -91,47 +91,31 @@ export class FunctionWrapperFilter {
   ) {}
 
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
-    const sourcePath = this.resolveSourcePath(storedPath);
-    const source = await readRegularSource(sourcePath).catch(() => undefined);
-    const proofs: Array<{ headerCount: number; chunkKeys: string[] }> = source === undefined
-      ? []
-      : native.getFunctionWrapperChunkProofs(sourcePath, source);
-    const chunks = this.database.getChunksByFile(storedPath).filter((chunk) =>
-      chunk.nodeType !== undefined && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId)));
+    const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
+      chunk.nodeType !== undefined && !chunk.documentKind
+        && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId))
+        ? [{
+            chunkId: chunk.chunkId, kind: chunk.nodeType, name: chunk.name, startLine: chunk.startLine,
+            endLine: chunk.endLine, hash: chunk.contentHash, source: chunk.sourceText,
+          }]
+        : []);
     if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
 
-    const indexed = new Set<string>();
-    for (const { nodeType, startLine, endLine, contentHash } of chunks) {
-      if (nodeType) indexed.add(wrapperKey(nodeType, startLine, endLine, contentHash));
-    }
+    const sourcePath = this.resolveSourcePath(storedPath);
+    const source = await readRegularSource(sourcePath).catch(() => undefined);
+    if (source === undefined && !chunks.some((chunk) => chunk.source !== undefined)) return NO_FUNCTION_WRAPPERS;
 
-    const keys = new Set<string>();
-    for (const { headerCount, chunkKeys } of proofs) {
-      if (chunkKeys.every((key, index) => index >= headerCount || indexed.has(key))) {
-        for (const key of chunkKeys) {
-          if (indexed.has(key)) keys.add(key);
-        }
-      }
-    }
-    const retained = chunks.filter(({ sourceText, documentKind }) => sourceText !== undefined && !documentKind);
-    if (retained.some(({ nodeType, language, startLine, endLine, contentHash }) =>
-      nodeType && needsFunctionProof(nodeType, language) && !keys.has(wrapperKey(nodeType, startLine, endLine, contentHash))
-    )) {
-      // The same stored path can have rows from different snapshots. Prove
-      // each set of fragments within one persisted branch membership, never
-      // using an overlapping row (or same-line witness) from another branch.
-      this.branches ??= this.database.getAllBranches();
-      for (const branch of this.branches) {
-        const fragments = retained.flatMap(({ chunkId, nodeType, name, startLine, endLine, contentHash, sourceText }) =>
-          this.database.chunkExistsOnBranch(branch, chunkId)
-            ? [{ kind: nodeType, name, startLine, endLine, hash: contentHash, source: sourceText }]
-            : []);
-        if (fragments.length === 0) continue;
-        const persistedKeys: string[] = native.getPersistedFunctionWrapperChunkKeys(sourcePath, fragments);
-        for (const key of persistedKeys) keys.add(key);
-      }
-    }
-    return keys;
+    // Both live and retained proofs require an indexed opening. Rows from
+    // different branch snapshots cannot witness one another's context.
+    this.branches ??= this.database.getAllBranches();
+    const snapshots = this.branches.flatMap((branch) => {
+      const rows = chunks.flatMap(({ chunkId }, index) =>
+        this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
+      return rows.length > 0 ? [rows] : [];
+    });
+    if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;
+    const keys: string[] = native.getIndexedFunctionWrapperChunkKeys(sourcePath, chunks, snapshots, source);
+    return new Set(keys);
   }
 
   private isFreePythonFunction(id: string, filePath: string): boolean {
@@ -176,9 +160,7 @@ export class FunctionWrapperFilter {
           && this.isFreePythonFunction(id, metadata.filePath);
       }
       return !needsFunctionProof(kind, metadata.language)
-        || this.keysByFile.get(metadata.filePath)?.has(
-          wrapperKey(kind, metadata.startLine, metadata.endLine, metadata.hash),
-        );
+        || this.keysByFile.get(metadata.filePath)?.has(wrapperKey(metadata));
     });
   }
 }

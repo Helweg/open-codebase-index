@@ -214,12 +214,31 @@ it("proves persisted structural function syntax after source drift without admit
     `return "single unanchored window ${"z".repeat(2200)}";`,
     ...Array<string>(7).fill(""), "};",
   ].join("\n");
+  const thresholdLines = [
+    "export default function () {",
+    '  return "crlf split threshold evidence ";',
+    ...Array<string>(9).fill(""),
+    "  // end of first window",
+    "}",
+  ];
+  // The LF form is exactly the unsplit byte threshold. Keep the final window
+  // above the minimum retained size as well.
+  thresholdLines[9] = `  // ${"y".repeat(27)}`;
+  thresholdLines[1] = `${thresholdLines[1].slice(0, -2)}`
+    + `${"x".repeat(2000 - thresholdLines.join("\n").length)}";`;
   const source = {
     "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
     "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
     "split-export.ts": `export default function () {\n${Array.from({ length: 22 }, (_, i) =>
       `  console.log("continuation evidence ${i}: ${"x".repeat(90)}");`,
     ).join("\n")}\n}\n`,
+    "tall-export.ts": `${"\n".repeat(9)}export default function () {\n${"\n".repeat(10)}`
+      + '  return "tall unsplit export evidence";\n}\n',
+    "merged-export.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
+      + 'export default function () { return "merged anonymous export evidence"; }\n',
+    "merged-control.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
+      + 'export default class { field = "merged anonymous class control"; }\n',
+    "crlf-export.ts": `${thresholdLines.join("\r\n")}\r\n`,
     "siblings.ts": `export interface Shared {\n${Array.from({ length: 10 }, (_, i) =>
       `  value${i}: string;`,
     ).join("\n")}\n} export function Shared() {\n  const value = "same line sibling evidence";\n  console.log(value);\n  return value;\n}\n`,
@@ -251,6 +270,9 @@ it("proves persisted structural function syntax after source drift without admit
   fs.unlinkSync(path.join(root, "split-export.ts"));
   fs.unlinkSync(path.join(root, "siblings.ts"));
   fs.unlinkSync(path.join(root, "detached-template.ts"));
+  for (const file of ["tall-export.ts", "merged-export.ts", "merged-control.ts", "crlf-export.ts"]) {
+    fs.unlinkSync(path.join(root, file));
+  }
   for (const file of ["ambiguous-function.ts", "ambiguous-template.ts"]) {
     fs.writeFileSync(path.join(root, file), `class Stale {}\n${"\n".repeat(30)}`);
   }
@@ -277,6 +299,17 @@ it("proves persisted structural function syntax after source drift without admit
   const continuation = /export_statement[^\n]*[/\\]split-export\.ts:10-21\b/;
   expect(await search("continuation evidence")).toMatch(continuation);
   expect.soft(await search("continuation evidence", "function")).toMatch(continuation);
+  for (const [query, expected] of [
+    ["tall unsplit export evidence", /export_statement[^\n]*[/\\]tall-export\.ts:10-22\b/],
+    ["merged anonymous export evidence", /interface_declaration[^\n]*[/\\]merged-export\.ts:1-2\b/],
+    ["crlf split threshold evidence", /export_statement[^\n]*[/\\]crlf-export\.ts:1-12\b/],
+    ["end of first window", /export_statement[^\n]*[/\\]crlf-export\.ts:10-13\b/],
+  ] as const) {
+    expect(await search(query)).toMatch(expected);
+    expect.soft(await search(query, "function")).toMatch(expected);
+  }
+  expect(await search("merged anonymous class control")).toMatch(/interface_declaration[^\n]*[/\\]merged-control\.ts:1-2\b/);
+  expect(await search("merged anonymous class control", "function")).not.toContain("merged-control.ts");
   expect(await search("same line sibling evidence")).toMatch(/export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/);
   expect.soft(await search("same line sibling evidence", "function")).toMatch(
     /export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/,
@@ -285,6 +318,8 @@ it("proves persisted structural function syntax after source drift without admit
   const unfilteredDetached = await search("detached template evidence");
   expect(unfilteredDetached.match(detached) ?? [], unfilteredDetached).toHaveLength(2);
   expect.soft(await search("detached template evidence", "function")).not.toMatch(/[/\\]ambiguous-(?:function|template)\.ts:/);
+  fs.writeFileSync(path.join(root, "ambiguous-template.ts"), detachedFunction);
+  expect.soft(await search("detached template evidence", "function")).not.toContain("ambiguous-template.ts");
   const single = /export_statement[^\n]*[/\\]detached-template\.ts:10-21\b/;
   expect(await search("single unanchored window")).toMatch(single);
   expect.soft(await search("single unanchored window", "function")).not.toContain("detached-template.ts");
