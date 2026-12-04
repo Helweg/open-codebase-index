@@ -136,11 +136,7 @@ export class FunctionWrapperFilter {
     return symbols;
   }
 
-  private queueProof(
-    storedPath: string,
-    sourcePath: string,
-    { source, mayUseEmbedding }: LoadedSource,
-  ): boolean {
+  private loadProofChunks(storedPath: string, mayUseEmbedding: boolean) {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
         ? [{
@@ -148,33 +144,45 @@ export class FunctionWrapperFilter {
             endLine: chunk.endLine, hash: chunk.contentHash, source: chunk.sourceText,
           }]
         : []);
-    if (chunks.length === 0) return false;
+    if (chunks.length === 0) return chunks;
 
     // A changed regular file cannot veto a complete indexed body. Do not
     // treat a non-regular or inaccessible replacement as a deleted file.
     const texts = mayUseEmbedding && chunks.some((chunk) => chunk.source === undefined)
       ? this.database.getEmbeddingTextsForFile(storedPath)
       : undefined;
-    if (source === undefined && !texts && !chunks.some((chunk) => chunk.source !== undefined)) {
-      return false;
-    }
+    return texts ? chunks.map((chunk) => ({
+      ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
+    })) : chunks;
+  }
 
-    const snapshots = [...this.branches].sort().flatMap((branch) => {
-      const rows = chunks.flatMap(({ chunkId }, index) =>
-        this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
-      if (rows.length === 0) return [];
-      // All parser-derived symbol IDs bind the exact parser input, regardless
-      // of kind or ownership. Wrapper syntax, not the witness, classifies rows.
-      const witnesses = this.getSnapshotSymbols(storedPath, branch).map((symbol) => ({
+  private snapshotFor(storedPath: string, branch: string, chunks: readonly { chunkId: string }[]) {
+    const rows = chunks.flatMap(({ chunkId }, index) =>
+      this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
+    // All parser-derived symbol IDs bind the exact parser input, regardless
+    // of kind or ownership. Wrapper syntax, not the witness, classifies rows.
+    const witnesses = rows.length === 0 ? [] : this.database.getSymbolsForFiles([storedPath], branch)
+      .map((symbol) => ({
         id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
         startLine: symbol.startLine, endLine: symbol.endLine,
       }));
-      return [{ rows, witnesses }];
-    });
-    if (snapshots.length === 0) return false;
-    const proofChunks = texts ? chunks.map((chunk) => ({
-      ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
-    })) : chunks;
+    return { rows, witnesses };
+  }
+
+  private queueProof(
+    storedPath: string,
+    sourcePath: string,
+    { source, mayUseEmbedding }: LoadedSource,
+    branches: readonly string[],
+  ): boolean {
+    const proofChunks = this.loadProofChunks(storedPath, mayUseEmbedding);
+    if (proofChunks.length === 0 || (source === undefined
+      && !proofChunks.some((chunk) => chunk.source !== undefined
+        || ("embeddingText" in chunk && chunk.embeddingText !== undefined)))) {
+      return false;
+    }
+    const snapshots = branches.map((branch) => this.snapshotFor(storedPath, branch, proofChunks));
+    if (snapshots.every(({ rows }) => rows.length === 0)) return false;
     this.replay.queue(sourcePath, proofChunks, snapshots, source);
     return true;
   }
@@ -206,24 +214,38 @@ export class FunctionWrapperFilter {
       }
     }
     if (filesToRead) {
-      // Start every eligible snapshot before resuming costly replay in the
-      // same order. Only paused native proofs retain their indexed evidence.
-      const queued: string[] = [];
-      for (const storedPath of [...filesToRead].sort()) {
-        const sourcePath = this.resolveSourcePath(storedPath);
-        if (this.queueProof(storedPath, sourcePath, await loadSource(sourcePath))) {
-          queued.push(storedPath);
-        } else {
-          this.keysByFile.set(storedPath, NO_FUNCTION_WRAPPERS);
+      const branches = [...this.branches].sort();
+      const queued: Array<{ storedPath: string; mayUseEmbedding: boolean }> = [];
+      try {
+        // Every eligible snapshot gets a first pass. The native scheduler
+        // reloads only continuations refused by the pending memory cap.
+        for (const storedPath of [...filesToRead].sort()) {
+          const sourcePath = this.resolveSourcePath(storedPath);
+          const loaded = await loadSource(sourcePath);
+          if (this.queueProof(storedPath, sourcePath, loaded, branches)) {
+            queued.push({ storedPath, mayUseEmbedding: loaded.mayUseEmbedding });
+          } else {
+            this.keysByFile.set(storedPath, NO_FUNCTION_WRAPPERS);
+          }
         }
-      }
-      const proofs: Array<{ keys: string[]; replayBudgetExhausted: boolean }> = this.replay.finish();
-      for (const [index, { keys, replayBudgetExhausted }] of proofs.entries()) {
-        const filePath = queued[index];
-        this.keysByFile.set(filePath, new Set(keys));
-        if (replayBudgetExhausted) {
-          this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath });
+        const proofs: Array<{ keys: string[]; replayBudgetExhausted: boolean }> =
+          this.replay.finish((file: number, snapshotIndex: number) => {
+            const { storedPath, mayUseEmbedding } = queued[file];
+            const chunks = this.loadProofChunks(storedPath, mayUseEmbedding);
+            const snapshot = this.snapshotFor(storedPath, branches[snapshotIndex], chunks);
+            return snapshot.rows.length === 0 ? null
+              : { filePath: this.resolveSourcePath(storedPath), chunks, snapshot };
+          });
+        for (const [index, { keys, replayBudgetExhausted }] of proofs.entries()) {
+          const { storedPath } = queued[index];
+          this.keysByFile.set(storedPath, new Set(keys));
+          if (replayBudgetExhausted) {
+            this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath: storedPath });
+          }
         }
+      } catch (error) {
+        this.replay.discard();
+        throw error;
       }
     }
     const isEligible = ({ id, metadata }: RankedCandidate): boolean => {

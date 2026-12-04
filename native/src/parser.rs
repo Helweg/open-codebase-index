@@ -7,7 +7,7 @@ use crate::{
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
 use std::cell::{Cell, RefCell};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, LinkedList};
 use std::future::{poll_fn, Future};
 use std::path::Path;
 use std::pin::Pin;
@@ -210,20 +210,115 @@ const QUERY_REPLAY_LIMITS: [usize; 3] = [1024, 32 * MIB, 64 * MIB];
 
 // Scheduling quantum, not an additional proof limit.
 const FIRST_PASS_REPLAY_LIMITS: [usize; 3] = [32, 512 * 1024, MIB];
+const PENDING_REPLAY_BYTES: usize = 16 * MIB;
 
-type PendingReplay = Pin<Box<dyn Future<Output = Result<()>>>>;
+fn array_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * std::mem::size_of::<T>()
+}
+
+fn table_bytes<T>(capacity: usize) -> usize {
+    // Hashbrown has at most twice the usable capacity in buckets, plus its
+    // trailing control group. Each bucket carries one control byte.
+    if capacity == 0 {
+        return 0;
+    }
+    (capacity * 2 + 16) * (std::mem::size_of::<T>() + 1)
+}
+
+fn string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn code_chunk_bytes(pieces: &Vec<CodeChunk>) -> usize {
+    array_bytes(pieces)
+        + pieces
+            .iter()
+            .map(|piece| {
+                piece.content.capacity()
+                    + piece.chunk_type.capacity()
+                    + piece.language.capacity()
+                    + string_bytes(&piece.name)
+            })
+            .sum::<usize>()
+}
+
+fn layout_bytes((pieces, _): &MergedLayout) -> usize {
+    code_chunk_bytes(pieces)
+}
+
+// Each suspended frame accounts for the heap buffers it owns across awaits.
+// Borrowed buffers are counted by the frame that owns them.
+struct ReplayFrame<'a> {
+    total: &'a Cell<usize>,
+    bytes: usize,
+}
+
+impl ReplayFrame<'_> {
+    fn set(&mut self, bytes: usize) {
+        self.total.set(self.total.get() - self.bytes + bytes);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for ReplayFrame<'_> {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+#[derive(Default)]
+struct PauseState {
+    heap_bytes: Cell<usize>,
+    remaining: Cell<[usize; 3]>,
+}
+
+struct PendingReservation {
+    total: Rc<Cell<usize>>,
+    bytes: usize,
+}
+
+impl Drop for PendingReservation {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes);
+    }
+}
+
+type ReplayFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+struct PendingReplay {
+    position: (u32, u32),
+    replay: ReplayFuture,
+    _input: Rc<PendingReservation>,
+    _reservation: PendingReservation,
+}
+
+struct DeferredReplay {
+    snapshot: u32,
+    // A restart ticket holds no row, source, witness, cache, or async frame.
+    remaining: [usize; 3],
+}
+
+struct FileReplay {
+    proof: Rc<FileReplayProof>,
+    // Scheduling ordinals and work counters only; no retained proof input.
+    deferred: Vec<DeferredReplay>,
+}
 
 pub(crate) struct FunctionReplay {
     remaining: Rc<Cell<[usize; 3]>>,
-    pending: Vec<PendingReplay>,
-    files: Vec<Rc<FileReplayProof>>,
+    pending: LinkedList<PendingReplay>,
+    pending_bytes: Rc<Cell<usize>>,
+    pending_high_water: usize,
+    files: Vec<FileReplay>,
 }
 
 impl Default for FunctionReplay {
     fn default() -> Self {
         Self {
             remaining: Rc::new(Cell::new(QUERY_REPLAY_LIMITS)),
-            pending: Vec::new(),
+            pending: LinkedList::new(),
+            pending_bytes: Rc::default(),
+            pending_high_water: 0,
             files: Vec::new(),
         }
     }
@@ -240,11 +335,19 @@ struct SnapshotReplay<'a> {
     remaining: [usize; 3],
     first_pass: Option<[usize; 3]>,
     witnesses: &'a [crate::IndexedFunctionWitness],
+    pause: &'a PauseState,
+    authenticated_bytes: usize,
     authenticated: HashMap<String, bool>,
     exhausted: bool,
 }
 
-impl SnapshotReplay<'_> {
+impl<'a> SnapshotReplay<'a> {
+    fn frame(&self, bytes: usize) -> ReplayFrame<'a> {
+        let total = &self.pause.heap_bytes;
+        total.set(total.get() + bytes);
+        ReplayFrame { total, bytes }
+    }
+
     // Distinct whole inputs, bytes hashed, then bytes materialized/previewed.
     async fn charge(&mut self, cost: [usize; 3]) -> bool {
         let fits = |remaining: &[usize; 3]| (0..cost.len()).all(|i| remaining[i] >= cost[i]);
@@ -255,6 +358,12 @@ impl SnapshotReplay<'_> {
         }
         if self.first_pass.is_some_and(|first_pass| !fits(&first_pass)) {
             self.first_pass = None;
+            let pause = self.pause;
+            let _memo = self.frame(
+                self.authenticated_bytes
+                    + table_bytes::<(String, bool)>(self.authenticated.capacity()),
+            );
+            pause.remaining.set(self.remaining);
             // End the quantum without charging or marking proof exhausted.
             // Polled once by queue, then once by finish. Resume at this
             // charge, preserving even an in-progress layout and its digest.
@@ -297,7 +406,9 @@ impl SnapshotReplay<'_> {
             return false;
         }
         let matches = matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(source));
-        self.authenticated.insert(source.to_owned(), matches);
+        let source = source.to_owned();
+        self.authenticated_bytes += source.capacity();
+        self.authenticated.insert(source, matches);
         matches
     }
 }
@@ -364,6 +475,7 @@ impl WrapperReplay<'_, '_> {
                 return Ok(false);
             }
             let mut input = String::with_capacity(capacity);
+            let _input = budget.frame(input.capacity());
             for _ in 0..line_offset {
                 input.push_str(separator);
             }
@@ -396,9 +508,9 @@ impl WrapperReplay<'_, '_> {
         let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
             && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
         if !self.witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n") {
-            return self
-                .proves(&source.replace('\n', "\r\n"), expected, budget)
-                .await;
+            let expanded = source.replace('\n', "\r\n");
+            let _expanded = budget.frame(expanded.capacity());
+            return self.proves(&expanded, expected, budget).await;
         }
         Ok(false)
     }
@@ -453,11 +565,13 @@ async fn prove_merged_source(
         return Ok(false);
     };
     let separators: &[&str] = if inline { &[" "] } else { &["\n", "\r\n"] };
+    let _pieces = budget.frame(code_chunk_bytes(&pieces));
     for &separator in separators {
         let mut restored = String::with_capacity(replay.first.source.len());
         if !restore_merged_source(replay.first.source, &pieces, separator, &mut restored) {
             return Ok(false);
         }
+        let _restored = budget.frame(restored.capacity());
         if replay.proves(&restored, expected, budget).await? {
             return Ok(true);
         }
@@ -496,6 +610,18 @@ struct CoverPlan {
 }
 
 impl CoverPlan {
+    fn retained_bytes(&self) -> usize {
+        array_bytes(&self.groups)
+            + array_bytes(&self.next)
+            + array_bytes(&self.layouts)
+            + self
+                .layouts
+                .iter()
+                .flatten()
+                .map(layout_bytes)
+                .sum::<usize>()
+    }
+
     async fn prepare(
         mut self,
         file_path: &str,
@@ -511,17 +637,21 @@ impl CoverPlan {
             return Ok(None);
         }
         self.layouts.reserve_exact(self.groups.len());
+        let mut frame = budget.frame(0);
+        let mut bytes = self.retained_bytes();
         for &(first, _) in &self.groups {
             let row = &rows[first];
             if row.line_aligned() {
                 self.layouts.push(None);
             } else {
+                frame.set(bytes);
                 if !budget.materialize(row.source.len()).await {
                     return Ok(None);
                 }
                 let Some(layout) = merged_layout(file_path, row)? else {
                     return Ok(None);
                 };
+                bytes += layout_bytes(&layout);
                 self.layouts.push(Some(layout));
             }
         }
@@ -688,9 +818,14 @@ enum LayoutChoice {
 struct LayoutChoices {
     path: Vec<LayoutChoice>,
     used: usize,
+    order_bytes: usize,
 }
 
 impl LayoutChoices {
+    fn retained_bytes(&self) -> usize {
+        array_bytes(&self.path) + self.order_bytes
+    }
+
     fn choose<T: Copy>(&mut self, options: &[T]) -> T {
         if options.len() == 1 {
             return options[0];
@@ -715,6 +850,7 @@ impl LayoutChoices {
             if matches!(search, OrderSearch::ExtraOnly) {
                 advance_order(&mut indices);
             }
+            self.order_bytes += array_bytes(&indices);
             self.path.push(LayoutChoice::Order { indices, search });
         }
         self.used += 1;
@@ -729,6 +865,11 @@ impl LayoutChoices {
     }
 
     fn advance(&mut self) -> bool {
+        for choice in &self.path[self.used..] {
+            if let LayoutChoice::Order { indices, .. } = choice {
+                self.order_bytes -= array_bytes(indices);
+            }
+        }
         self.path.truncate(std::mem::take(&mut self.used));
         while let Some(choice) = self.path.last_mut() {
             let advanced = match choice {
@@ -750,6 +891,9 @@ impl LayoutChoices {
             };
             if advanced {
                 return true;
+            }
+            if let LayoutChoice::Order { indices, .. } = choice {
+                self.order_bytes -= array_bytes(indices);
             }
             self.path.pop();
         }
@@ -807,6 +951,13 @@ struct CoverInput {
 }
 
 impl CoverInput {
+    fn retained_bytes(&self) -> usize {
+        self.text.capacity()
+            + array_bytes(&self.line_starts)
+            + self.prefix.capacity()
+            + self.normalized.capacity()
+    }
+
     async fn include(
         &mut self,
         file_path: &str,
@@ -816,6 +967,7 @@ impl CoverInput {
         choices: &mut LayoutChoices,
         budget: &mut SnapshotReplay<'_>,
     ) -> Result<bool> {
+        let mut frame = budget.frame(0);
         let start = row.chunk.start_line as usize - 1;
         let end = end_line as usize - 1;
         let contained = if end < self.line_starts.len() {
@@ -824,6 +976,7 @@ impl CoverInput {
                 .get(end + 1)
                 .copied()
                 .unwrap_or(self.text.len());
+            frame.set(self.retained_bytes() + choices.retained_bytes());
             if !budget
                 .materialize(end_offset - self.line_starts[start])
                 .await
@@ -846,6 +999,7 @@ impl CoverInput {
             let mut count = 2;
             if contained {
                 // A byte substring alone does not occupy a retained row.
+                frame.set(self.retained_bytes() + choices.retained_bytes());
                 if !budget.materialize(self.text.len()).await {
                     return Ok(false);
                 }
@@ -900,6 +1054,7 @@ impl CoverInput {
         };
         if opening {
             let offset = self.head.1;
+            frame.set(self.retained_bytes() + choices.retained_bytes());
             if !budget.materialize(self.text.len() - offset).await {
                 return Ok(false);
             }
@@ -988,6 +1143,7 @@ async fn prove_covering_input(
     for (rank, &index) in order.iter().enumerate() {
         priority[index] = rank;
     }
+    let mut frame = budget.frame(array_bytes(&order) + array_bytes(&priority));
     let bytes = rows.iter().fold(0usize, |total, row| {
         total.saturating_add(row.source.len()).saturating_add(1)
     });
@@ -1015,6 +1171,12 @@ async fn prove_covering_input(
             return Ok(());
         }
     }
+    let base_bytes = array_bytes(&order)
+        + array_bytes(&priority)
+        + table_bytes::<(String, &str)>(retained.capacity())
+        + retained.keys().map(String::capacity).sum::<usize>();
+    let primary_bytes = base_bytes + plan.as_ref().map_or(0, CoverPlan::retained_bytes);
+    frame.set(primary_bytes);
     let mut replay = CoverReplay {
         input: CoverInput::default(),
         restored: String::new(),
@@ -1031,12 +1193,14 @@ async fn prove_covering_input(
         }
     }
     let alternate = if contested && !budget.exhausted {
+        frame.set(primary_bytes + replay.input.retained_bytes() + replay.restored.capacity());
         covering_groups(rows, by_start, &order, &priority, true)
             .prepare(file_path, rows, budget)
             .await?
     } else {
         None
     };
+    frame.set(primary_bytes + alternate.as_ref().map_or(0, CoverPlan::retained_bytes));
     if let Some(plan) = &alternate {
         if replay_cover(file_path, rows, plan, &mut replay, budget, keys, None).await? {
             return Ok(());
@@ -1077,9 +1241,11 @@ async fn replay_cover(
         retained,
         work,
     } = replay;
+    let mut frame = budget.frame(0);
     for eol in ["\n", "\r\n"] {
         let mut choices = LayoutChoices::default();
         loop {
+            frame.set(restored.capacity() + input.retained_bytes() + choices.retained_bytes());
             if !budget.materialize(*work).await {
                 return Ok(false);
             }
@@ -1154,6 +1320,7 @@ async fn replay_cover(
                 } else {
                     row.source
                 };
+                frame.set(restored.capacity());
                 if !input
                     .include(
                         file_path,
@@ -1172,6 +1339,9 @@ async fn replay_cover(
             if complete {
                 for suffix in ["", eol] {
                     input.text.push_str(suffix);
+                    frame.set(
+                        restored.capacity() + input.retained_bytes() + choices.retained_bytes(),
+                    );
                     if !budget.authenticates(&input.text).await {
                         if budget.exhausted {
                             return Ok(false);
@@ -1209,7 +1379,88 @@ async fn replay_cover(
     Ok(false)
 }
 
+struct SnapshotInput {
+    file_path: Rc<String>,
+    chunks: Rc<Vec<crate::IndexedFunctionChunk>>,
+    snapshot: crate::IndexedFunctionSnapshot,
+}
+
+struct SnapshotPass {
+    pause: Rc<PauseState>,
+    remaining: [usize; 3],
+    first_pass: bool,
+}
+
+impl SnapshotInput {
+    async fn prove(
+        self,
+        proof: Rc<FileReplayProof>,
+        query: Rc<Cell<[usize; 3]>>,
+        pass: SnapshotPass,
+        live: Option<Rc<(Vec<CodeChunk>, FunctionProvenance)>>,
+        matches_live_source: bool,
+    ) -> Result<()> {
+        let crate::IndexedFunctionSnapshot { rows, witnesses } = self.snapshot;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|i| self.chunks.get(i as usize))
+            .collect();
+        let mut budget = SnapshotReplay {
+            query: &query,
+            remaining: pass.remaining,
+            first_pass: pass.first_pass.then_some(FIRST_PASS_REPLAY_LIMITS),
+            witnesses: &witnesses,
+            pause: &pass.pause,
+            authenticated_bytes: 0,
+            authenticated: HashMap::new(),
+            exhausted: false,
+        };
+        let _input = budget.frame(
+            array_bytes(&rows)
+                + array_bytes(&witnesses)
+                + witnesses
+                    .iter()
+                    .map(|w| w.id.capacity() + w.prefix.capacity())
+                    .sum::<usize>(),
+        );
+        prove_indexed_snapshot(
+            &self.file_path,
+            &rows,
+            live,
+            matches_live_source,
+            &mut budget,
+            &proof.keys,
+        )
+        .await?;
+        if budget.exhausted {
+            proof.exhausted.set(true);
+        }
+        Ok(())
+    }
+}
+
 impl FunctionReplay {
+    pub(crate) fn discard(&mut self) {
+        self.pending.clear();
+        self.files.clear();
+    }
+
+    pub(crate) fn pending_high_water(&self) -> u32 {
+        self.pending_high_water as u32
+    }
+
+    pub(crate) fn pending_bytes(&self) -> u32 {
+        self.pending_bytes.get() as u32
+    }
+
+    fn reserve(&self, bytes: usize) -> PendingReservation {
+        self.pending_bytes.set(self.pending_bytes.get() + bytes);
+        PendingReservation {
+            total: Rc::clone(&self.pending_bytes),
+            bytes,
+        }
+    }
+
     pub(crate) fn queue(
         &mut self,
         file_path: String,
@@ -1230,70 +1481,147 @@ impl FunctionReplay {
         let file_path = Rc::new(file_path);
         let chunks = Rc::new(chunks);
         let proof = Rc::<FileReplayProof>::default();
+        let mut input_bytes = None;
+        let mut shared_input = None;
+        let mut deferred = Vec::new();
+        let file_index = self.files.len() as u32;
         let mut cx = TaskContext::from_waker(Waker::noop());
-        for snapshot in snapshots {
-            let file_path = Rc::clone(&file_path);
-            let chunks = Rc::clone(&chunks);
-            let live = live.clone();
+        for (index, snapshot) in snapshots.into_iter().enumerate() {
+            if snapshot.rows.is_empty() {
+                continue;
+            }
             let matches_live_source = live_hash
                 .as_deref()
                 .is_some_and(|hash| matches_parser_input(&snapshot.witnesses, hash));
-            let query = Rc::clone(&self.remaining);
-            let proof = Rc::clone(&proof);
-            let mut replay = Box::pin(async move {
-                let rows: Vec<_> = snapshot
-                    .rows
-                    .iter()
-                    .filter_map(|&i| chunks.get(i as usize))
-                    .collect();
-                let mut budget = SnapshotReplay {
-                    query: &query,
+            let input = SnapshotInput {
+                file_path: Rc::clone(&file_path),
+                chunks: Rc::clone(&chunks),
+                snapshot,
+            };
+            let pause = Rc::<PauseState>::default();
+            let mut replay = Box::pin(input.prove(
+                Rc::clone(&proof),
+                Rc::clone(&self.remaining),
+                SnapshotPass {
+                    pause: Rc::clone(&pause),
                     remaining: SNAPSHOT_REPLAY_LIMITS,
-                    first_pass: Some(FIRST_PASS_REPLAY_LIMITS),
-                    witnesses: &snapshot.witnesses,
-                    authenticated: HashMap::new(),
-                    exhausted: false,
-                };
-                prove_indexed_snapshot(
-                    &file_path,
-                    &rows,
-                    live,
-                    matches_live_source,
-                    &mut budget,
-                    &proof.keys,
-                )
-                .await?;
-                if budget.exhausted {
-                    proof.exhausted.set(true);
-                }
-                Ok(())
-            });
-            match replay.as_mut().poll(&mut cx) {
-                Poll::Ready(result) => result?,
-                Poll::Pending => self.pending.push(replay),
+                    first_pass: true,
+                },
+                live.clone(),
+                matches_live_source,
+            ));
+            if let Poll::Ready(result) = replay.as_mut().poll(&mut cx) {
+                result?;
+                continue;
             }
+
+            let shared_bytes = if shared_input.is_none() {
+                *input_bytes.get_or_insert_with(|| indexed_input_bytes(&file_path, &chunks))
+            } else {
+                0
+            };
+            let replay_bytes = std::mem::size_of_val(replay.as_ref().get_ref())
+                + pause.heap_bytes.get()
+                // PauseState Rc counters and the linked-list node.
+                + std::mem::size_of::<(PauseState, PendingReplay, [usize; 4])>();
+            let snapshot = index as u32;
+            if shared_bytes + replay_bytes > PENDING_REPLAY_BYTES - self.pending_bytes.get() {
+                // Only an ordinal and fixed-size work checkpoint survive
+                // failed admission; reload in order after all first passes.
+                // Already spent work still counts against both real limits.
+                deferred.push(DeferredReplay {
+                    snapshot,
+                    remaining: pause.remaining.get(),
+                });
+                continue;
+            }
+            let input = shared_input.get_or_insert_with(|| Rc::new(self.reserve(shared_bytes)));
+            let reservation = self.reserve(replay_bytes);
+            self.pending_high_water = self.pending_high_water.max(self.pending_bytes.get());
+            self.pending.push_back(PendingReplay {
+                position: (file_index, snapshot),
+                replay,
+                _input: Rc::clone(input),
+                _reservation: reservation,
+            });
         }
-        self.files.push(proof);
+        self.files.push(FileReplay { proof, deferred });
         Ok(())
     }
 
-    pub(crate) fn finish(&mut self) -> Result<Vec<crate::IndexedFunctionProof>> {
+    pub(crate) fn finish(
+        &mut self,
+        mut reload: impl FnMut(u32, u32) -> Result<Option<crate::IndexedFunctionReplayInput>>,
+    ) -> Result<Vec<crate::IndexedFunctionProof>> {
         let mut cx = TaskContext::from_waker(Waker::noop());
-        for mut replay in self.pending.drain(..) {
-            let Poll::Ready(result) = replay.as_mut().poll(&mut cx) else {
-                unreachable!("only the first pass can yield");
-            };
-            result?;
-        }
-        Ok(self
-            .files
-            .drain(..)
-            .map(|proof| crate::IndexedFunctionProof {
+        let mut pending = std::mem::take(&mut self.pending).into_iter().peekable();
+        let files = std::mem::take(&mut self.files);
+        let mut results = Vec::with_capacity(files.len());
+        for (file, FileReplay { proof, deferred }) in files.into_iter().enumerate() {
+            let file = file as u32;
+            for deferred in deferred {
+                while pending
+                    .peek()
+                    .is_some_and(|p| p.position < (file, deferred.snapshot))
+                {
+                    let mut p = pending.next().expect("peeked replay");
+                    complete_replay(p.replay.as_mut(), &mut cx)?;
+                }
+                if let Some(input) = reload(file, deferred.snapshot)? {
+                    let input = SnapshotInput {
+                        file_path: Rc::new(input.file_path),
+                        chunks: Rc::new(input.chunks),
+                        snapshot: input.snapshot,
+                    };
+                    let replay = input.prove(
+                        Rc::clone(&proof),
+                        Rc::clone(&self.remaining),
+                        SnapshotPass {
+                            pause: Rc::default(),
+                            remaining: deferred.remaining,
+                            first_pass: false,
+                        },
+                        None,
+                        false,
+                    );
+                    complete_replay(std::pin::pin!(replay), &mut cx)?;
+                }
+            }
+            while pending.peek().is_some_and(|p| p.position.0 == file) {
+                let mut p = pending.next().expect("peeked replay");
+                complete_replay(p.replay.as_mut(), &mut cx)?;
+            }
+            results.push(crate::IndexedFunctionProof {
                 keys: proof.keys.take().into_iter().collect(),
                 replay_budget_exhausted: proof.exhausted.get(),
-            })
-            .collect())
+            });
+        }
+        Ok(results)
     }
+}
+
+fn indexed_input_bytes(file_path: &String, chunks: &Vec<crate::IndexedFunctionChunk>) -> usize {
+    file_path.capacity()
+        + array_bytes(chunks)
+        + chunks
+            .iter()
+            .map(|row| {
+                row.kind.capacity() + row.hash.capacity() + string_bytes(&row.name)
+                    + string_bytes(&row.source) + string_bytes(&row.embedding_text)
+            })
+            .sum::<usize>()
+        // Three Rc payloads and their reference counts.
+        + std::mem::size_of::<(String, Vec<crate::IndexedFunctionChunk>, PendingReservation, [usize; 6])>()
+}
+
+fn complete_replay(
+    replay: Pin<&mut (impl Future<Output = Result<()>> + ?Sized)>,
+    cx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let Poll::Ready(result) = replay.poll(cx) else {
+        unreachable!("only the first pass can yield");
+    };
+    result
 }
 
 async fn prove_indexed_snapshot(
@@ -1350,10 +1678,22 @@ async fn prove_indexed_snapshot(
             .or_default()
             .push(fragment);
     }
+    let _rows = budget.frame(
+        array_bytes(&fragments)
+            + fragments
+                .iter()
+                .map(|row| array_bytes(&row.lines))
+                .sum::<usize>()
+            + table_bytes::<(u32, Vec<usize>)>(by_start.capacity())
+            + by_start.values().map(array_bytes).sum::<usize>()
+            + table_bytes::<(u32, Vec<&VerifiedFragment<'_>>)>(by_end.capacity())
+            + by_end.values().map(array_bytes).sum::<usize>(),
+    );
     let mut needs_covering_input = false;
     'anchors: for (index, first) in fragments.iter().enumerate() {
         let chunk = first.chunk;
         let first_key = chunk.key();
+        let mut frame = budget.frame(first_key.capacity());
         let siblings = by_end.get(&chunk.start_line).map_or(&[][..], Vec::as_slice);
         let already_proven = keys.borrow().contains(&first_key);
         let has_indexed_opening = first.has_indexed_opening(siblings);
@@ -1432,6 +1772,11 @@ async fn prove_indexed_snapshot(
             }
             expected.push(next.chunk.key());
         }
+        frame.set(
+            source.capacity()
+                + array_bytes(&expected)
+                + expected.iter().map(String::capacity).sum::<usize>(),
+        );
         if replay.proves_windows(&source, &expected, budget).await? {
             keys.borrow_mut().extend(expected);
         }

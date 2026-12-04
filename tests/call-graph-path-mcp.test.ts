@@ -11,8 +11,10 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
-import { indexedSymbolId } from "../src/indexer/indexed-symbol-id.js";
-import { Database, hashContent, parseFile } from "../src/native/index.js";
+import { FunctionWrapperFilter } from "../src/indexer/function-filter.js";
+import { indexedSymbolId, indexedSymbolIdPrefix } from "../src/indexer/indexed-symbol-id.js";
+import { native } from "../src/native/binding.js";
+import { Database, hashContent, parseFile, parseFiles, VectorStore } from "../src/native/index.js";
 import {
   configCache,
   defaultProjectRoots,
@@ -829,8 +831,7 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
   }
 });
 
-it("gives a later deleted wrapper a first replay pass in both MCP tools", async () => {
-  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-replay-schedule-")));
+function replaySchedulingFixtures(earlyCount: number) {
   const query = "shared replay scheduling marker";
   const leading = "\n".repeat(19);
   const statements = (name: string) => [170, 130, 90].map((size) =>
@@ -840,7 +841,7 @@ it("gives a later deleted wrapper a first replay pass in both MCP tools", async 
     ...Array.from({ length: 12 }, (_, line) => `  console.log("${query} ${name}:${line} ${"x".repeat(184)}");`),
     `} ${trailing.join(" ")}`,
   ].join("\n");
-  const early = Array.from({ length: 4 }, (_, i) => {
+  const early = Array.from({ length: earlyCount }, (_, i) => {
     const first = `first${i}`;
     const second = `second${i}`;
     const left = statements(first);
@@ -860,6 +861,15 @@ it("gives a later deleted wrapper a first replay pass in both MCP tools", async 
     wrappers: [[20, 31, "later"], [29, 33, "later"]],
     expressions: trailing.map((text) => [33, text] as const),
   };
+  return { query, leading, early, later };
+}
+
+it.each([
+  { name: "gives a later deleted wrapper a first replay pass in both MCP tools", earlyCount: 4, cutoff: false },
+  { name: "skips 32 below-cutoff proof inputs without dropping exact-cutoff windows", earlyCount: 32, cutoff: true },
+])("$name", async ({ earlyCount, cutoff }) => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-replay-schedule-")));
+  const { query, leading, early, later } = replaySchedulingFixtures(earlyCount);
   const fixtures = [...early, later];
   for (const { file, source } of fixtures) {
     fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
@@ -870,14 +880,16 @@ it("gives a later deleted wrapper a first replay pass in both MCP tools", async 
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
     include: ["**/*.ts"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
-    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: cutoff ? 1 : 0.6 },
     debug: { enabled: true, logLevel: "debug", logSearch: true },
   });
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-    return Response.json({ data: input.map((text) => ({
-      embedding: text.includes(query) ? [1, 0, 0, 0] : [0, 1, 0, 0],
-    })) });
+    return Response.json({ data: input.map((text) => {
+      if (!text.includes(query)) return { embedding: [0, 1, 0, 0] };
+      if (cutoff && text !== query && !text.includes("later:")) return { embedding: [0.8, 0.6, 0, 0] };
+      return { embedding: [1, 0, 0, 0] };
+    }) });
   });
   try {
     key = getIndexerCacheKey(root, host);
@@ -933,6 +945,45 @@ it("gives a later deleted wrapper a first replay pass in both MCP tools", async 
     client = new Client({ name: "shared-replay-schedule-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    if (cutoff) {
+      for (const { file } of fixtures) fs.unlinkSync(path.join(root, file));
+      const vectorSearch = vi.spyOn(VectorStore.prototype, "search");
+      const proofFilter = vi.spyOn(FunctionWrapperFilter.prototype, "filter");
+      try {
+        const run = async (filters: object) => {
+          const response = await client!.callTool({
+            name: "find_similar", arguments: { code: query, limit: 80, ...filters },
+          });
+          const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+          expect(response.isError, text).not.toBe(true);
+          return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.ts):(\d+-\d+)\b/g)]
+            .map(([, file, span]) => `${file}:${span}`);
+        };
+        const baseline = await run({});
+        expect(baseline.toSorted()).toEqual(["z.ts:20-31", "z.ts:29-33"]);
+        expect(proofFilter).not.toHaveBeenCalled();
+        const before = indexer.getLogger().getLogs().length;
+        const filtered = await run({ chunkType: "function" });
+        const candidates = vectorSearch.mock.results.at(-1)!.value;
+        const wrappers = candidates.filter(({ metadata }) => metadata.chunkType === "export_statement");
+        for (const { file } of early) {
+          const distractors = wrappers.filter(({ metadata }) => metadata.filePath === file);
+          expect(distractors).toHaveLength(4);
+          expect(distractors.every(({ score }) => score > 0 && score < 1)).toBe(true);
+        }
+        const target = wrappers.filter(({ metadata }) => metadata.filePath === "z.ts");
+        expect(target.map(({ score }) => score)).toEqual([1, 1]);
+        expect(proofFilter.mock.calls.flatMap(([inputs]) => inputs.map(({ id }) => id)).sort())
+          .toEqual(target.map(({ id }) => id).sort());
+        expect(filtered).toEqual(baseline);
+        expect(indexer.getLogger().getLogs().slice(before).filter(({ message }) =>
+          message === "Legacy function replay budget exhausted")).toEqual([]);
+      } finally {
+        proofFilter.mockRestore();
+        vectorSearch.mockRestore();
+      }
+      return;
+    }
     const tools = [["codebase_search", { query }], ["find_similar", { code: query }]] as const;
     const windows = async (name: typeof tools[number][0], input: object, filters: object) => {
       const response = await client!.callTool({ name, arguments: { ...input, ...filters, limit: 80 } });
@@ -963,6 +1014,75 @@ it("gives a later deleted wrapper a first replay pass in both MCP tools", async 
   } finally {
     fetch.mockRestore();
   }
+});
+
+it("bounds a large paused replay batch and reloads denied proofs after later first passes", () => {
+  const { early, later } = replaySchedulingFixtures(12);
+  const inputs = [...early, later].map(({ file, source: fixtureSource }, index) => {
+    // The oversized ticket still has a feasible proof: the covering input
+    // includes a retained 600 KiB statement and crosses the first-pass quantum.
+    const source = index === 0
+      ? `${later.source}\nconsole.log("${"x".repeat(600 * 1024)}");\n`
+      : fixtureSource;
+    const [{ chunks: parsed, symbols }] = parseFiles([{ path: file, content: source }]);
+    const hash = hashContent(source);
+    const chunks = parsed.map(({ chunkType: kind, name, startLine, endLine, content }) => ({
+      kind, name, startLine, endLine, hash: hashContent(content), source: content,
+    }));
+    const snapshot = {
+      rows: chunks.map((_, i) => i),
+      witnesses: symbols.map((symbol) => ({
+        id: indexedSymbolId(file, symbol, hash), prefix: indexedSymbolIdPrefix(file, symbol),
+        startLine: symbol.startLine, endLine: symbol.endLine,
+      })),
+    };
+    expect(snapshot.witnesses.length).toBeGreaterThan(0);
+    // Another branch's retained bytes share the file's native input vector.
+    // The snapshots under test still use real parser rows and real witnesses.
+    const padding = index === 0 ? 17 * 1024 * 1024 : 2 * 1024 * 1024;
+    const extra = "p".repeat(padding);
+    const padded = file === later.file ? chunks : [...chunks, {
+      kind: "expression_statement", startLine: 1, endLine: 1, hash: hashContent(extra),
+      ...(index % 2 === 0 ? { source: extra } : { embeddingText: extra }),
+    }];
+    return { filePath: file, chunks, padded, snapshot };
+  });
+  const replay = new native.IndexedFunctionReplay();
+  for (const { filePath, padded, snapshot } of inputs) {
+    replay.queue(filePath, padded, [snapshot]);
+  }
+  const highWater = replay.pendingHighWater();
+  expect(highWater).toBeGreaterThan(14 * 1024 * 1024);
+  expect(highWater).toBeLessThanOrEqual(16 * 1024 * 1024);
+  const reloaded: string[] = [];
+  const proofs = replay.finish((file: number, snapshot: number) => {
+    expect(snapshot).toBe(0);
+    const { filePath, chunks, snapshot: indexedSnapshot } = inputs[file];
+    reloaded.push(filePath);
+    return { filePath, chunks, snapshot: indexedSnapshot };
+  });
+  expect(reloaded[0]).toBe(early[0].file);
+  expect(reloaded.length).toBeGreaterThan(1);
+  expect(reloaded).not.toContain(later.file);
+  const windows = (index: number) => proofs[index].keys.map((key: string) => key.split(":").slice(1, 3).join("-")).sort();
+  expect(windows(0)).toEqual(["20-31", "29-33"]);
+  expect(windows(inputs.length - 1)).toEqual(["20-31", "29-33"]);
+  expect(proofs[0].replayBudgetExhausted).toBe(false);
+  expect(proofs.at(-1).replayBudgetExhausted).toBe(false);
+  expect(replay.pendingBytes()).toBe(0);
+
+  const abandoned = new native.IndexedFunctionReplay();
+  for (const { filePath, padded, snapshot } of inputs.slice(0, 2)) {
+    abandoned.queue(filePath, padded, [snapshot]);
+  }
+  expect(abandoned.pendingBytes()).toBeGreaterThan(0);
+  expect(() => abandoned.finish(() => { throw new Error("reload failed"); })).toThrow("reload failed");
+  expect(abandoned.pendingBytes()).toBe(0);
+  const { filePath, padded, snapshot } = inputs[1];
+  abandoned.queue(filePath, padded, [snapshot]);
+  expect(abandoned.pendingBytes()).toBeGreaterThan(0);
+  abandoned.discard();
+  expect(abandoned.pendingBytes()).toBe(0);
 });
 
 it.each([

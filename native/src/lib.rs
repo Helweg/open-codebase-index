@@ -105,6 +105,13 @@ pub struct IndexedFunctionSnapshot {
 }
 
 #[napi(object)]
+pub struct IndexedFunctionReplayInput {
+    pub file_path: String,
+    pub chunks: Vec<IndexedFunctionChunk>,
+    pub snapshot: IndexedFunctionSnapshot,
+}
+
+#[napi(object)]
 pub struct IndexedFunctionProof {
     pub keys: Vec<String>,
     pub replay_budget_exhausted: bool,
@@ -132,16 +139,50 @@ impl IndexedFunctionReplay {
         snapshots: Vec<IndexedFunctionSnapshot>,
         source: Option<String>,
     ) -> Result<()> {
-        self.replay
-            .queue(file_path, chunks, snapshots, source.as_deref())
-            .map_err(|e| Error::from_reason(e.to_string()))
+        let result = self
+            .replay
+            .queue(file_path, chunks, snapshots, source.as_deref());
+        if result.is_err() {
+            self.replay.discard();
+        }
+        result.map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]
-    pub fn finish(&mut self) -> Result<Vec<IndexedFunctionProof>> {
-        self.replay
-            .finish()
-            .map_err(|e| Error::from_reason(e.to_string()))
+    pub fn finish(
+        &mut self,
+        env: Env,
+        reload: Function<'_, (u32, u32), Option<IndexedFunctionReplayInput>>,
+    ) -> Result<Vec<IndexedFunctionProof>> {
+        let mut callback_error = None;
+        let result = self.replay.finish(|file, snapshot| {
+            // Release transient JS handles for each catalog reload, rather
+            // than keeping every reloaded input alive until finish returns.
+            env.run_in_scope(|| reload.call((file, snapshot)))
+                .map_err(|error| {
+                    callback_error = Some(error);
+                    anyhow::anyhow!("could not reload the indexed function snapshot")
+                })
+        });
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        result.map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn pending_high_water(&self) -> u32 {
+        self.replay.pending_high_water()
+    }
+
+    #[napi]
+    pub fn pending_bytes(&self) -> u32 {
+        self.replay.pending_bytes()
+    }
+
+    #[napi]
+    pub fn discard(&mut self) {
+        self.replay.discard();
     }
 }
 

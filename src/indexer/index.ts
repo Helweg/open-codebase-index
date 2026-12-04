@@ -7594,18 +7594,15 @@ export class Indexer {
       return matchesHardSearchFilters(r, options, this.projectRoot);
     };
 
-    // Out-of-scope files cannot contribute results. Keep their ranking slots,
-    // but do not spend the shared source proof budget on them.
+    // Keep every ranking slot, but only candidates that can survive the
+    // final filter may spend the shared source proof budget.
     const eligible = functionOnly
       ? new Set((await new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
           this.logger,
-        ).filter(semanticCandidates.filter(({ metadata }) =>
-          metadata.filePath !== excludedStoredFile
-          && matchesSearchPathFilters(metadata.filePath, options, this.projectRoot)
-          && matchesChunkType(metadata, "function"))))
+        ).filter(semanticCandidates.filter(isAllowedCandidate)))
           .map(({ id }) => id))
       : undefined;
     const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
