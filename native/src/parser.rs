@@ -364,6 +364,164 @@ fn restore_merged_source(
     stored.is_empty()
 }
 
+struct CoverPlan {
+    groups: Vec<(usize, usize)>,
+    next: Vec<Option<usize>>,
+    contested: bool,
+}
+
+fn covering_groups(
+    rows: &[VerifiedFragment<'_>],
+    by_start: &HashMap<u32, Vec<usize>>,
+    order: &[usize],
+    priority: &[usize],
+    reverse: bool,
+) -> CoverPlan {
+    // Establish disjoint chains before sorting groups. A same-start expression
+    // can outlast the first window without contributing any parser input bytes.
+    let mut next = vec![None; rows.len()];
+    let mut continued = vec![false; rows.len()];
+    let mut contested = false;
+    for position in 0..rows.len() {
+        let index = order[if reverse {
+            rows.len() - 1 - position
+        } else {
+            position
+        }];
+        let row = &rows[index];
+        if !row.line_aligned() || row.lines.len() != SPLIT_WINDOW_LINES {
+            continue;
+        }
+        let Some(next_line) = row.chunk.start_line.checked_add(SPLIT_STEP_LINES as u32) else {
+            continue;
+        };
+        let mut best = None::<usize>;
+        for &candidate in by_start.get(&next_line).into_iter().flatten() {
+            if !row.is_followed_by_window(&rows[candidate]) {
+                continue;
+            }
+            if continued[candidate] || best.is_some() {
+                contested = true;
+            }
+            if !continued[candidate]
+                && best.is_none_or(|current| {
+                    if reverse {
+                        priority[candidate] > priority[current]
+                    } else {
+                        priority[candidate] < priority[current]
+                    }
+                })
+            {
+                best = Some(candidate);
+            }
+        }
+        if let Some(candidate) = best {
+            next[index] = Some(candidate);
+            continued[candidate] = true;
+        }
+    }
+    let mut groups = Vec::new();
+    for (first, continued) in continued.into_iter().enumerate() {
+        if !continued {
+            let mut last = first;
+            while let Some(index) = next[last] {
+                last = index;
+            }
+            groups.push((first, last));
+        }
+    }
+    groups.sort_unstable_by_key(|&(first, last)| {
+        (
+            rows[first].chunk.start_line,
+            std::cmp::Reverse(rows[last].chunk.end_line),
+            first == last,
+            if reverse {
+                rows.len() - 1 - priority[first]
+            } else {
+                priority[first]
+            },
+        )
+    });
+    contested |= groups.windows(2).any(|pair| {
+        let a = rows[pair[0].0].chunk;
+        let b = rows[pair[1].0].chunk;
+        a.start_line == a.end_line && a.start_line == b.start_line && a.end_line == b.end_line
+    });
+    CoverPlan {
+        groups,
+        next,
+        contested,
+    }
+}
+
+#[derive(Default)]
+struct CoverInput {
+    text: String,
+    line_starts: Vec<usize>,
+    head: (usize, usize),
+    prefix: String,
+    joined: bool,
+}
+
+impl CoverInput {
+    fn include(&mut self, start: u32, end: u32, source: &str, eol: &str, inline: &str) -> bool {
+        let start = start as usize - 1;
+        let end = end as usize - 1;
+        if end < self.line_starts.len() {
+            let line_end = self
+                .line_starts
+                .get(end + 1)
+                .map_or(self.text.len(), |offset| offset - 1);
+            // A match spans exactly the claimed lines, including any seam in
+            // the assembled windows. Line containment alone proves nothing.
+            if self.text[self.line_starts[start]..line_end].contains(source) {
+                return true;
+            }
+        }
+        if start + 1 < self.line_starts.len() {
+            let (line, offset) = self.head;
+            if start != end || start != line {
+                return false;
+            }
+            // The longest group is considered first at this start line. An
+            // unmatched one-line row can supply bytes before that group.
+            self.prefix.clear();
+            self.prefix.push_str(source);
+            self.prefix.push_str(inline);
+            self.text.insert_str(offset, &self.prefix);
+            for position in &mut self.line_starts[start + 1..] {
+                *position += self.prefix.len();
+            }
+            self.head.1 += self.prefix.len();
+            self.joined = true;
+            return true;
+        }
+        if start < self.line_starts.len() {
+            // Only a shared boundary line can add bytes without a window
+            // overlap. The digest decides whether this adjacency was real.
+            self.text.push_str(inline);
+            self.joined = true;
+        } else {
+            if self.line_starts.is_empty() {
+                self.line_starts.push(0);
+            }
+            while self.line_starts.len() <= start {
+                self.text.push_str(eol);
+                self.line_starts.push(self.text.len());
+            }
+        }
+        let offset = self.text.len();
+        self.head = (start, offset);
+        self.line_starts.extend(
+            source
+                .match_indices('\n')
+                .map(|(index, _)| offset + index + 1),
+        );
+        self.text.push_str(source);
+        true
+    }
+}
+
 fn prove_covering_input(
     file_path: &str,
     rows: &[VerifiedFragment<'_>],
@@ -374,153 +532,155 @@ fn prove_covering_input(
     if witnesses.is_empty() || rows.len() < 2 {
         return Ok(());
     }
-    let mut ordered: Vec<_> = rows.iter().collect();
-    ordered.sort_unstable_by_key(|row| {
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&index| {
+        let row = &rows[index];
         (
             row.chunk.start_line,
             std::cmp::Reverse(row.chunk.end_line),
             std::cmp::Reverse(row.source.len()),
+            row.source,
+            row.chunk.kind.as_str(),
+            row.chunk.name.as_deref(),
         )
     });
-    let mut cover = Vec::with_capacity(rows.len());
-    let mut remaining = ordered.as_slice();
-    while let Some((&first, rest)) = remaining.split_first() {
-        cover.push(first);
-        let mut last = first;
-        // Find continuations by stride, not by row order. A nested expression
-        // can start before the continuation and end beyond the opening window.
-        while last.lines.len() == SPLIT_WINDOW_LINES {
-            let Some(indices) = by_start.get(&(last.chunk.start_line + SPLIT_STEP_LINES as u32))
-            else {
-                break;
-            };
-            let mut matching = indices
-                .iter()
-                .map(|&index| &rows[index])
-                .filter(|next| last.is_followed_by_window(next));
-            let Some(next) = matching.next() else {
-                break;
-            };
-            if matching.next().is_some() {
-                return Ok(());
-            }
-            cover.push(next);
-            last = next;
-        }
-
-        let overlaps = rest.partition_point(|row| row.chunk.start_line <= last.chunk.end_line);
-        for row in &rest[..overlaps] {
-            let contained = if std::ptr::eq(first, last) {
-                covers_retained_lines(
-                    (first.chunk.start_line, first.chunk.end_line),
-                    first.source,
-                    (row.chunk.start_line, row.chunk.end_line),
-                    row.source,
-                )
-            } else {
-                // Chain geometry only selects which rows supply bytes; all
-                // retained keys (including these rows) must re-emit below.
-                row.chunk.end_line <= last.chunk.end_line
-            };
-            if !contained {
-                return Ok(());
-            }
-        }
-        remaining = &rest[overlaps..];
+    let mut priority = vec![0; rows.len()];
+    for (rank, &index) in order.iter().enumerate() {
+        priority[index] = rank;
     }
+    let mut tried = Vec::new();
+    let plan = covering_groups(rows, by_start, &order, &priority, false);
+    if !replay_cover(file_path, rows, witnesses, &plan, &mut tried, keys)? && plan.contested {
+        // Try the opposite preference, not the Cartesian product of competing
+        // edges. Neither preference can establish proof without the digest.
+        let alternate = covering_groups(rows, by_start, &order, &priority, true);
+        replay_cover(file_path, rows, witnesses, &alternate, &mut tried, keys)?;
+    }
+    Ok(())
+}
 
+fn replay_cover(
+    file_path: &str,
+    rows: &[VerifiedFragment<'_>],
+    witnesses: &[crate::IndexedFunctionWitness],
+    plan: &CoverPlan,
+    tried: &mut Vec<String>,
+    keys: &mut HashSet<String>,
+) -> Result<bool> {
     let witnesses: Vec<_> = witnesses
         .iter()
         .filter(|w| {
-            cover
-                .chunk_by(|left, right| left.chunk.end_line >= right.chunk.start_line)
-                .any(|span| {
-                    span[0].chunk.start_line <= w.start_line
-                        && span[span.len() - 1].chunk.end_line >= w.end_line
-                })
+            plan.groups.iter().any(|&(first, last)| {
+                rows[first].chunk.start_line <= w.start_line
+                    && w.end_line <= rows[last].chunk.end_line
+            })
         })
         .collect();
     if witnesses.is_empty() {
-        return Ok(());
+        return Ok(false);
     }
-    let mut layouts = Vec::with_capacity(cover.len());
-    for row in &cover {
-        let layout = if row.line_aligned() {
-            None
+    let mut layouts = Vec::with_capacity(plan.groups.len());
+    for &(first, _) in &plan.groups {
+        let row = &rows[first];
+        if row.line_aligned() {
+            layouts.push(None);
         } else {
             let Some(layout) = merged_layout(file_path, row)? else {
-                return Ok(());
+                return Ok(false);
             };
-            Some(layout)
-        };
-        layouts.push(layout);
+            layouts.push(Some(layout));
+        }
     }
-    // Only hypothesize blank separators, the original split-window line endings,
-    // and the optional final delimiter. A same-snapshot symbol in the cover must
-    // bind the entire input, and every retained row must re-emit.
-    for eol in ["\n", "\r\n"] {
-        let mut input = String::new();
-        let mut previous_end = 1;
-        for (index, (row, layout)) in cover.iter().zip(&layouts).enumerate() {
-            let continuation = index > 0 && row.chunk.start_line <= previous_end;
-            let split_opening = cover
-                .get(index + 1)
-                .is_some_and(|next| next.chunk.start_line <= row.chunk.end_line);
-            for _ in previous_end..row.chunk.start_line {
-                input.push_str(eol);
-            }
-            if let Some((pieces, inline)) = layout {
+    let mut input = CoverInput::default();
+    let mut restored = String::new();
+    // Bounded layouts only: LF/CRLF, a single space or no separator at
+    // same-line joins, and the optional final delimiter.
+    let mut joined = [false; 2];
+    'layouts: for (i, (eol, inline)) in [("\n", " "), ("\r\n", " "), ("\n", ""), ("\r\n", "")]
+        .into_iter()
+        .enumerate()
+    {
+        if inline.is_empty() && !joined[i % 2] {
+            continue;
+        }
+        input.text.clear();
+        input.line_starts.clear();
+        input.joined = false;
+        for (&(first, last), layout) in plan.groups.iter().zip(&layouts) {
+            let row = &rows[first];
+            restored.clear();
+            let source = if let Some((pieces, merged_inline)) = layout {
                 if !restore_merged_source(
                     row.source,
                     pieces,
-                    if *inline { " " } else { eol },
-                    &mut input,
+                    if *merged_inline { " " } else { eol },
+                    &mut restored,
                 ) {
-                    return Ok(());
+                    return Ok(false);
                 }
-            } else if continuation || split_opening {
-                // Splitter rows store LF even when the input used CRLF.
-                // The shared overlap check proved exactly which lines to skip.
-                let first = if continuation { OVERLAP_LINES } else { 0 };
-                for (line, text) in row.lines.iter().enumerate().skip(first) {
-                    if continuation || line > 0 {
-                        input.push_str(eol);
+                &restored
+            } else if first != last {
+                restored.push_str(row.lines[0]);
+                let mut index = first;
+                let mut skip = 1;
+                loop {
+                    for line in &rows[index].lines[skip..] {
+                        restored.push_str(eol);
+                        restored.push_str(line);
                     }
-                    input.push_str(text);
+                    let Some(continuation) = plan.next[index] else {
+                        break;
+                    };
+                    index = continuation;
+                    skip = OVERLAP_LINES;
                 }
+                &restored
             } else {
-                input.push_str(row.source);
+                row.source
+            };
+            if !input.include(
+                row.chunk.start_line,
+                rows[last].chunk.end_line,
+                source,
+                eol,
+                inline,
+            ) {
+                joined[i % 2] = input.joined;
+                continue 'layouts;
             }
-            previous_end = row.chunk.end_line;
         }
+        joined[i % 2] = input.joined;
         for suffix in ["", eol] {
-            input.push_str(suffix);
-            let hash = crate::hasher::xxhash_content(&input);
+            input.text.push_str(suffix);
+            if tried.iter().any(|source| source == &input.text) {
+                continue;
+            }
+            let hash = crate::hasher::xxhash_content(&input.text);
             if witnesses
                 .iter()
                 .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
             {
-                let (emitted, proof) = parse_function_wrapper_chunks(file_path, &input, true)?;
+                let (emitted, proof) = parse_function_wrapper_chunks(file_path, &input.text, true)?;
+                let retained_keys: HashSet<_> = rows.iter().map(|row| row.chunk.key()).collect();
                 let emitted_keys: Vec<_> =
                     emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
                 let all_keys: HashSet<_> = emitted_keys.iter().collect();
-                if !rows.iter().all(|row| all_keys.contains(&row.chunk.key())) {
+                if !retained_keys.iter().all(|key| all_keys.contains(key)) {
+                    // Collapse byte-identical digest matches across plans.
+                    tried.push(input.text.clone());
                     continue;
                 }
-                // Contained rows corroborate the replay. Admit a wrapper only
-                // when its entire emitted window sequence belongs to the cover.
-                let covers: HashSet<_> = cover.iter().map(|row| row.chunk.key()).collect();
                 for wrapper in &proof.wrappers {
                     let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
-                    if wrapper_keys.iter().all(|key| covers.contains(key)) {
+                    if wrapper_keys.iter().all(|key| retained_keys.contains(key)) {
                         keys.extend(wrapper_keys.iter().cloned());
                     }
                 }
-                return Ok(());
+                return Ok(true);
             }
         }
     }
-    Ok(())
+    Ok(false)
 }
 
 pub(crate) fn indexed_function_wrapper_chunk_keys(

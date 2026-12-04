@@ -518,8 +518,15 @@ it.each([
   { start: 20, end: 33, sibling: false, eol: "\r\n", windows: ["20-31", "29-33"], nested: 28 },
   { start: 25, end: 40, sibling: true, eol: "\n", windows: ["25-36", "34-40"], nested: 33 },
   { start: 25, end: 40, sibling: true, eol: "\r\n", windows: ["25-36", "34-40"], nested: 33 },
-])("authenticates deleted split export windows at $start–$end (nested: $nested, EOL: $eol) in both MCP retrieval tools", async ({
-  start, end, sibling, eol, windows, nested,
+  { start: 20, end: 33, sibling: false, eol: "\n", windows: ["20-31", "29-33"], inline: " " },
+  { start: 20, end: 33, sibling: false, eol: "\r\n", windows: ["20-31", "29-33"], inline: "", noFinalEol: true },
+  { start: 20, end: 40, sibling: false, eol: "\n", windows: ["20-31", "29-40"], sameStart: true },
+  { start: 20, end: 40, sibling: false, eol: "\r\n", windows: ["20-31", "29-40"], sameStart: true },
+  { start: 20, end: 40, sibling: false, eol: "\n", windows: ["20-31", "29-40"], sameStart: true, inline: " " },
+  { start: 20, end: 33, sibling: false, eol: "\n", windows: ["20-31", "29-33"], openingInline: true },
+  { start: 20, end: 40, sibling: false, eol: "\r\n", windows: ["20-31", "29-40"], sameStart: true, openingInline: true },
+])("authenticates deleted split export windows at $start–$end (nested: $nested, same start: $sameStart, opening inline: $openingInline, closing inline: $inline, EOL: $eol) in both MCP retrieval tools", async ({
+  start, end, sibling, eol, windows, nested, sameStart, inline, noFinalEol, openingInline,
 }) => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-window-witness-")));
   const query = "retained overlapping window marker";
@@ -530,12 +537,29 @@ it.each([
     lines[nested - start - 1] = "  const run = function nestedWitness() {";
     lines[nested - start + 3] = "  };";
   }
-  const source = `${leading}export ${sibling ? "default function ()" : "function recovered()"} {\n${lines.join("\n")}\n}\n`
-    + (sibling ? "" : `\nconsole.log("separate later statement ${"s".repeat(90)}");\n`);
+  const opening = sameStart
+    ? "export function recovered(run = function nestedWitness() {"
+    : `export ${sibling ? "default function ()" : "function recovered()"} {`;
+  if (sameStart) {
+    for (let i = 0; i < 11; i++) lines[i] = `  console.log("${query} ${i}");`;
+    lines[11] = "}) {";
+  }
+  const companion = sibling ? "SourceWitness" : openingInline ? "separate opening statement" : "separate later statement";
+  const statement = `console.log("${companion} ${"s".repeat(90)}");`;
+  const prefix = openingInline ? `${statement} ` : "";
+  const statementLine = openingInline ? start : inline === undefined ? end + 2 : end;
+  const source = `${leading}${prefix}${opening}\n${lines.join("\n")}\n}`
+    + (sibling || openingInline ? "" : `${inline ?? "\n\n"}${statement}`)
+    + (noFinalEol ? "" : "\n");
   const files = ["recovered.ts", "discarded-prefix.ts", "conflicting-overlap.ts"];
-  if (nested !== undefined) files.push("conflicting-nested.ts");
+  if (nested !== undefined || sameStart) files.push("conflicting-nested.ts");
+  if (inline !== undefined) files.push("unretained-inline-space.ts");
+  if (openingInline) files.push("unretained-boundary.ts");
   for (const file of files) {
-    const text = source.replaceAll("\n", eol);
+    const text = (file === "unretained-inline-space.ts"
+      ? source.replace(`}${inline}${statement}`, `}\t${" ".repeat(19)}${statement}`)
+      : file === "unretained-boundary.ts" ? source.replace(prefix, `${prefix}0; `) : source
+    ).replaceAll("\n", eol);
     fs.writeFileSync(path.join(root, file), file === "discarded-prefix.ts" ? `0;${text}` : text);
   }
   const hybridConfig = parseConfig({
@@ -543,11 +567,20 @@ it.each([
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
     include: ["**/*.ts"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
-    search: { minScore: 0 },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
   });
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+    return Response.json({ data: input.map((text) => {
+      // Relevance is explicit: the retained statement or nested expression
+      // must not win the unfiltered slot over an overlapping export window.
+      const body = text.includes("\n\n") ? text.slice(text.indexOf("\n\n") + 2) : text;
+      if (text === query || body.startsWith(opening) || body.startsWith(lines[8]!)) {
+        return { embedding: [1, 0, 0, 0] };
+      }
+      if (text === companion || body.includes(companion)) return { embedding: [0, 1, 0, 0] };
+      return { embedding: [0, 0, 1, 0] };
+    }) });
   });
   try {
     key = getIndexerCacheKey(root, host);
@@ -559,15 +592,37 @@ it.each([
     await indexer.index();
     const database = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
     try {
+      const retained = database.getChunksByFile("recovered.ts");
+      if (!sibling) {
+        expect(retained.filter(({ nodeType }) => nodeType === "export_statement")
+          .map(({ startLine, endLine }) => `${startLine}-${endLine}`).sort()).toEqual(windows);
+        expect(retained.find(({ nodeType }) => nodeType === "expression_statement"))
+          .toMatchObject({ startLine: statementLine, endLine: statementLine });
+      }
+      if (openingInline) {
+        const rowKeys = (file: string) => database.getChunksByFile(file)
+          .map(({ nodeType, name, startLine, endLine, contentHash }) =>
+            JSON.stringify([nodeType, name, startLine, endLine, contentHash])).sort();
+        expect(rowKeys("unretained-boundary.ts")).toEqual(rowKeys("recovered.ts"));
+        expect(database.getSymbolsByFile("recovered.ts"))
+          .toContainEqual(expect.objectContaining({ name: "recovered", startLine: start, endLine: end }));
+      }
+      if (sameStart) {
+        expect(retained.find(({ name }) => name === "nestedWitness"))
+          .toMatchObject({ nodeType: "function", startLine: 20, endLine: 32 });
+      }
       const continuation = database.getChunksByFile("conflicting-overlap.ts")
         .find(({ startLine, endLine }) => startLine === start + 9 && endLine === end)!;
       const sourceText = lines.slice(8).concat("}").join("\n").replace(query, "conflicting window bytes");
       database.upsertChunk({ ...continuation, sourceText, contentHash: hashContent(sourceText) });
-      if (nested !== undefined) {
+      if (nested !== undefined || sameStart) {
         const row = database.getChunksByFile("conflicting-nested.ts")
           .find(({ name }) => name === "nestedWitness");
-        expect(row).toMatchObject({ startLine: nested, endLine: nested + 4 });
-        const sourceText = ["function wrongWitness() {", ...lines.slice(nested - start, nested - start + 3), "  }"].join(eol);
+        const startLine = sameStart ? start : nested!;
+        expect(row).toMatchObject({ startLine, endLine: sameStart ? 32 : startLine + 4 });
+        const sourceText = sameStart
+          ? ["function wrongWitness() {", ...lines.slice(0, 11), "}"].join(eol)
+          : ["function wrongWitness() {", ...lines.slice(startLine - start, startLine - start + 3), "  }"].join(eol);
         database.upsertChunk({ ...row!, sourceText, contentHash: hashContent(sourceText) });
       }
     } finally {
@@ -584,14 +639,13 @@ it.each([
           .flatMap(([, file, range]) => windows.includes(range) ? [`${file}:${range}`] : []).sort();
       };
       expect(await rows({}), name).toEqual(files.flatMap((file) => windows.map((range) => `${file}:${range}`)).sort());
-      const companion = sibling ? "SourceWitness" : "separate later statement";
       const response = await client!.callTool({ name, arguments: name === "codebase_search"
         ? { query: companion, limit: 20 } : { code: companion, limit: 20 } });
       const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
       expect(response.isError, text).not.toBe(true);
       expect(text).toMatch(sibling
         ? /export_statement[^\n]*[/\\]recovered\.ts:20-20\b/
-        : new RegExp(String.raw`expression_statement[^\n]*[/\\]recovered\.ts:${end + 2}-${end + 2}\b`));
+        : new RegExp(String.raw`expression_statement[^\n]*[/\\]recovered\.ts:${statementLine}-${statementLine}\b`));
       expect.soft(await rows({ chunkType: "function" }), name)
         .toEqual(windows.map((range) => `recovered.ts:${range}`));
     }
