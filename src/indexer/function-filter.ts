@@ -4,8 +4,7 @@ import type { RankedCandidate } from "./search-ranking.js";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { native } from "../native/binding.js";
-import { hashContent } from "../native/parsing.js";
-import { indexedSymbolId } from "./indexed-symbol-id.js";
+import { indexedSymbolIdPrefix } from "./indexed-symbol-id.js";
 
 // A merged chunk keeps its leading kind. Only the Python and JS/TS kinds
 // that can retain a wrapper's fragments need provisional source verification.
@@ -109,7 +108,7 @@ export class FunctionWrapperFilter {
     return symbols;
   }
 
-  private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
+  private async loadKeys(storedPath: string, useSymbolEvidence: boolean): Promise<ReadonlySet<string>> {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
         ? [{
@@ -120,26 +119,41 @@ export class FunctionWrapperFilter {
     if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
 
     const sourcePath = this.resolveSourcePath(storedPath);
-    const source = await readRegularSource(sourcePath).catch(() => undefined);
-    if (source === undefined && !chunks.some((chunk) => chunk.source !== undefined)) return NO_FUNCTION_WRAPPERS;
-    const liveHash = source !== undefined && chunks.some((chunk) => chunk.kind === "export_statement")
-      ? hashContent(source)
+    let absent = false;
+    const source = await readRegularSource(sourcePath).catch((error: unknown) => {
+      absent = error instanceof Error && "code" in error && error.code === "ENOENT";
+      return undefined;
+    });
+    // Embedding bodies are a fallback for deleted files, not live edits or
+    // non-regular file replacements. The parser verifies any extracted bytes.
+    const texts = absent && chunks.some((chunk) => chunk.source === undefined)
+      ? this.database.getEmbeddingTextsForFile(storedPath)
       : undefined;
+    if (source === undefined && !texts && !chunks.some((chunk) => chunk.source !== undefined)) {
+      return NO_FUNCTION_WRAPPERS;
+    }
 
     const snapshots = this.branches.flatMap((branch) => {
       const rows = chunks.flatMap(({ chunkId }, index) =>
         this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
       if (rows.length === 0) return [];
-      // The named declaration ID binds the exact parser input, unlike a
-      // discovery hash or a matching live fragment. Use it only in the
-      // snapshot that also owns the row.
-      const matchesLiveSource = liveHash !== undefined && this.getSnapshotSymbols(storedPath, branch).some((symbol) =>
-        symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language)
-        && symbol.id === indexedSymbolId(storedPath, symbol, liveHash));
-      return [{ rows, matchesLiveSource }];
+      // Only a symbol owned alongside the row can authenticate parser input.
+      const witnesses = useSymbolEvidence
+        ? this.getSnapshotSymbols(storedPath, branch).flatMap((symbol) =>
+            symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language)
+              ? [{
+                  id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
+                  startLine: symbol.startLine, endLine: symbol.endLine,
+                }]
+              : [])
+        : [];
+      return [{ rows, witnesses }];
     });
     if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;
-    const keys: string[] = native.getIndexedFunctionWrapperChunkKeys(sourcePath, chunks, snapshots, source);
+    const proofChunks = texts ? chunks.map((chunk) => ({
+      ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
+    })) : chunks;
+    const keys: string[] = native.getIndexedFunctionWrapperChunkKeys(sourcePath, proofChunks, snapshots, source);
     return new Set(keys);
   }
 
@@ -162,15 +176,15 @@ export class FunctionWrapperFilter {
   }
 
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
-    let filesToRead: Set<string> | undefined;
+    let filesToRead: Map<string, boolean> | undefined;
     for (const { metadata } of candidates) {
       if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
-        (filesToRead ??= new Set()).add(metadata.filePath);
+        (filesToRead ??= new Map()).set(metadata.filePath, isJavaScriptFamily(metadata.language));
       }
     }
     if (filesToRead) {
-      await Promise.all([...filesToRead].map(async (storedPath) => {
-        this.keysByFile.set(storedPath, await this.loadKeys(storedPath));
+      await Promise.all([...filesToRead].map(async ([storedPath, useSymbolEvidence]) => {
+        this.keysByFile.set(storedPath, await this.loadKeys(storedPath, useSymbolEvidence));
       }));
     }
     return candidates.filter(({ id, metadata }) => {

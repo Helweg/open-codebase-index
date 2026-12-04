@@ -9,11 +9,13 @@ interface DeclarationBounds {
   endCol: number;
 }
 
-export function indexedSymbolId(filePath: string, declaration: DeclarationBounds, sourceHash: string): string {
+export function indexedSymbolIdPrefix(filePath: string, declaration: DeclarationBounds): string {
   const { name, kind, startLine, startCol, endLine, endCol } = declaration;
   // Historical namespace, shared across languages. The salt is the hash of
   // the exact parser input, not the discovery hash or the declaration bytes.
-  return `sym_${hashContent(
-    `structural-js:shared:${filePath}:${name}:${kind}:${startLine}:${startCol}:${endLine}:${endCol}:${sourceHash}`,
-  )}`;
+  return `structural-js:shared:${filePath}:${name}:${kind}:${startLine}:${startCol}:${endLine}:${endCol}:`;
+}
+
+export function indexedSymbolId(filePath: string, declaration: DeclarationBounds, sourceHash: string): string {
+  return `sym_${hashContent(indexedSymbolIdPrefix(filePath, declaration) + sourceHash)}`;
 }

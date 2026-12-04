@@ -1,5 +1,5 @@
 import type { ChunkMetadata } from "../native/index.js";
-import { analyzeQueryIntent, rankIntentAwareCandidates } from "./intent-aware-ranking.js";
+import { analyzeQueryIntent, rankFunctionEvidenceCandidates, rankIntentAwareCandidates } from "./intent-aware-ranking.js";
 
 export type RankedCandidate = { id: string; score: number; metadata: ChunkMetadata };
 
@@ -262,8 +262,27 @@ export function rankHybridResults(
   keywordResults: RankedCandidate[],
   options: HybridRankOptions & { prioritizeSourcePaths?: boolean }
 ): RankedCandidate[] {
+  return rankHybrid(query, semanticResults, keywordResults, options, false);
+}
+
+export function rankHybridFunctionResults(
+  query: string,
+  semanticResults: RankedCandidate[],
+  keywordResults: RankedCandidate[],
+  options: HybridRankOptions & { prioritizeSourcePaths?: boolean }
+): RankedCandidate[] {
+  return rankHybrid(query, semanticResults, keywordResults, options, true);
+}
+
+function rankHybrid(
+  query: string,
+  semanticResults: RankedCandidate[],
+  keywordResults: RankedCandidate[],
+  options: HybridRankOptions & { prioritizeSourcePaths?: boolean },
+  functionEvidence: boolean,
+): RankedCandidate[] {
   const prioritizeSourcePaths = options.prioritizeSourcePaths ?? classifyQueryIntentRaw(query) === "source";
-  const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}`;
+  const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}|${functionEvidence ? 1 : 0}`;
 
   let byKeyword = rankHybridResultsCache.get(semanticResults);
   if (!byKeyword) {
@@ -317,9 +336,10 @@ export function rankHybridResults(
   }
   // Retrieval has already bounded both lanes. Keep their union when changing
   // admission order so displaced lexical evidence remains available to callers.
-  const ranked = rerankResults(query, preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit), options.rerankTopN, {
-    prioritizeSourcePaths,
-  });
+  const pool = preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit);
+  const ranked = functionEvidence
+    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, prioritizeSourcePaths)
+    : rerankResults(query, pool, options.rerankTopN, { prioritizeSourcePaths });
 
   if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
     const oldest = bucket.keys().next().value;

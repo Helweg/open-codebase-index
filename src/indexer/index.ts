@@ -52,6 +52,7 @@ import {
   classifyQueryIntentRaw,
   diversifyCandidatesByFile,
   fuseResultsRrf,
+  rankHybridFunctionResults,
   rankHybridResults,
   rankSemanticOnlyResults,
   type RankedCandidate,
@@ -6443,7 +6444,8 @@ export class Indexer {
     const rankingHybridWeight = embedding === undefined && fusionStrategy === "weighted"
       ? 1
       : effectiveHybridWeight;
-    const combined = rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, {
+    const rank = functionWrappers ? rankHybridFunctionResults : rankHybridResults;
+    const combined = rank(query, scopedSemanticCandidates, scopedKeywordCandidates, {
       fusionStrategy,
       rrfK,
       rerankTopN,

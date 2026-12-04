@@ -484,10 +484,21 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
   return nested && (sameNamedSymbol || eitherWeakContainer);
 }
 
+function areDuplicateFunctionEvidence(a: RankedCandidate, b: RankedCandidate): boolean {
+  const distinctNamedExpression = (expression: ChunkMetadata, container: ChunkMetadata) =>
+    expression.chunkType === "function" && !!expression.name
+    && expression.name !== container.name && isWeakContainer(container);
+  return areDuplicateFileEvidence(a, b)
+    && !distinctNamedExpression(a.metadata, b.metadata)
+    && !distinctNamedExpression(b.metadata, a.metadata);
+}
+
+type DisplacedEvidence = Array<{ slotId: string; candidate: RankedCandidate }>;
+
 function deduplicateEvidence(
   entries: ScoredCandidate[],
   eligible?: ReadonlySet<string>,
-  displaced?: Array<{ slotId: string; candidate: RankedCandidate }>,
+  displaced?: DisplacedEvidence,
 ): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
@@ -498,8 +509,9 @@ function deduplicateEvidence(
     if (duplicate) {
       const { candidate } = entry;
       const original = duplicate.candidate;
-      if (eligible?.has(candidate.id) && !eligible.has(original.id)) {
-        displaced?.push({ slotId: original.id, candidate });
+      if (displaced && (!eligible || eligible.has(candidate.id))
+        && ((eligible && !eligible.has(original.id)) || !areDuplicateFunctionEvidence(original, candidate))) {
+        displaced.push({ slotId: original.id, candidate });
       }
       continue;
     }
@@ -512,13 +524,13 @@ function deduplicateEvidence(
 
 function projectEligibleEvidence(
   entries: ScoredCandidate[],
-  eligible: ReadonlySet<string>,
-  displaced: Array<{ slotId: string; candidate: RankedCandidate }>,
+  displaced: DisplacedEvidence,
+  eligible?: ReadonlySet<string>,
 ): RankedCandidate[] {
   const results: RankedCandidate[] = [];
   if (displaced.length === 0) {
     for (const { candidate } of entries) {
-      if (eligible.has(candidate.id)) results.push(candidate);
+      if (!eligible || eligible.has(candidate.id)) results.push(candidate);
     }
     return results;
   }
@@ -526,7 +538,7 @@ function projectEligibleEvidence(
   const replacements = new Map<string, RankedCandidate>();
   const overflow: RankedCandidate[] = [];
   for (const { candidate } of entries) {
-    if (!eligible.has(candidate.id)) continue;
+    if (eligible && !eligible.has(candidate.id)) continue;
     const path = normalizePath(candidate.metadata.filePath);
     const existing = byFile.get(path);
     if (existing) existing.push(candidate);
@@ -535,16 +547,16 @@ function projectEligibleEvidence(
   for (const { slotId, candidate } of displaced) {
     const path = normalizePath(candidate.metadata.filePath);
     const existing = byFile.get(path);
-    // Sharing a collision with a discarded container does not make two
-    // declarations duplicates. Compare only with evidence that survives.
-    if (existing?.some((other) => areDuplicateFileEvidence(other, candidate))) continue;
+    // Compare with surviving evidence, not the broad container collision
+    // that assigned the original ranking slot.
+    if (existing?.some((other) => areDuplicateFunctionEvidence(other, candidate))) continue;
     if (existing) existing.push(candidate);
     else byFile.set(path, [candidate]);
-    if (replacements.has(slotId)) overflow.push(candidate);
+    if (!eligible || eligible.has(slotId) || replacements.has(slotId)) overflow.push(candidate);
     else replacements.set(slotId, candidate);
   }
   for (const { candidate } of entries) {
-    const selected = eligible.has(candidate.id) ? candidate : replacements.get(candidate.id);
+    const selected = !eligible || eligible.has(candidate.id) ? candidate : replacements.get(candidate.id);
     if (selected) results.push(selected);
   }
   // Extra evidence fills spare capacity without moving any original slot.
@@ -586,11 +598,36 @@ function diversify(entries: ScoredCandidate[], preserveExactMatches: boolean): S
   return [...exact, ...diversified];
 }
 
+interface IntentRankingOptions {
+  prioritizeSourcePaths?: boolean;
+  diversifyByFile?: boolean;
+  eligibleIds?: ReadonlySet<string>;
+}
+
 export function rankIntentAwareCandidates(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; eligibleIds?: ReadonlySet<string> },
+  options?: IntentRankingOptions,
+): RankedCandidate[] {
+  return rankCandidates(query, candidates, rerankTopN, options, false);
+}
+
+export function rankFunctionEvidenceCandidates(
+  query: string,
+  candidates: RankedCandidate[],
+  rerankTopN: number,
+  prioritizeSourcePaths: boolean,
+): RankedCandidate[] {
+  return rankCandidates(query, candidates, rerankTopN, { prioritizeSourcePaths }, true);
+}
+
+function rankCandidates(
+  query: string,
+  candidates: RankedCandidate[],
+  rerankTopN: number,
+  options: IntentRankingOptions | undefined,
+  allEligible: boolean,
 ): RankedCandidate[] {
   const eligible = options?.eligibleIds;
   if (rerankTopN <= 0 || candidates.length <= 1) {
@@ -618,10 +655,10 @@ export function rankIntentAwareCandidates(
   }));
   // Keep the original ranking slots, including file diversity and exact-match
   // positions. Only an evidence collision may substitute a function into a slot.
-  const displaced: Array<{ slotId: string; candidate: RankedCandidate }> | undefined = eligible ? [] : undefined;
+  const displaced: DisplacedEvidence | undefined = eligible || allEligible ? [] : undefined;
   const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, displaced);
   const results = (entries: ScoredCandidate[]): RankedCandidate[] =>
-    eligible && displaced ? projectEligibleEvidence(entries, eligible, displaced) : entries.map(({ candidate }) => candidate);
+    displaced ? projectEligibleEvidence(entries, displaced, eligible) : entries.map(({ candidate }) => candidate);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");

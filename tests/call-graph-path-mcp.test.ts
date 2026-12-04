@@ -227,6 +227,15 @@ it("proves persisted structural function syntax after source drift without admit
   thresholdLines[10] = "  /* literal\rCR in a block comment */";
   thresholdLines[1] = `${thresholdLines[1].slice(0, -2)}`
     + `${"x".repeat(2000 - thresholdLines.join("\n").length)}";`;
+  const longCrlfLines = [...thresholdLines];
+  longCrlfLines[1] = `  console.log("crlf boundary evidence ${"x".repeat(2150)}");`;
+  longCrlfLines[10] = "  /* literal CR at a CRLF line boundary\r";
+  longCrlfLines[11] = "  */ // end of long first window";
+  const lateNamed = `${"\n".repeat(19)}export function indexedLateExport() {\n`
+    + '  const value = "named late export evidence";\n  console.log(value);\n  return value;\n}\n';
+  const lateInterface = `${"\n".repeat(19)}interface LeadingFixture { description: string; handler: () => void; }\n`;
+  const lateNamedMerged = lateInterface + 'export function indexedMergedExport() {\n'
+    + '  const value = "named late merged evidence";\n  console.log(value);\n  return value;\n}\n';
   const source = {
     "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
     "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
@@ -239,12 +248,19 @@ it("proves persisted structural function syntax after source drift without admit
       + 'export default function () { return "merged anonymous export evidence"; }\n',
     "late-merged-export.ts": `${"\n".repeat(9)}interface ShortLeadingFixture { description: string; handler: () => void; }\n`
       + 'export default function () {\n  return "late merged export evidence"; }\n',
-    "named-export.ts": `${"\n".repeat(19)}export function indexedLateExport() {\n`
-      + '  const value = "named late export evidence";\n  console.log(value);\n  return value;\n}\n',
+    "named-export.ts": lateNamed,
+    "named-export-crlf.ts": lateNamed.replaceAll("\n", "\r\n"),
+    "unknown-prefix.ts": `0;${lateNamed}`,
+    "named-merged.ts": lateNamedMerged,
+    "named-merged-crlf.ts": lateNamedMerged.replaceAll("\n", "\r\n"),
+    "sibling-merged.ts": lateInterface + 'export default function () {\n'
+      + '  const value = "sibling authenticated export evidence";\n  console.log(value);\n  return value;\n}\n'
+      + '\nfunction indexWitness() { return "separate declaration in the same parser input"; }\n',
     "merged-control.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
       + 'export default class { field = "merged anonymous class control"; }\n',
     "crlf-export.ts": `${thresholdLines.join("\r\n")}\r\n`,
     "plain-crlf-export.ts": `${thresholdLines.join("\r\n").replace("literal\rCR", "literal CR")}\r\n`,
+    "long-crlf-export.ts": `${longCrlfLines.join("\r\n")}\r\n`,
     "siblings.ts": `export interface Shared {\n${Array.from({ length: 10 }, (_, i) =>
       `  value${i}: string;`,
     ).join("\n")}\n} export function Shared() {\n  const value = "same line sibling evidence";\n  console.log(value);\n  return value;\n}\n`,
@@ -278,6 +294,7 @@ it("proves persisted structural function syntax after source drift without admit
   fs.unlinkSync(path.join(root, "detached-template.ts"));
   for (const file of [
     "tall-export.ts", "merged-export.ts", "late-merged-export.ts", "merged-control.ts", "crlf-export.ts", "plain-crlf-export.ts",
+    "long-crlf-export.ts", "unknown-prefix.ts",
   ]) {
     fs.unlinkSync(path.join(root, file));
   }
@@ -312,6 +329,12 @@ it("proves persisted structural function syntax after source drift without admit
     ["merged anonymous export evidence", /interface_declaration[^\n]*[/\\]merged-export\.ts:1-2\b/],
     ["late merged export evidence", /interface_declaration[^\n]*[/\\]late-merged-export\.ts:10-12\b/],
     ["named late export evidence", /export_statement "indexedLateExport" in .*[/\\]named-export\.ts:20-24\b/],
+    ["named late export evidence", /export_statement "indexedLateExport" in .*[/\\]named-export-crlf\.ts:20-24\b/],
+    ["named late merged evidence", /interface_declaration[^\n]*[/\\]named-merged\.ts:20-25\b/],
+    ["named late merged evidence", /interface_declaration[^\n]*[/\\]named-merged-crlf\.ts:20-25\b/],
+    ["sibling authenticated export evidence", /interface_declaration[^\n]*[/\\]sibling-merged\.ts:20-25\b/],
+    ["crlf boundary evidence", /export_statement[^\n]*[/\\]long-crlf-export\.ts:1-12\b/],
+    ["end of long first window", /export_statement[^\n]*[/\\]long-crlf-export\.ts:10-13\b/],
     ["crlf split threshold evidence", /export_statement[^\n]*[/\\]crlf-export\.ts:1-12\b/],
     ["end of first window", /export_statement[^\n]*[/\\]crlf-export\.ts:10-13\b/],
     ["crlf split threshold evidence", /export_statement[^\n]*[/\\]plain-crlf-export\.ts:1-12\b/],
@@ -320,6 +343,19 @@ it("proves persisted structural function syntax after source drift without admit
     expect(await search(query)).toMatch(expected);
     expect.soft(await search(query, "function")).toMatch(expected);
   }
+  for (const [file, query, expected] of [
+    ["named-export.ts", "named late export evidence", /export_statement "indexedLateExport" in .*[/\\]named-export\.ts:20-24\b/],
+    ["named-export-crlf.ts", "named late export evidence", /export_statement "indexedLateExport" in .*[/\\]named-export-crlf\.ts:20-24\b/],
+    ["named-merged.ts", "named late merged evidence", /interface_declaration[^\n]*[/\\]named-merged\.ts:20-25\b/],
+    ["named-merged-crlf.ts", "named late merged evidence", /interface_declaration[^\n]*[/\\]named-merged-crlf\.ts:20-25\b/],
+  ] as const) {
+    fs.unlinkSync(path.join(root, file));
+    expect.soft(await search(query, "function"), `deleted ${file}`).toMatch(expected);
+  }
+  expect(await search("named late export evidence")).toMatch(/export_statement "indexedLateExport" in .*[/\\]unknown-prefix\.ts:20-24\b/);
+  expect(await search("named late export evidence", "function")).not.toContain("unknown-prefix.ts");
+  fs.writeFileSync(path.join(root, "sibling-merged.ts"), source["sibling-merged.ts"].replace("indexWitness", "editedWitness"));
+  expect(await search("sibling authenticated export evidence", "function")).not.toContain("sibling-merged.ts");
   expect(await search("merged anonymous class control")).toMatch(/interface_declaration[^\n]*[/\\]merged-control\.ts:1-2\b/);
   expect(await search("merged anonymous class control", "function")).not.toContain("merged-control.ts");
   expect(await search("same line sibling evidence")).toMatch(/export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/);
@@ -359,6 +395,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     ...(!savedRoot && {
       "anonymous.ts": 'export default function () { return "anonymous function without an indexed symbol"; }\n',
       "anonymous-class.ts": 'export default class { field = "anonymous class without an indexed symbol"; }\n',
+      "multipart.ts": `export default function () { return "truncated provider evidence ${"x".repeat(4200)}"; }\n`,
       "decorated.py": '@trace\ndef decorated():\n    return "decorated Python function definition"\n',
       "decorated-class.py": '@trace\nclass DecoratedControl:\n    field = "decorated Python class"\n',
       "methods/python-class.py": 'class PythonControl:\n    def python_method_only(self):\n        return "indexed symbol, not a free function"\n',
@@ -381,7 +418,10 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   };
   const fixtureConfig = parseConfig({
     embeddingProvider: "custom",
-    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    customProvider: {
+      baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0,
+      ...(!savedRoot && { maxTokens: 512 }),
+    },
     include: ["**/*.ts", "**/*.py", "**/*.gd"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
     search: { minScore: 0, includeContext: true },
@@ -393,7 +433,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   const methodQuery = "python_method_only";
   const code = "return fixture namedExpression";
   const assignmentCode = "compare assignment shape";
-  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode, splitName] : [])];
+  const multipartQuery = "truncated provider evidence";
+  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode, splitName, multipartQuery] : [])];
   let acceptingIndexWrites = !savedRoot;
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
@@ -467,6 +508,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "export_statement:anonymous.ts",
           "export_statement:merged-reverse.ts",
           "export_statement:merged.ts",
+          "export_statement:multipart.ts",
           "export_statement:split-class.ts",
           "export_statement:split-class.ts",
           "export_statement:split-class.ts",
@@ -500,6 +542,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "export_statement:anonymous.ts",
           "export_statement:merged-reverse.ts",
           "export_statement:merged.ts",
+          "export_statement:multipart.ts",
           "interface_declaration:merged-interface.ts",
           "lexical_declaration:merged-lexical.ts",
         ] : []),
@@ -542,7 +585,11 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         const byExportName = name === "codebase_search" ? { query: splitName } : { code: splitName };
         const continuation = /export_statement "split" in .*[/\\]split\.ts:10-21\b/;
         expect(await retrieveText({}, byExportName), `${name}: indexed same-start continuation`).toMatch(continuation);
-        expect.soft(await retrieveText(functionFilter, byExportName), `${name}: proven same-start continuation`).toMatch(continuation);
+        const proved = await retrieveText(functionFilter, byExportName);
+        expect.soft(proved, `${name}: proven same-start continuation`).toMatch(continuation);
+        expect.soft(proved, `${name}: distinct expression within an eligible export`).toMatch(
+          /function "nestedExpression" in .*[/\\]split\.ts:10-10\b/,
+        );
         try {
           // Keep the colliding continuation and nested expression unchanged,
           // but remove the function header from the current source.
@@ -589,11 +636,21 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
 
         fs.unlinkSync(exported);
         fs.unlinkSync(ordinary);
-        expect.soft(await retrieve(functionFilter), `${name}: missing wrapper and direct declaration`).toEqual(withoutExported);
+        expect.soft(await retrieve(functionFilter), `${name}: deleted wrapper backed by complete embedding text`).toEqual(expectedFunctions);
       } finally {
         fs.writeFileSync(exported, files["exported.ts"]);
         fs.writeFileSync(exportedInterface, files["interface.ts"]);
         fs.writeFileSync(ordinary, files["ordinary.ts"]);
+      }
+      if (!savedRoot && name === "codebase_search") {
+        const multipart = path.join(root, "multipart.ts");
+        fs.unlinkSync(multipart);
+        try {
+          expect(await retrieveText({}, { query: multipartQuery })).toMatch(/export_statement[^\n]*[/\\]multipart\.ts:1-1\b/);
+          expect(await retrieveText(functionFilter, { query: multipartQuery })).not.toContain("multipart.ts");
+        } finally {
+          fs.writeFileSync(multipart, files["multipart.ts"]!);
+        }
       }
     }
 

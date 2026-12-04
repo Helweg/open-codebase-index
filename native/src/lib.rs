@@ -87,12 +87,21 @@ pub struct IndexedFunctionChunk {
     pub end_line: u32,
     pub hash: String,
     pub source: Option<String>,
+    pub embedding_text: Option<String>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionWitness {
+    pub id: String,
+    pub prefix: String,
+    pub start_line: u32,
+    pub end_line: u32,
 }
 
 #[napi(object)]
 pub struct IndexedFunctionSnapshot {
     pub rows: Vec<u32>,
-    pub matches_live_source: bool,
+    pub witnesses: Vec<IndexedFunctionWitness>,
 }
 
 #[napi]

@@ -109,6 +109,24 @@ impl<'a> VerifiedFragment<'a> {
         (self.chunk.end_line - self.chunk.start_line) as usize + 1
     }
 
+    fn from_indexed_text(chunk: &'a crate::IndexedFunctionChunk) -> Option<Self> {
+        let matches = |source: &str| crate::hasher::xxhash_content(source) == chunk.hash;
+        let source = if let Some(source) = chunk.source.as_deref() {
+            matches(source).then_some(source)?
+        } else {
+            let text = chunk.embedding_text.as_deref()?;
+            if matches(text) {
+                text
+            } else {
+                // The contextualized format has a header and a blank line.
+                // Neither a partial body nor a storage trailer can pass the hash.
+                let (_, body) = text.split_once("\n\n")?;
+                matches(body).then_some(body)?
+            }
+        };
+        Self::new(chunk, source)
+    }
+
     fn line_aligned(&self) -> bool {
         self.lines.len() == self.line_span()
     }
@@ -162,64 +180,128 @@ impl FunctionWrapper {
     }
 }
 
-fn parser_reemits_wrapper(
-    file_path: &str,
-    source: &str,
-    first: &VerifiedFragment<'_>,
-    expected: &[String],
-    merged: bool,
-) -> Result<bool> {
-    let (emitted, proof) = parse_function_wrapper_chunks(file_path, source, true)?;
-    let line_offset = first.chunk.start_line - 1;
-    Ok(proof.wrappers.iter().any(|wrapper| {
-        let rows = &emitted[wrapper.final_rows(&proof)];
-        (merged || wrapper.whole_input)
-            && rows.len() == expected.len()
-            && wrapper.has_opening_inside_row(first, line_offset)
-            && rows
-                .iter()
-                .zip(expected)
-                .all(|(chunk, key)| emitted_row_key(chunk, line_offset) == *key)
-    }))
+fn matches_parser_input(witnesses: &[crate::IndexedFunctionWitness], source_hash: &str) -> bool {
+    witnesses.iter().any(|witness| {
+        let identity = crate::hasher::xxhash_content(&format!("{}{source_hash}", witness.prefix));
+        witness.id.strip_prefix("sym_") == Some(identity.as_str())
+    })
 }
 
-fn restore_merged_source(
-    file_path: &str,
-    fragment: &VerifiedFragment<'_>,
-) -> Result<Option<String>> {
+struct WrapperReplay<'a, 'row> {
+    file_path: &'a str,
+    first: &'a VerifiedFragment<'row>,
+    merged: bool,
+    has_indexed_opening: bool,
+    witnesses: &'a [crate::IndexedFunctionWitness],
+}
+
+impl WrapperReplay<'_, '_> {
+    fn reemits(
+        &self,
+        source: &str,
+        expected: &[String],
+        line_offset: u32,
+        exact_input: bool,
+    ) -> Result<bool> {
+        let (emitted, proof) = parse_function_wrapper_chunks(self.file_path, source, true)?;
+        Ok(proof.wrappers.iter().any(|wrapper| {
+            let rows = &emitted[wrapper.final_rows(&proof)];
+            (exact_input
+                || ((self.merged || wrapper.whole_input)
+                    && wrapper.has_opening_inside_row(self.first, line_offset)))
+                && rows.len() == expected.len()
+                && rows
+                    .iter()
+                    .zip(expected)
+                    .all(|(chunk, key)| emitted_row_key(chunk, line_offset) == *key)
+        }))
+    }
+
+    fn proves(&self, source: &str, expected: &[String]) -> Result<bool> {
+        let line_offset = self.first.chunk.start_line - 1;
+        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false)? {
+            return Ok(true);
+        }
+        if self.witnesses.is_empty() {
+            return Ok(false);
+        }
+        let last_line = line_offset + source.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        if !self
+            .witnesses
+            .iter()
+            .any(|w| w.start_line >= self.first.chunk.start_line && w.end_line <= last_line)
+        {
+            return Ok(false);
+        }
+        // Retained rows omit leading blank lines and the final delimiter.
+        // Hypothesize only those bytes; a same-snapshot symbol must bind the
+        // entire candidate before it can override ambiguous opening geometry.
+        for separator in ["\n", "\r\n"] {
+            let mut input =
+                String::with_capacity((line_offset as usize + 1) * separator.len() + source.len());
+            for _ in 0..line_offset {
+                input.push_str(separator);
+            }
+            input.push_str(source);
+            for suffix in ["", separator] {
+                input.push_str(suffix);
+                if matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(&input))
+                    && self.reemits(&input, expected, 0, true)?
+                {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+}
+
+fn prove_merged_source(replay: &WrapperReplay<'_, '_>, expected: &[String]) -> Result<bool> {
+    let fragment = replay.first;
     // Locate synthetic separators between parser-emitted constituents, not
     // blank lines inside declarations.
-    let (pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
+    let (pieces, _) = parse_function_wrapper_chunks(replay.file_path, fragment.source, true)?;
     let boundaries = pieces.len().saturating_sub(1);
     if boundaries == 0 {
-        return Ok(None);
+        return Ok(false);
     }
     let surplus = fragment.lines.len() - fragment.line_span();
     // Only replay geometries that establish a consistent source layout.
-    let separator = if surplus == boundaries {
-        '\n'
+    let separators: &[&str] = if surplus == boundaries {
+        &["\n", "\r\n"]
     } else if surplus == 2 * boundaries {
-        ' '
+        &[" "]
     } else {
-        return Ok(None);
+        return Ok(false);
     };
-    let mut stored = fragment.source;
-    let mut restored = String::new();
+    for &separator in separators {
+        let Some(restored) = restore_merged_source(fragment.source, &pieces, separator) else {
+            return Ok(false);
+        };
+        if replay.proves(&restored, expected)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn restore_merged_source(
+    mut stored: &str,
+    pieces: &[CodeChunk],
+    separator: &str,
+) -> Option<String> {
+    let mut restored = String::with_capacity(stored.len());
     for (i, piece) in pieces.iter().enumerate() {
         if i > 0 {
-            let Some(remainder) = stored.strip_prefix("\n\n") else {
-                return Ok(None);
-            };
+            let remainder = stored.strip_prefix("\n\n")?;
             stored = remainder;
-            restored.push(separator);
+            restored.push_str(separator);
         }
-        let Some(remainder) = stored.strip_prefix(&piece.content) else {
-            return Ok(None);
-        };
+        let remainder = stored.strip_prefix(&piece.content)?;
         stored = remainder;
         restored.push_str(&piece.content);
     }
-    Ok(stored.is_empty().then_some(restored))
+    stored.is_empty().then_some(restored)
 }
 
 pub(crate) fn indexed_function_wrapper_chunk_keys(
@@ -231,6 +313,13 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
     let live = source
         .map(|source| parse_function_wrapper_chunks(file_path, source, false))
         .transpose()?;
+    let live_hash = source
+        .filter(|_| {
+            snapshots
+                .iter()
+                .any(|snapshot| !snapshot.witnesses.is_empty())
+        })
+        .map(crate::hasher::xxhash_content);
     let mut keys = HashSet::new();
     for snapshot in snapshots {
         let rows: Vec<_> = snapshot
@@ -242,7 +331,10 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
             file_path,
             &rows,
             live.as_ref(),
-            snapshot.matches_live_source,
+            live_hash
+                .as_deref()
+                .is_some_and(|hash| matches_parser_input(&snapshot.witnesses, hash)),
+            &snapshot.witnesses,
             &mut keys,
         )?;
     }
@@ -254,17 +346,12 @@ fn prove_indexed_snapshot(
     chunks: &[&crate::IndexedFunctionChunk],
     live: Option<&(Vec<CodeChunk>, FunctionProvenance)>,
     matches_live_source: bool,
+    witnesses: &[crate::IndexedFunctionWitness],
     keys: &mut HashSet<String>,
 ) -> Result<()> {
     let fragments: Vec<_> = chunks
         .iter()
-        .filter_map(|chunk| {
-            let source = chunk.source.as_deref()?;
-            if crate::hasher::xxhash_content(source) != chunk.hash {
-                return None;
-            }
-            VerifiedFragment::new(chunk, source)
-        })
+        .filter_map(|chunk| VerifiedFragment::from_indexed_text(chunk))
         .collect();
     if let Some((emitted, proof)) = live {
         prove_live_function_rows(
@@ -295,8 +382,9 @@ fn prove_indexed_snapshot(
         let first_key = chunk.key();
         let siblings = by_end.get(&chunk.start_line).map_or(&[][..], Vec::as_slice);
         let already_proven = keys.contains(&first_key);
+        let has_indexed_opening = first.has_indexed_opening(siblings);
         if (already_proven && first.lines.len() != SPLIT_WINDOW_LINES)
-            || !first.has_indexed_opening(siblings)
+            || (!has_indexed_opening && witnesses.is_empty())
         {
             continue;
         }
@@ -304,16 +392,15 @@ fn prove_indexed_snapshot(
             if already_proven {
                 continue;
             }
-            if let Some(restored) = restore_merged_source(file_path, first)? {
-                if parser_reemits_wrapper(
-                    file_path,
-                    &restored,
-                    first,
-                    std::slice::from_ref(&first_key),
-                    true,
-                )? {
-                    keys.insert(first_key);
-                }
+            let replay = WrapperReplay {
+                file_path,
+                first,
+                merged: true,
+                has_indexed_opening,
+                witnesses,
+            };
+            if prove_merged_source(&replay, std::slice::from_ref(&first_key))? {
+                keys.insert(first_key);
             }
             continue;
         }
@@ -323,15 +410,14 @@ fn prove_indexed_snapshot(
         ) {
             continue;
         }
-        if !already_proven
-            && parser_reemits_wrapper(
-                file_path,
-                first.source,
-                first,
-                std::slice::from_ref(&first_key),
-                false,
-            )?
-        {
+        let replay = WrapperReplay {
+            file_path,
+            first,
+            merged: false,
+            has_indexed_opening,
+            witnesses,
+        };
+        if !already_proven && replay.proves(first.source, std::slice::from_ref(&first_key))? {
             keys.insert(first_key);
             continue;
         }
@@ -381,15 +467,9 @@ fn prove_indexed_snapshot(
         // CR bytes, and accept only an exact re-emission of all indexed rows.
         let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
             && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
-        if parser_reemits_wrapper(file_path, &source, first, &expected, false)?
-            || (crlf_crosses_threshold
-                && parser_reemits_wrapper(
-                    file_path,
-                    &source.replace('\n', "\r\n"),
-                    first,
-                    &expected,
-                    false,
-                )?)
+        if replay.proves(&source, &expected)?
+            || ((!witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n"))
+                && replay.proves(&source.replace('\n', "\r\n"), &expected)?)
         {
             keys.extend(expected);
         }

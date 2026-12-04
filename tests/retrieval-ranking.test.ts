@@ -20,6 +20,7 @@ import {
 } from "../src/indexer/index.js";
 import { parseConfig } from "../src/config/schema.js";
 import { analyzeQueryIntent } from "../src/indexer/intent-aware-ranking.js";
+import { rankHybridFunctionResults } from "../src/indexer/search-ranking.js";
 import { OperationCancelledError } from "../src/utils/operation-control.js";
 
 type Candidate = { id: string; score: number; metadata: ChunkMetadata };
@@ -90,6 +91,27 @@ describe("retrieval ranking", () => {
     ];
     const ranked = rankSemanticOnlyResults("page marker", candidates, { rerankTopN: 10, limit: 10 });
     expect(ranked.map((candidate) => candidate.id)).toEqual(expectedIds);
+  });
+
+  it("keeps distinct expressions in filtered hybrid evidence without moving existing rank and diversity slots", () => {
+    const candidates: Candidate[] = [
+      { id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer" }) },
+      { id: "inner", score: 0.9, metadata: meta({ chunkType: "function", name: "inner", startLine: 3, endLine: 3 }) },
+      { id: "duplicate", score: 0.8, metadata: meta({ chunkType: "function", name: "outer" }) },
+      { id: "later", score: 0.7, metadata: meta({
+        chunkType: "function_declaration", name: "later", startLine: 20, endLine: 21, hash: "later",
+      }) },
+      { id: "other", score: 0.6, metadata: meta({
+        chunkType: "function_declaration", name: "other", filePath: "/repo/src/other.ts",
+      }) },
+    ];
+    const options = { fusionStrategy: "weighted", hybridWeight: 0, rrfK: 60, rerankTopN: 1, limit: 5 } as const;
+    const keyword: Candidate[] = [];
+    const query = "examples for comparable code";
+    expect(rankHybridResults(query, candidates, keyword, options).map(({ id }) => id))
+      .toEqual(["export", "other", "later"]);
+    expect(rankHybridFunctionResults(query, candidates, keyword, options).map(({ id }) => id))
+      .toEqual(["export", "other", "later", "inner"]);
   });
 
   it("fuses hybrid results using RRF rank ordering", () => {
