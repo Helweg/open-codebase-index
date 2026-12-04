@@ -119,14 +119,14 @@ export class FunctionWrapperFilter {
     if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
 
     const sourcePath = this.resolveSourcePath(storedPath);
-    let absent = false;
+    let mayUseEmbedding = true;
     const source = await readRegularSource(sourcePath).catch((error: unknown) => {
-      absent = error instanceof Error && "code" in error && error.code === "ENOENT";
+      mayUseEmbedding = error instanceof Error && "code" in error && error.code === "ENOENT";
       return undefined;
     });
-    // Embedding bodies are a fallback for deleted files, not live edits or
-    // non-regular file replacements. The parser verifies any extracted bytes.
-    const texts = absent && chunks.some((chunk) => chunk.source === undefined)
+    // A changed regular file cannot veto a complete indexed body. Do not
+    // treat a non-regular or inaccessible replacement as a deleted file.
+    const texts = mayUseEmbedding && chunks.some((chunk) => chunk.source === undefined)
       ? this.database.getEmbeddingTextsForFile(storedPath)
       : undefined;
     if (source === undefined && !texts && !chunks.some((chunk) => chunk.source !== undefined)) {

@@ -485,15 +485,20 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
 }
 
 function areDuplicateFunctionEvidence(a: RankedCandidate, b: RankedCandidate): boolean {
+  if (a.id === b.id) return true;
   const distinctNamedExpression = (expression: ChunkMetadata, container: ChunkMetadata) =>
-    expression.chunkType === "function" && !!expression.name
-    && expression.name !== container.name && isWeakContainer(container);
+    expression.chunkType === "function" && !!expression.name && isWeakContainer(container)
+    // Keep the legacy same-span alias rule. Across ranges, the expression's
+    // own indexed row is separate evidence even when its self-binding shadows
+    // the enclosing declaration's name.
+    && (expression.startLine !== container.startLine || expression.endLine !== container.endLine
+      || expression.name !== container.name);
   return areDuplicateFileEvidence(a, b)
     && !distinctNamedExpression(a.metadata, b.metadata)
     && !distinctNamedExpression(b.metadata, a.metadata);
 }
 
-type DisplacedEvidence = Array<{ slotId: string; candidate: RankedCandidate }>;
+type DisplacedEvidence = Array<{ slotId: string; candidate: RankedCandidate; rank: number }>;
 
 function deduplicateEvidence(
   entries: ScoredCandidate[],
@@ -502,7 +507,8 @@ function deduplicateEvidence(
 ): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
-  for (const entry of entries) {
+  for (let index = 0; index < entries.length; index += 1) {
+    const entry = entries[index];
     const filePath = normalizePath(entry.candidate.metadata.filePath);
     const existing = byFile.get(filePath);
     const duplicate = existing?.find((other) => areDuplicateFileEvidence(other.candidate, entry.candidate));
@@ -511,7 +517,7 @@ function deduplicateEvidence(
       const original = duplicate.candidate;
       if (displaced && (!eligible || eligible.has(candidate.id))
         && ((eligible && !eligible.has(original.id)) || !areDuplicateFunctionEvidence(original, candidate))) {
-        displaced.push({ slotId: original.id, candidate });
+        displaced.push({ slotId: original.id, candidate, rank: index + 1 });
       }
       continue;
     }
@@ -526,6 +532,7 @@ function projectEligibleEvidence(
   entries: ScoredCandidate[],
   displaced: DisplacedEvidence,
   eligible?: ReadonlySet<string>,
+  displacedRanks?: Map<string, number>,
 ): RankedCandidate[] {
   const results: RankedCandidate[] = [];
   if (displaced.length === 0) {
@@ -544,7 +551,7 @@ function projectEligibleEvidence(
     if (existing) existing.push(candidate);
     else byFile.set(path, [candidate]);
   }
-  for (const { slotId, candidate } of displaced) {
+  for (const { slotId, candidate, rank } of displaced) {
     const path = normalizePath(candidate.metadata.filePath);
     const existing = byFile.get(path);
     // Compare with surviving evidence, not the broad container collision
@@ -552,6 +559,7 @@ function projectEligibleEvidence(
     if (existing?.some((other) => areDuplicateFunctionEvidence(other, candidate))) continue;
     if (existing) existing.push(candidate);
     else byFile.set(path, [candidate]);
+    displacedRanks?.set(candidate.id, rank);
     if (!eligible || eligible.has(slotId) || replacements.has(slotId)) overflow.push(candidate);
     else replacements.set(slotId, candidate);
   }
@@ -617,9 +625,13 @@ export function rankFunctionEvidenceCandidates(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  prioritizeSourcePaths: boolean,
+  options: { prioritizeSourcePaths: boolean; displacedRanks?: Map<string, number> },
 ): RankedCandidate[] {
-  return rankCandidates(query, candidates, rerankTopN, { prioritizeSourcePaths }, true);
+  const { prioritizeSourcePaths, displacedRanks } = options;
+  return rankCandidates(query, candidates, rerankTopN, {
+    prioritizeSourcePaths,
+    diversifyByFile: displacedRanks ? false : undefined,
+  }, true, displacedRanks);
 }
 
 function rankCandidates(
@@ -628,6 +640,7 @@ function rankCandidates(
   rerankTopN: number,
   options: IntentRankingOptions | undefined,
   allEligible: boolean,
+  displacedRanks?: Map<string, number>,
 ): RankedCandidate[] {
   const eligible = options?.eligibleIds;
   if (rerankTopN <= 0 || candidates.length <= 1) {
@@ -658,7 +671,7 @@ function rankCandidates(
   const displaced: DisplacedEvidence | undefined = eligible || allEligible ? [] : undefined;
   const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, displaced);
   const results = (entries: ScoredCandidate[]): RankedCandidate[] =>
-    displaced ? projectEligibleEvidence(entries, displaced, eligible) : entries.map(({ candidate }) => candidate);
+    displaced ? projectEligibleEvidence(entries, displaced, eligible, displacedRanks) : entries.map(({ candidate }) => candidate);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");

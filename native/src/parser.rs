@@ -254,33 +254,65 @@ impl WrapperReplay<'_, '_> {
         }
         Ok(false)
     }
+
+    fn proves_windows(&self, source: &str, expected: &[String]) -> Result<bool> {
+        if self.proves(source, expected)? {
+            return Ok(true);
+        }
+        // The splitter removes CRLF. Expanding LF separators restores the
+        // original size threshold or preserves a literal CR before CRLF.
+        // Accept only if the parser re-emits every expected row exactly.
+        let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
+            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
+        if !self.witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n") {
+            return self.proves(&source.replace('\n', "\r\n"), expected);
+        }
+        Ok(false)
+    }
 }
 
-fn prove_merged_source(replay: &WrapperReplay<'_, '_>, expected: &[String]) -> Result<bool> {
-    let fragment = replay.first;
+fn merged_layout(
+    file_path: &str,
+    fragment: &VerifiedFragment<'_>,
+) -> Result<Option<(Vec<CodeChunk>, bool)>> {
     // Locate synthetic separators between parser-emitted constituents, not
     // blank lines inside declarations.
-    let (pieces, _) = parse_function_wrapper_chunks(replay.file_path, fragment.source, true)?;
+    let (pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
     let boundaries = pieces.len().saturating_sub(1);
     if boundaries == 0 {
-        return Ok(false);
+        return Ok(None);
     }
     let surplus = fragment.lines.len() - fragment.line_span();
     // Only replay geometries that establish a consistent source layout.
-    let separators: &[&str] = if surplus == boundaries {
-        &["\n", "\r\n"]
+    if surplus == boundaries {
+        Ok(Some((pieces, false)))
     } else if surplus == 2 * boundaries {
-        &[" "]
+        Ok(Some((pieces, true)))
     } else {
+        Ok(None)
+    }
+}
+
+fn prove_merged_source(
+    replay: &WrapperReplay<'_, '_>,
+    expected: &[String],
+    complete_rows: Option<&[VerifiedFragment<'_>]>,
+) -> Result<bool> {
+    let Some((pieces, inline)) = merged_layout(replay.file_path, replay.first)? else {
         return Ok(false);
     };
+    let separators: &[&str] = if inline { &[" "] } else { &["\n", "\r\n"] };
     for &separator in separators {
-        let Some(restored) = restore_merged_source(fragment.source, &pieces, separator) else {
+        let mut restored = String::with_capacity(replay.first.source.len());
+        if !restore_merged_source(replay.first.source, &pieces, separator, &mut restored) {
             return Ok(false);
-        };
+        }
         if replay.proves(&restored, expected)? {
             return Ok(true);
         }
+    }
+    if let Some(rows) = complete_rows {
+        return prove_merged_with_sibling(replay, expected, rows, (pieces, inline));
     }
     Ok(false)
 }
@@ -289,19 +321,108 @@ fn restore_merged_source(
     mut stored: &str,
     pieces: &[CodeChunk],
     separator: &str,
-) -> Option<String> {
-    let mut restored = String::with_capacity(stored.len());
+    restored: &mut String,
+) -> bool {
     for (i, piece) in pieces.iter().enumerate() {
         if i > 0 {
-            let remainder = stored.strip_prefix("\n\n")?;
+            let Some(remainder) = stored.strip_prefix("\n\n") else {
+                return false;
+            };
             stored = remainder;
             restored.push_str(separator);
         }
-        let remainder = stored.strip_prefix(&piece.content)?;
+        let Some(remainder) = stored.strip_prefix(&piece.content) else {
+            return false;
+        };
         stored = remainder;
         restored.push_str(&piece.content);
     }
-    stored.is_empty().then_some(restored)
+    stored.is_empty()
+}
+
+fn prove_merged_with_sibling(
+    replay: &WrapperReplay<'_, '_>,
+    expected: &[String],
+    rows: &[VerifiedFragment<'_>],
+    first_layout: (Vec<CodeChunk>, bool),
+) -> Result<bool> {
+    let first = replay.first;
+    let witnesses: Vec<_> = replay
+        .witnesses
+        .iter()
+        .filter(|w| {
+            rows.iter().any(|row| {
+                !std::ptr::eq(row, first)
+                    && row.chunk.start_line <= w.start_line
+                    && row.chunk.end_line >= w.end_line
+            })
+        })
+        .collect();
+    if witnesses.is_empty() {
+        return Ok(false);
+    }
+    let mut ordered: Vec<_> = rows.iter().collect();
+    ordered.sort_unstable_by_key(|row| row.chunk.start_line);
+    // Overlapping rows, including alternative snapshots or split windows,
+    // cannot be concatenated by line bounds. They need their own replay.
+    if ordered
+        .windows(2)
+        .any(|pair| pair[0].chunk.end_line >= pair[1].chunk.start_line)
+    {
+        return Ok(false);
+    }
+    let mut layouts = Vec::with_capacity(ordered.len());
+    let mut first_layout = Some(first_layout);
+    for row in &ordered {
+        let layout = if std::ptr::eq(*row, first) {
+            first_layout.take()
+        } else if !row.line_aligned() {
+            let Some(layout) = merged_layout(replay.file_path, row)? else {
+                return Ok(false);
+            };
+            Some(layout)
+        } else {
+            None
+        };
+        layouts.push(layout);
+    }
+    // Only hypothesize blank lines between non-overlapping rows and the
+    // optional final delimiter. Neither row geometry nor syntax alone can
+    // authorize those bytes: a separate indexed declaration must bind them.
+    for eol in ["\n", "\r\n"] {
+        let mut input = String::new();
+        let mut previous_end = 1;
+        for (row, layout) in ordered.iter().zip(&layouts) {
+            for _ in previous_end..row.chunk.start_line {
+                input.push_str(eol);
+            }
+            if let Some((pieces, inline)) = layout {
+                if !restore_merged_source(
+                    row.source,
+                    pieces,
+                    if *inline { " " } else { eol },
+                    &mut input,
+                ) {
+                    return Ok(false);
+                }
+            } else {
+                input.push_str(row.source);
+            }
+            previous_end = row.chunk.end_line;
+        }
+        for suffix in ["", eol] {
+            input.push_str(suffix);
+            let hash = crate::hasher::xxhash_content(&input);
+            if witnesses
+                .iter()
+                .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
+                && replay.reemits(&input, expected, 0, true)?
+            {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 pub(crate) fn indexed_function_wrapper_chunk_keys(
@@ -399,7 +520,8 @@ fn prove_indexed_snapshot(
                 has_indexed_opening,
                 witnesses,
             };
-            if prove_merged_source(&replay, std::slice::from_ref(&first_key))? {
+            let complete_rows = (fragments.len() == chunks.len()).then_some(fragments.as_slice());
+            if prove_merged_source(&replay, std::slice::from_ref(&first_key), complete_rows)? {
                 keys.insert(first_key);
             }
             continue;
@@ -417,7 +539,9 @@ fn prove_indexed_snapshot(
             has_indexed_opening,
             witnesses,
         };
-        if !already_proven && replay.proves(first.source, std::slice::from_ref(&first_key))? {
+        if !already_proven
+            && replay.proves_windows(first.source, std::slice::from_ref(&first_key))?
+        {
             keys.insert(first_key);
             continue;
         }
@@ -462,15 +586,7 @@ fn prove_indexed_snapshot(
             }
             expected.push(next.chunk.key());
         }
-        // The splitter removes CRLF, but the decision to split used the
-        // original byte count. Expand only LF separators, preserving literal
-        // CR bytes, and accept only an exact re-emission of all indexed rows.
-        let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
-            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
-        if replay.proves(&source, &expected)?
-            || ((!witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n"))
-                && replay.proves(&source.replace('\n', "\r\n"), &expected)?)
-        {
+        if replay.proves_windows(&source, &expected)? {
             keys.extend(expected);
         }
     }

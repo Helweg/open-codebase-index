@@ -231,6 +231,9 @@ it("proves persisted structural function syntax after source drift without admit
   longCrlfLines[1] = `  console.log("crlf boundary evidence ${"x".repeat(2150)}");`;
   longCrlfLines[10] = "  /* literal CR at a CRLF line boundary\r";
   longCrlfLines[11] = "  */ // end of long first window";
+  const singleCrlfLines = longCrlfLines.slice(0, 12);
+  singleCrlfLines[1] = `  console.log("single crlf boundary evidence ${"x".repeat(2150)}");`;
+  singleCrlfLines[11] = "  */ }";
   const lateNamed = `${"\n".repeat(19)}export function indexedLateExport() {\n`
     + '  const value = "named late export evidence";\n  console.log(value);\n  return value;\n}\n';
   const lateInterface = `${"\n".repeat(19)}interface LeadingFixture { description: string; handler: () => void; }\n`;
@@ -256,11 +259,15 @@ it("proves persisted structural function syntax after source drift without admit
     "sibling-merged.ts": lateInterface + 'export default function () {\n'
       + '  const value = "sibling authenticated export evidence";\n  console.log(value);\n  return value;\n}\n'
       + '\nfunction indexWitness() { return "separate declaration in the same parser input"; }\n',
+    "unprovable-sibling.ts": `0;${lateInterface}` + 'export default function () {\n'
+      + '  const value = "unprovable sibling evidence";\n  console.log(value);\n  return value;\n}\n'
+      + '\nfunction indexWitness() { return "separate declaration in the same parser input"; }\n',
     "merged-control.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
       + 'export default class { field = "merged anonymous class control"; }\n',
     "crlf-export.ts": `${thresholdLines.join("\r\n")}\r\n`,
     "plain-crlf-export.ts": `${thresholdLines.join("\r\n").replace("literal\rCR", "literal CR")}\r\n`,
     "long-crlf-export.ts": `${longCrlfLines.join("\r\n")}\r\n`,
+    "single-crlf-export.ts": `${singleCrlfLines.join("\r\n")}\r\n`,
     "siblings.ts": `export interface Shared {\n${Array.from({ length: 10 }, (_, i) =>
       `  value${i}: string;`,
     ).join("\n")}\n} export function Shared() {\n  const value = "same line sibling evidence";\n  console.log(value);\n  return value;\n}\n`,
@@ -294,7 +301,7 @@ it("proves persisted structural function syntax after source drift without admit
   fs.unlinkSync(path.join(root, "detached-template.ts"));
   for (const file of [
     "tall-export.ts", "merged-export.ts", "late-merged-export.ts", "merged-control.ts", "crlf-export.ts", "plain-crlf-export.ts",
-    "long-crlf-export.ts", "unknown-prefix.ts",
+    "long-crlf-export.ts", "single-crlf-export.ts", "unknown-prefix.ts",
   ]) {
     fs.unlinkSync(path.join(root, file));
   }
@@ -335,6 +342,7 @@ it("proves persisted structural function syntax after source drift without admit
     ["sibling authenticated export evidence", /interface_declaration[^\n]*[/\\]sibling-merged\.ts:20-25\b/],
     ["crlf boundary evidence", /export_statement[^\n]*[/\\]long-crlf-export\.ts:1-12\b/],
     ["end of long first window", /export_statement[^\n]*[/\\]long-crlf-export\.ts:10-13\b/],
+    ["single crlf boundary evidence", /export_statement[^\n]*[/\\]single-crlf-export\.ts:1-12\b/],
     ["crlf split threshold evidence", /export_statement[^\n]*[/\\]crlf-export\.ts:1-12\b/],
     ["end of first window", /export_statement[^\n]*[/\\]crlf-export\.ts:10-13\b/],
     ["crlf split threshold evidence", /export_statement[^\n]*[/\\]plain-crlf-export\.ts:1-12\b/],
@@ -354,8 +362,13 @@ it("proves persisted structural function syntax after source drift without admit
   }
   expect(await search("named late export evidence")).toMatch(/export_statement "indexedLateExport" in .*[/\\]unknown-prefix\.ts:20-24\b/);
   expect(await search("named late export evidence", "function")).not.toContain("unknown-prefix.ts");
-  fs.writeFileSync(path.join(root, "sibling-merged.ts"), source["sibling-merged.ts"].replace("indexWitness", "editedWitness"));
-  expect(await search("sibling authenticated export evidence", "function")).not.toContain("sibling-merged.ts");
+  fs.unlinkSync(path.join(root, "sibling-merged.ts"));
+  expect.soft(await search("sibling authenticated export evidence", "function")).toMatch(
+    /interface_declaration[^\n]*[/\\]sibling-merged\.ts:20-25\b/,
+  );
+  fs.unlinkSync(path.join(root, "unprovable-sibling.ts"));
+  expect(await search("unprovable sibling evidence")).toMatch(/interface_declaration[^\n]*[/\\]unprovable-sibling\.ts:20-25\b/);
+  expect(await search("unprovable sibling evidence", "function")).not.toContain("unprovable-sibling.ts");
   expect(await search("merged anonymous class control")).toMatch(/interface_declaration[^\n]*[/\\]merged-control\.ts:1-2\b/);
   expect(await search("merged anonymous class control", "function")).not.toContain("merged-control.ts");
   expect(await search("same line sibling evidence")).toMatch(/export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/);
@@ -606,9 +619,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         const mergedInterface = path.join(root, "merged-interface.ts");
         try {
           fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!.replace("LeadingControl", "EditedControl"));
-          expect.soft(await retrieve(functionFilter), `${name}: stale merged bytes`).toEqual(
-            expectedFunctions.filter((hit) => hit !== "interface_declaration:merged-interface.ts"),
-          );
+          expect.soft(await retrieve(functionFilter), `${name}: retained merged bytes`).toEqual(expectedFunctions);
         } finally {
           fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!);
         }
@@ -616,9 +627,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         const mergedFree = path.join(root, "merged-free.py");
         try {
           fs.writeFileSync(mergedFree, files["merged-free.py"]!.replace("LeadingFreeControl", "EditedFreeControl"));
-          expect.soft(await retrieve(functionFilter), `${name}: stale undecorated Python merge`).toEqual(
-            expectedFunctions.filter((hit) => hit !== "class_definition:merged-free.py"),
-          );
+          expect.soft(await retrieve(functionFilter), `${name}: retained undecorated Python merge`).toEqual(expectedFunctions);
         } finally {
           fs.writeFileSync(mergedFree, files["merged-free.py"]!);
         }
@@ -627,12 +636,12 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       const exported = path.join(root, "exported.ts");
       const exportedInterface = path.join(root, "interface.ts");
       const ordinary = path.join(root, "ordinary.ts");
-      const withoutExported = expectedFunctions.filter((hit) => hit !== "export_statement:exported.ts");
       try {
-        // Same line and kind, different bytes. Neither replacement is indexed.
+        // The stale regular file does not veto verified indexed bytes, but a
+        // live function cannot make an indexed interface eligible.
         fs.writeFileSync(exported, files["exported.ts"].replace("standalone", "replacement"));
         fs.writeFileSync(exportedInterface, files["exported.ts"]);
-        expect.soft(await retrieve(functionFilter), `${name}: stale wrappers`).toEqual(withoutExported);
+        expect.soft(await retrieve(functionFilter), `${name}: stale wrappers`).toEqual(expectedFunctions);
 
         fs.unlinkSync(exported);
         fs.unlinkSync(ordinary);
@@ -644,10 +653,15 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       }
       if (!savedRoot && name === "codebase_search") {
         const multipart = path.join(root, "multipart.ts");
-        fs.unlinkSync(multipart);
-        try {
+        const partialBodyControl = async () => {
           expect(await retrieveText({}, { query: multipartQuery })).toMatch(/export_statement[^\n]*[/\\]multipart\.ts:1-1\b/);
           expect(await retrieveText(functionFilter, { query: multipartQuery })).not.toContain("multipart.ts");
+        };
+        try {
+          fs.writeFileSync(multipart, "export default class Replacement {}\n");
+          await partialBodyControl();
+          fs.unlinkSync(multipart);
+          await partialBodyControl();
         } finally {
           fs.writeFileSync(multipart, files["multipart.ts"]!);
         }
@@ -664,6 +678,56 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         { name: "codebase_search", directUnavailable: true, wrapperPresent: false },
         { name: "find_similar", directUnavailable: true, wrapperPresent: false },
       ]);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("keeps a separately bound same-name expression when its export ranks first in both retrieval tools", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-binding-")));
+  const fixtureConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0.6, includeContext: false },
+  });
+  fs.writeFileSync(path.join(root, "bindings.ts"), [
+    "export function shared() {",
+    '  const run = function shared() { return "private binding body"; };',
+    "  return run();",
+    "}",
+    "",
+  ].join("\n"));
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map((text) => ({
+      embedding: text.includes("private binding body") && !text.includes("export function")
+        ? [0.8, 0.6, 0, 0]
+        : [1, 0, 0, 0],
+    })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, fixtureConfig, host);
+    await getIndexerForProject(root, host).index();
+    client = new Client({ name: "function-binding-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    for (const [name, input] of [
+      ["codebase_search", { query: "compare independent behavior" }],
+      ["find_similar", { code: "compare independent behavior" }],
+    ] as const) {
+      const retrieve = async (chunkType?: "function") => {
+        const result = await client!.callTool({ name, arguments: { ...input, chunkType, limit: 10 } });
+        const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(result.isError, text).not.toBe(true);
+        return [...text.matchAll(/^\[\d+\] (\w+) "shared" in .*[/\\]bindings\.ts:(\d+-\d+)\b/gm)]
+          .map(([, kind, span]) => `${kind}:${span}`);
+      };
+      expect(await retrieve(), name).toEqual(["export_statement:1-4"]);
+      expect(await retrieve("function"), name).toEqual(["export_statement:1-4", "function:2-2"]);
     }
   } finally {
     fetch.mockRestore();

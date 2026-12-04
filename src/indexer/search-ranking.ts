@@ -322,23 +322,24 @@ function rankHybrid(
     : fuseResultsWeighted(semanticResults, keywordResults, options.hybridWeight, fusionLimit);
   const rerankPoolLimit = Math.max(overfetchLimit, options.rerankTopN * 3, options.limit * 6);
   if (preserveLaneCoverage) {
-    const semanticLane = rerankResults(query, semanticResults, options.rerankTopN, {
-      prioritizeSourcePaths,
-      diversifyByFile: false,
-    });
-    const keywordLane = rerankResults(query, keywordResults, options.rerankTopN, {
-      prioritizeSourcePaths,
-      diversifyByFile: false,
-    });
-    const semanticRank = new Map(semanticLane.map((candidate, index) => [candidate.id, index + 1]));
-    const keywordRank = new Map(keywordLane.map((candidate, index) => [candidate.id, index + 1]));
+    const laneRanks = (lane: RankedCandidate[]): Map<string, number> => {
+      const displacedRanks = functionEvidence ? new Map<string, number>() : undefined;
+      const rankedLane = displacedRanks
+        ? rankFunctionEvidenceCandidates(query, lane, options.rerankTopN, { prioritizeSourcePaths, displacedRanks })
+        : rerankResults(query, lane, options.rerankTopN, { prioritizeSourcePaths, diversifyByFile: false });
+      // Displaced functions retain their pre-dedup lane rank without shifting
+      // the existing evidence slots or assigning credit to true duplicates.
+      return new Map(rankedLane.map(({ id }, index) => [id, displacedRanks?.get(id) ?? index + 1]));
+    };
+    const semanticRank = laneRanks(semanticResults);
+    const keywordRank = laneRanks(keywordResults);
     applyRrfLaneCoverage(fused, semanticRank, keywordRank, options.rrfK);
   }
   // Retrieval has already bounded both lanes. Keep their union when changing
   // admission order so displaced lexical evidence remains available to callers.
   const pool = preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit);
   const ranked = functionEvidence
-    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, prioritizeSourcePaths)
+    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, { prioritizeSourcePaths })
     : rerankResults(query, pool, options.rerankTopN, { prioritizeSourcePaths });
 
   if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {

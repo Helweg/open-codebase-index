@@ -96,7 +96,7 @@ describe("retrieval ranking", () => {
   it("keeps distinct expressions in filtered hybrid evidence without moving existing rank and diversity slots", () => {
     const candidates: Candidate[] = [
       { id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer" }) },
-      { id: "inner", score: 0.9, metadata: meta({ chunkType: "function", name: "inner", startLine: 3, endLine: 3 }) },
+      { id: "inner", score: 0.9, metadata: meta({ chunkType: "function", name: "outer", startLine: 3, endLine: 3 }) },
       { id: "duplicate", score: 0.8, metadata: meta({ chunkType: "function", name: "outer" }) },
       { id: "later", score: 0.7, metadata: meta({
         chunkType: "function_declaration", name: "later", startLine: 20, endLine: 21, hash: "later",
@@ -112,6 +112,28 @@ describe("retrieval ranking", () => {
       .toEqual(["export", "other", "later"]);
     expect(rankHybridFunctionResults(query, candidates, keyword, options).map(({ id }) => id))
       .toEqual(["export", "other", "later", "inner"]);
+  });
+
+  it("keeps an independently eligible function's conceptual RRF lane credit above the search cutoff", () => {
+    const exported: Candidate = {
+      id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer", hash: "wrapper" }),
+    };
+    const inner: Candidate = {
+      id: "inner", score: 0.9,
+      metadata: meta({ chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "expression" }),
+    };
+    const keyword: Candidate = {
+      id: "keyword", score: 1, metadata: meta({ chunkType: "function_declaration", filePath: "/repo/src/other.ts" }),
+    };
+    const options = { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 1, limit: 5, hybridWeight: 0.4 } as const;
+    const query = "prevent concurrent processes from changing shared state";
+    const minScore = 0.6;
+    const unfiltered = rankHybridResults(query, [exported, inner], [keyword], options);
+    const filtered = rankHybridFunctionResults(query, [exported, inner], [keyword], options);
+    expect(filtered.filter(({ score }) => score >= minScore).map(({ id }) => id))
+      .toEqual([...unfiltered.map(({ id }) => id), "inner"]);
+    expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
+    expect(filtered.filter(({ id }) => id !== "inner")).toEqual(unfiltered);
   });
 
   it("fuses hybrid results using RRF rank ordering", () => {
