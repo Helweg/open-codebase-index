@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import type { ChunkData } from "../src/native/index.js";
 import type { IndexerCacheKey } from "../src/tools/operation-runtime.js";
 import { execFileSync, fork } from "node:child_process";
 import * as fs from "node:fs";
@@ -555,6 +556,8 @@ it.each([
   if (nested !== undefined || sameStart) files.push("conflicting-nested.ts");
   if (inline !== undefined) files.push("unretained-inline-space.ts");
   if (openingInline) files.push("unretained-boundary.ts");
+  const permuteRows = Boolean(sameStart && openingInline);
+  if (permuteRows) files.push("reversed.ts");
   for (const file of files) {
     const text = (file === "unretained-inline-space.ts"
       ? source.replace(`}${inline}${statement}`, `}\t${" ".repeat(19)}${statement}`)
@@ -600,10 +603,20 @@ it.each([
           .toMatchObject({ startLine: statementLine, endLine: statementLine });
       }
       if (openingInline) {
-        const rowKeys = (file: string) => database.getChunksByFile(file)
-          .map(({ nodeType, name, startLine, endLine, contentHash }) =>
-            JSON.stringify([nodeType, name, startLine, endLine, contentHash])).sort();
-        expect(rowKeys("unretained-boundary.ts")).toEqual(rowKeys("recovered.ts"));
+        const rowKey = ({ nodeType, name, startLine, endLine, contentHash }: ChunkData) =>
+          JSON.stringify([nodeType, name, startLine, endLine, contentHash]);
+        const retainedKeys = retained.map(rowKey);
+        expect(database.getChunksByFile("unretained-boundary.ts").map(rowKey).sort())
+          .toEqual([...retainedKeys].sort());
+        if (permuteRows) {
+          const reversedKeys = [...retainedKeys].reverse();
+          // The catalog orders by page start before source line. Supply only
+          // sort metadata: these TypeScript rows are still not document rows.
+          for (const row of database.getChunksByFile("reversed.ts")) {
+            database.upsertChunk({ ...row, pageStart: reversedKeys.indexOf(rowKey(row)) + 1 });
+          }
+          expect(database.getChunksByFile("reversed.ts").map(rowKey)).toEqual(reversedKeys);
+        }
         expect(database.getSymbolsByFile("recovered.ts"))
           .toContainEqual(expect.objectContaining({ name: "recovered", startLine: start, endLine: end }));
       }
@@ -646,8 +659,9 @@ it.each([
       expect(text).toMatch(sibling
         ? /export_statement[^\n]*[/\\]recovered\.ts:20-20\b/
         : new RegExp(String.raw`expression_statement[^\n]*[/\\]recovered\.ts:${statementLine}-${statementLine}\b`));
+      const authenticated = permuteRows ? ["recovered.ts", "reversed.ts"] : ["recovered.ts"];
       expect.soft(await rows({ chunkType: "function" }), name)
-        .toEqual(windows.map((range) => `recovered.ts:${range}`));
+        .toEqual(authenticated.flatMap((file) => windows.map((range) => `${file}:${range}`)));
     }
   } finally {
     fetch.mockRestore();
