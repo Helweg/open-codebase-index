@@ -11,7 +11,8 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
-import { Database, hashContent } from "../src/native/index.js";
+import { indexedSymbolId } from "../src/indexer/indexed-symbol-id.js";
+import { Database, hashContent, parseFile } from "../src/native/index.js";
 import {
   configCache,
   defaultProjectRoots,
@@ -828,6 +829,142 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
   }
 });
 
+it("gives a later deleted wrapper a first replay pass in both MCP tools", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-replay-schedule-")));
+  const query = "shared replay scheduling marker";
+  const leading = "\n".repeat(19);
+  const statements = (name: string) => [170, 130, 90].map((size) =>
+    `console.log("${name} ${"s".repeat(size)}");`);
+  const block = (name: string, trailing: readonly string[]) => [
+    `export function ${name}() {`,
+    ...Array.from({ length: 12 }, (_, line) => `  console.log("${query} ${name}:${line} ${"x".repeat(184)}");`),
+    `} ${trailing.join(" ")}`,
+  ].join("\n");
+  const early = Array.from({ length: 4 }, (_, i) => {
+    const first = `first${i}`;
+    const second = `second${i}`;
+    const left = statements(first);
+    const [longest, medium, shortest] = statements(second);
+    const right = [longest, shortest, medium];
+    return {
+      file: `a${i}/a${i}.ts`,
+      source: `${leading}${block(first, left)}\n\n${block(second, right)}\n`,
+      wrappers: [[20, 31, first], [29, 33, first], [35, 46, second], [44, 48, second]],
+      expressions: [...left.map((text) => [33, text] as const), ...right.map((text) => [48, text] as const)],
+    };
+  });
+  const trailing = statements("later").slice(0, 1);
+  const later = {
+    file: "z.ts",
+    source: `${leading}${block("later", trailing)}\n`,
+    wrappers: [[20, 31, "later"], [29, 33, "later"]],
+    expressions: trailing.map((text) => [33, text] as const),
+  };
+  const fixtures = [...early, later];
+  for (const { file, source } of fixtures) {
+    fs.mkdirSync(path.dirname(path.join(root, file)), { recursive: true });
+    fs.writeFileSync(path.join(root, file), source);
+  }
+  const hybridConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
+    debug: { enabled: true, logLevel: "debug", logSearch: true },
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map((text) => ({
+      embedding: text.includes(query) ? [1, 0, 0, 0] : [0, 1, 0, 0],
+    })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, hybridConfig, host);
+    const indexer = getIndexerForProject(root, host);
+    await indexer.index();
+    const database = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
+    try {
+      for (const { file, source, wrappers, expressions } of fixtures) {
+        const rows = database.getChunksByFile(file);
+        expect(rows.filter(({ nodeType }) => nodeType === "export_statement")
+          .map(({ startLine, endLine, name }) => [startLine, endLine, name]), file).toEqual(wrappers);
+        expect(rows.filter(({ nodeType }) => nodeType === "expression_statement")
+          .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort(), file)
+          .toEqual(expressions.map(([line, text]) => `${line}-${line}:${hashContent(text)}`).sort());
+        expect(rows, file).toHaveLength(wrappers.length + expressions.length);
+        // Isolated proof: assemble each whole input from catalog bytes, with
+        // just the fixture's known whitespace and order. The shared search
+        // must not mistake an expensive layout for missing retained evidence.
+        const texts = database.getEmbeddingTextsForFile(file);
+        const bodies = new Map(rows.map(({ contentHash, sourceText }) => {
+          const text = sourceText ?? texts?.[contentHash] ?? "";
+          const body = hashContent(text) === contentHash ? text : text.slice(text.indexOf("\n\n") + 2);
+          expect(hashContent(body), `${file}:${contentHash}`).toBe(contentHash);
+          return [contentHash, body];
+        }));
+        const reconstructed = leading + wrappers.filter((_, i) => i % 2 === 0)
+          .map(([start], i) => {
+            const head = rows.find((row) => row.startLine === start && row.nodeType === "export_statement")!;
+            const tail = rows.find((row) => row.startLine === wrappers[i * 2 + 1][0]
+              && row.nodeType === "export_statement")!;
+            const statements = expressions.filter(([line]) => line === tail.endLine)
+              .map(([, text]) => bodies.get(hashContent(text)));
+            return `${bodies.get(head.contentHash)}\n${bodies.get(tail.contentHash)!.split("\n").slice(3).join("\n")}`
+              + ` ${statements.join(" ")}`;
+          }).join("\n\n") + "\n";
+        expect(reconstructed, file).toBe(source);
+        const hash = hashContent(reconstructed);
+        expect(database.getAllBranches().some((branch) =>
+          rows.every(({ chunkId }) => database.chunkExistsOnBranch(branch, chunkId))
+          && database.getSymbolsForFiles([file], branch).some((symbol) =>
+            symbol.id === indexedSymbolId(file, symbol, hash))), file).toBe(true);
+        expect(parseFile(file, reconstructed)
+          .map(({ chunkType, startLine, endLine, content, name }) =>
+            `${chunkType}:${startLine}:${endLine}:${hashContent(content)}:${name ?? ""}`).sort(), file)
+          .toEqual(rows.map(({ nodeType, startLine, endLine, contentHash, name }) =>
+            `${nodeType}:${startLine}:${endLine}:${contentHash}:${name ?? ""}`).sort());
+      }
+    } finally {
+      database.close();
+    }
+
+    client = new Client({ name: "shared-replay-schedule-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = [["codebase_search", { query }], ["find_similar", { code: query }]] as const;
+    const windows = async (name: typeof tools[number][0], input: object, filters: object) => {
+      const response = await client!.callTool({ name, arguments: { ...input, ...filters, limit: 80 } });
+      const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+      expect(response.isError, text).not.toBe(true);
+      return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.ts):(\d+-\d+)\b/g)]
+        .map(([, file, span]) => `${file}:${span}`).sort();
+    };
+    for (const [name, input] of tools) {
+      for (const { file, wrappers } of early) {
+        expect(await windows(name, input, { directory: path.dirname(file), chunkType: "function" }), name)
+          .toEqual(wrappers.map(([start, end]) => `${path.basename(file)}:${start}-${end}`).sort());
+      }
+    }
+    for (const { file } of fixtures) fs.unlinkSync(path.join(root, file));
+    for (const [name, input] of tools) {
+      expect(await windows(name, input, {}), name).toEqual(fixtures.flatMap(({ file, wrappers }) =>
+        wrappers.map(([start, end]) => `${path.basename(file)}:${start}-${end}`)).sort());
+      const before = indexer.getLogger().getLogs().length;
+      const filtered = await windows(name, input, { chunkType: "function" });
+      expect.soft(filtered.filter((row) => row.startsWith("z.ts:")), name)
+        .toEqual(["z.ts:20-31", "z.ts:29-33"]);
+      expect.soft(indexer.getLogger().getLogs().slice(before)
+        .filter(({ message }) => message === "Legacy function replay budget exhausted")
+        .map(({ data }) => data?.filePath), name)
+        .toEqual(early.map(({ file }) => file));
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 it.each([
   { scope: "directory", distractor: "earlier/a0.ts", filters: { directory: "kept" } },
   { scope: "fileType", distractor: "kept/a0.js", filters: { fileType: "ts" } },
@@ -843,7 +980,7 @@ it.each([
   const leading = "\n".repeat(19);
   const target = "kept/z.ts";
   // The discarded prefix makes the 9 independently joined statements
-  // unauthenticatable; four earlier snapshots spend the shared digest budget.
+  // unauthenticatable; a scoped query must exclude their replay work.
   const drain = `0;${leading}${Array.from({ length: 9 }, (_, i) => block(i)).join("\n\n")}\n`;
   const files = [distractor, "kept/a1.ts", "kept/a2.ts", "kept/a3.ts", target];
   for (const file of files) {
@@ -857,6 +994,7 @@ it.each([
     include: ["**/*.ts", "**/*.js"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
     search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
+    debug: { enabled: true, logLevel: "debug", logSearch: true },
   });
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
@@ -867,7 +1005,8 @@ it.each([
   try {
     key = getIndexerCacheKey(root, host);
     server = createMcpServer(root, hybridConfig, host);
-    await getIndexerForProject(root, host).index();
+    const indexer = getIndexerForProject(root, host);
+    await indexer.index();
     client = new Client({ name: "scoped-replay-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -884,8 +1023,15 @@ it.each([
       };
       const expected = ["z.ts:20-31", "z.ts:29-33"];
       expect(await rows(filters), name).toEqual(expect.arrayContaining(expected));
-      expect(await rows({ chunkType: "function" }), name).toEqual([]);
-      expect(await rows({ ...filters, chunkType: "function" }), name).toEqual(expected);
+      const exhaustedFiles = async (args: object) => {
+        const before = indexer.getLogger().getLogs().length;
+        expect(await rows({ ...args, chunkType: "function" }), name).toEqual(expected);
+        return indexer.getLogger().getLogs().slice(before)
+          .filter(({ message }) => message === "Legacy function replay budget exhausted")
+          .map(({ data }) => data?.filePath);
+      };
+      expect(await exhaustedFiles({}), name).toContain(distractor);
+      expect(await exhaustedFiles(filters), name).not.toContain(distractor);
     }
   } finally {
     fetch.mockRestore();

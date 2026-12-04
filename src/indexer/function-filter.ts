@@ -136,11 +136,11 @@ export class FunctionWrapperFilter {
     return symbols;
   }
 
-  private loadKeys(
+  private queueProof(
     storedPath: string,
     sourcePath: string,
     { source, mayUseEmbedding }: LoadedSource,
-  ): ReadonlySet<string> {
+  ): boolean {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
         ? [{
@@ -148,7 +148,7 @@ export class FunctionWrapperFilter {
             endLine: chunk.endLine, hash: chunk.contentHash, source: chunk.sourceText,
           }]
         : []);
-    if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
+    if (chunks.length === 0) return false;
 
     // A changed regular file cannot veto a complete indexed body. Do not
     // treat a non-regular or inaccessible replacement as a deleted file.
@@ -156,7 +156,7 @@ export class FunctionWrapperFilter {
       ? this.database.getEmbeddingTextsForFile(storedPath)
       : undefined;
     if (source === undefined && !texts && !chunks.some((chunk) => chunk.source !== undefined)) {
-      return NO_FUNCTION_WRAPPERS;
+      return false;
     }
 
     const snapshots = [...this.branches].sort().flatMap((branch) => {
@@ -171,16 +171,12 @@ export class FunctionWrapperFilter {
       }));
       return [{ rows, witnesses }];
     });
-    if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;
+    if (snapshots.length === 0) return false;
     const proofChunks = texts ? chunks.map((chunk) => ({
       ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
     })) : chunks;
-    const { keys, replayBudgetExhausted }: { keys: string[]; replayBudgetExhausted: boolean } =
-      this.replay.prove(sourcePath, proofChunks, snapshots, source);
-    if (replayBudgetExhausted) {
-      this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath: storedPath });
-    }
-    return new Set(keys);
+    this.replay.queue(sourcePath, proofChunks, snapshots, source);
+    return true;
   }
 
   private isFreePythonFunction(id: string, filePath: string): boolean {
@@ -196,21 +192,41 @@ export class FunctionWrapperFilter {
   }
 
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
+    const [filtered] = await this.filterLanes(candidates);
+    return filtered;
+  }
+
+  async filterLanes(...lanes: RankedCandidate[][]): Promise<RankedCandidate[][]> {
     let filesToRead: Set<string> | undefined;
-    for (const { metadata } of candidates) {
-      if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
-        (filesToRead ??= new Set()).add(metadata.filePath);
+    for (const candidates of lanes) {
+      for (const { metadata } of candidates) {
+        if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
+          (filesToRead ??= new Set()).add(metadata.filePath);
+        }
       }
     }
     if (filesToRead) {
-      // Spend the shared budget in filename order without retaining multiple
-      // live sources or changing the order of the returned candidates.
+      // Start every eligible snapshot before resuming costly replay in the
+      // same order. Only paused native proofs retain their indexed evidence.
+      const queued: string[] = [];
       for (const storedPath of [...filesToRead].sort()) {
         const sourcePath = this.resolveSourcePath(storedPath);
-        this.keysByFile.set(storedPath, this.loadKeys(storedPath, sourcePath, await loadSource(sourcePath)));
+        if (this.queueProof(storedPath, sourcePath, await loadSource(sourcePath))) {
+          queued.push(storedPath);
+        } else {
+          this.keysByFile.set(storedPath, NO_FUNCTION_WRAPPERS);
+        }
+      }
+      const proofs: Array<{ keys: string[]; replayBudgetExhausted: boolean }> = this.replay.finish();
+      for (const [index, { keys, replayBudgetExhausted }] of proofs.entries()) {
+        const filePath = queued[index];
+        this.keysByFile.set(filePath, new Set(keys));
+        if (replayBudgetExhausted) {
+          this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath });
+        }
       }
     }
-    return candidates.filter(({ id, metadata }) => {
+    const isEligible = ({ id, metadata }: RankedCandidate): boolean => {
       const kind: string = metadata.chunkType;
       // Symbol-only candidates can contain declarations that chunk traversal
       // skipped. Python's indexed enclosing declarations distinguish methods
@@ -221,7 +237,8 @@ export class FunctionWrapperFilter {
           && this.isFreePythonFunction(id, metadata.filePath);
       }
       return !needsFunctionProof(kind, metadata.language)
-        || this.keysByFile.get(metadata.filePath)?.has(wrapperKey(metadata));
-    });
+        || this.keysByFile.get(metadata.filePath)?.has(wrapperKey(metadata)) === true;
+    };
+    return lanes.map((candidates) => candidates.filter(isEligible));
   }
 }

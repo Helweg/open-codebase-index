@@ -114,7 +114,7 @@ pub struct IndexedFunctionProof {
 #[napi]
 #[derive(Default)]
 pub struct IndexedFunctionReplay {
-    budget: parser::FunctionReplayBudget,
+    replay: parser::FunctionReplay,
 }
 
 #[napi]
@@ -125,25 +125,23 @@ impl IndexedFunctionReplay {
     }
 
     #[napi]
-    pub fn prove(
+    pub fn queue(
         &mut self,
         file_path: String,
         chunks: Vec<IndexedFunctionChunk>,
         snapshots: Vec<IndexedFunctionSnapshot>,
         source: Option<String>,
-    ) -> Result<IndexedFunctionProof> {
-        let (keys, replay_budget_exhausted) = parser::indexed_function_wrapper_chunk_keys(
-            &file_path,
-            &chunks,
-            &snapshots,
-            source.as_deref(),
-            &mut self.budget,
-        )
-        .map_err(|e| Error::from_reason(e.to_string()))?;
-        Ok(IndexedFunctionProof {
-            keys,
-            replay_budget_exhausted,
-        })
+    ) -> Result<()> {
+        self.replay
+            .queue(file_path, chunks, snapshots, source.as_deref())
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn finish(&mut self) -> Result<Vec<IndexedFunctionProof>> {
+        self.replay
+            .finish()
+            .map_err(|e| Error::from_reason(e.to_string()))
     }
 }
 

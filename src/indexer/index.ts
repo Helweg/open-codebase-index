@@ -6466,8 +6466,8 @@ export class Indexer {
     let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
     let scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
     if (functionWrappers) {
-      scopedSemanticCandidates = await functionWrappers.filter(scopedSemanticCandidates);
-      scopedKeywordCandidates = await functionWrappers.filter(scopedKeywordCandidates);
+      [scopedSemanticCandidates, scopedKeywordCandidates] =
+        await functionWrappers.filterLanes(scopedSemanticCandidates, scopedKeywordCandidates);
     }
 
     if (this.config.scope !== "global" && branchChunkIds && !hasInitializedBranchCatalog) {
