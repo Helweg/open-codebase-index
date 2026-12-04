@@ -6453,6 +6453,7 @@ export class Indexer {
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
         )
       : undefined;
     let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
@@ -7591,6 +7592,7 @@ export class Indexer {
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
         ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function"))))
           .map(({ id }) => id))
       : undefined;

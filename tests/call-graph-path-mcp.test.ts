@@ -697,6 +697,76 @@ it.each([
   }
 });
 
+it("recovers independent legacy joins in both tools and distinguishes budget exhaustion from missing bytes", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-layout-budget-")));
+  const query = "legacy layout replay marker";
+  const leading = "\n".repeat(19);
+  const statement = (i: number) => `console.log("adjacent${i} ${"s".repeat(90)}");`;
+  const block = (i: number, separator: string, nested = false) => [
+    `export function replay${i}() {`,
+    ...Array.from({ length: 12 }, (_, line) => `  console.log("${query} ${i}:${line} ${"x".repeat(184)}");`),
+    (nested ? `  (function nestedWitness(){ console.log("${"n".repeat(120)}"); })(); ${statement(i)} ` : "")
+      + `}${separator}${statement(i)}`,
+  ].join("\n");
+  const mixed = `${leading}${block(0, " ")}\n\n${block(1, "")}\n`;
+  const sources = {
+    "nested.ts": `${leading}${block(0, " ", true)}\n`,
+    "mixed.ts": mixed,
+    "missing.ts": `0;${mixed}`,
+    // The first tight join is in the second half of a 2^12-layout family.
+    "over.ts": leading + Array.from({ length: 12 }, (_, i) => block(i, i % 2 ? " " : "")).join("\n\n") + "\n",
+  };
+  for (const [file, text] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), text);
+  const hybridConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
+    debug: { enabled: true, logLevel: "debug", logSearch: true },
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map((text) => ({
+      embedding: text.includes(query) ? [1, 0, 0, 0] : [0, 1, 0, 0],
+    })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, hybridConfig, host);
+    const indexer = getIndexerForProject(root, host);
+    await indexer.index();
+    client = new Client({ name: "legacy-layout-budget-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const tools = [["codebase_search", { query }], ["find_similar", { code: query }]] as const;
+    const rows = async (name: typeof tools[number][0], input: object, chunkType?: "function") => {
+      const response = await client!.callTool({ name, arguments: { ...input, chunkType, limit: 50 } });
+      const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+      expect(response.isError, text).not.toBe(true);
+      return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.ts):(\d+-\d+)\b/g)]
+        .map(([, file, span]) => `${file}:${span}`).sort();
+    };
+    const expected = ["mixed.ts:20-31", "mixed.ts:29-33", "mixed.ts:35-46", "mixed.ts:44-48", "nested.ts:20-31", "nested.ts:29-33"];
+    for (const [name, input] of tools) {
+      const live = await rows(name, input, "function");
+      expect(live, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
+    }
+    for (const file of Object.keys(sources)) fs.unlinkSync(path.join(root, file));
+    for (const [name, input] of tools) {
+      const retained = await rows(name, input);
+      expect(retained, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
+      const before = indexer.getLogger().getLogs().length;
+      expect(await rows(name, input, "function"), name).toEqual(expected);
+      expect(indexer.getLogger().getLogs().slice(before)
+        .filter(({ message }) => message === "Legacy function replay budget exhausted")
+        .map(({ data }) => data?.filePath), name).toEqual(["over.ts"]);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
 it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {
   const savedRoot = process.env.OCBI_566_FIXTURE;
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-filter-")));

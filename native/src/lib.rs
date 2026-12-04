@@ -104,15 +104,47 @@ pub struct IndexedFunctionSnapshot {
     pub witnesses: Vec<IndexedFunctionWitness>,
 }
 
+#[napi(object)]
+pub struct IndexedFunctionProof {
+    pub keys: Vec<String>,
+    pub replay_budget_exhausted: bool,
+}
+
+/// One private replay meter per search or similarity request.
 #[napi]
-pub fn get_indexed_function_wrapper_chunk_keys(
-    file_path: String,
-    chunks: Vec<IndexedFunctionChunk>,
-    snapshots: Vec<IndexedFunctionSnapshot>,
-    source: Option<String>,
-) -> Result<Vec<String>> {
-    parser::indexed_function_wrapper_chunk_keys(&file_path, &chunks, &snapshots, source.as_deref())
-        .map_err(|e| Error::from_reason(e.to_string()))
+#[derive(Default)]
+pub struct IndexedFunctionReplay {
+    budget: parser::FunctionReplayBudget,
+}
+
+#[napi]
+impl IndexedFunctionReplay {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn prove(
+        &mut self,
+        file_path: String,
+        chunks: Vec<IndexedFunctionChunk>,
+        snapshots: Vec<IndexedFunctionSnapshot>,
+        source: Option<String>,
+    ) -> Result<IndexedFunctionProof> {
+        let (keys, replay_budget_exhausted) = parser::indexed_function_wrapper_chunk_keys(
+            &file_path,
+            &chunks,
+            &snapshots,
+            source.as_deref(),
+            &mut self.budget,
+        )
+        .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(IndexedFunctionProof {
+            keys,
+            replay_budget_exhausted,
+        })
+    }
 }
 
 #[napi]

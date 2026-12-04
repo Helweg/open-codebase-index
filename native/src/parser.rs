@@ -199,6 +199,59 @@ fn matches_parser_input(witnesses: &[crate::IndexedFunctionWitness], source_hash
     })
 }
 
+const MIB: usize = 1024 * 1024;
+const SNAPSHOT_REPLAY_LIMITS: [usize; 3] = [256, 8 * MIB, 16 * MIB];
+const QUERY_REPLAY_LIMITS: [usize; 3] = [1024, 32 * MIB, 64 * MIB];
+
+pub(crate) struct FunctionReplayBudget([usize; 3]);
+
+impl Default for FunctionReplayBudget {
+    fn default() -> Self {
+        Self(QUERY_REPLAY_LIMITS)
+    }
+}
+
+struct SnapshotReplay<'a> {
+    query: &'a mut FunctionReplayBudget,
+    remaining: [usize; 3],
+    witnesses: &'a [crate::IndexedFunctionWitness],
+    authenticated: HashMap<String, bool>,
+    exhausted: bool,
+}
+
+impl SnapshotReplay<'_> {
+    // Distinct whole inputs, bytes hashed, then bytes materialized/previewed.
+    fn charge(&mut self, cost: [usize; 3]) -> bool {
+        if self.exhausted
+            || (0..cost.len()).any(|i| self.remaining[i] < cost[i] || self.query.0[i] < cost[i])
+        {
+            self.exhausted = true;
+            return false;
+        }
+        for (i, amount) in cost.into_iter().enumerate() {
+            self.remaining[i] -= amount;
+            self.query.0[i] -= amount;
+        }
+        true
+    }
+
+    fn materialize(&mut self, bytes: usize) -> bool {
+        self.charge([0, 0, bytes.max(1)])
+    }
+
+    fn authenticates(&mut self, source: &str) -> bool {
+        if let Some(&matches) = self.authenticated.get(source) {
+            return matches;
+        }
+        if !self.charge([1, source.len(), 0]) {
+            return false;
+        }
+        let matches = matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(source));
+        self.authenticated.insert(source.to_owned(), matches);
+        matches
+    }
+}
+
 struct WrapperReplay<'a, 'row> {
     file_path: &'a str,
     first: &'a VerifiedFragment<'row>,
@@ -229,7 +282,12 @@ impl WrapperReplay<'_, '_> {
         }))
     }
 
-    fn proves(&self, source: &str, expected: &[String]) -> Result<bool> {
+    fn proves(
+        &self,
+        source: &str,
+        expected: &[String],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
         let line_offset = self.first.chunk.start_line - 1;
         if self.has_indexed_opening && self.reemits(source, expected, line_offset, false)? {
             return Ok(true);
@@ -249,17 +307,20 @@ impl WrapperReplay<'_, '_> {
         // Hypothesize only those bytes; a same-snapshot symbol must bind the
         // entire candidate before it can override ambiguous opening geometry.
         for separator in ["\n", "\r\n"] {
-            let mut input =
-                String::with_capacity((line_offset as usize + 1) * separator.len() + source.len());
+            let capacity = (line_offset as usize + 1)
+                .saturating_mul(separator.len())
+                .saturating_add(source.len());
+            if !budget.materialize(capacity) {
+                return Ok(false);
+            }
+            let mut input = String::with_capacity(capacity);
             for _ in 0..line_offset {
                 input.push_str(separator);
             }
             input.push_str(source);
             for suffix in ["", separator] {
                 input.push_str(suffix);
-                if matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(&input))
-                    && self.reemits(&input, expected, 0, true)?
-                {
+                if budget.authenticates(&input) && self.reemits(&input, expected, 0, true)? {
                     return Ok(true);
                 }
             }
@@ -267,9 +328,17 @@ impl WrapperReplay<'_, '_> {
         Ok(false)
     }
 
-    fn proves_windows(&self, source: &str, expected: &[String]) -> Result<bool> {
-        if self.proves(source, expected)? {
+    fn proves_windows(
+        &self,
+        source: &str,
+        expected: &[String],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
+        if self.proves(source, expected, budget)? {
             return Ok(true);
+        }
+        if budget.exhausted && !self.has_indexed_opening {
+            return Ok(false);
         }
         // The splitter removes CRLF. Expanding LF separators restores the
         // original size threshold or preserves a literal CR before CRLF.
@@ -277,7 +346,7 @@ impl WrapperReplay<'_, '_> {
         let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
             && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
         if !self.witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n") {
-            return self.proves(&source.replace('\n', "\r\n"), expected);
+            return self.proves(&source.replace('\n', "\r\n"), expected, budget);
         }
         Ok(false)
     }
@@ -324,7 +393,11 @@ fn merged_layout(
     }
 }
 
-fn prove_merged_source(replay: &WrapperReplay<'_, '_>, expected: &[String]) -> Result<bool> {
+fn prove_merged_source(
+    replay: &WrapperReplay<'_, '_>,
+    expected: &[String],
+    budget: &mut SnapshotReplay<'_>,
+) -> Result<bool> {
     let Some((pieces, inline)) = merged_layout(replay.file_path, replay.first)? else {
         return Ok(false);
     };
@@ -334,7 +407,7 @@ fn prove_merged_source(replay: &WrapperReplay<'_, '_>, expected: &[String]) -> R
         if !restore_merged_source(replay.first.source, &pieces, separator, &mut restored) {
             return Ok(false);
         }
-        if replay.proves(&restored, expected)? {
+        if replay.proves(&restored, expected, budget)? {
             return Ok(true);
         }
     }
@@ -454,54 +527,62 @@ fn covering_groups(
     }
 }
 
-#[derive(Clone, Copy)]
-struct InlineLayout {
-    prefer_containment: bool,
-    separator: &'static str,
+// Backtrack only over alternatives actually encountered in a materialization.
+// Neither the stack nor the work grows with the unvisited Cartesian product.
+#[derive(Default)]
+struct LayoutChoices {
+    path: Vec<(usize, usize)>,
+    used: usize,
 }
 
-impl InlineLayout {
-    const CHOICES: [Self; 4] = [
-        Self {
-            prefer_containment: true,
-            separator: " ",
-        },
-        Self {
-            prefer_containment: true,
-            separator: "",
-        },
-        Self {
-            prefer_containment: false,
-            separator: " ",
-        },
-        Self {
-            prefer_containment: false,
-            separator: "",
-        },
-    ];
-
-    fn join(self, contained: bool) -> Option<&'static str> {
-        (!contained || !self.prefer_containment).then_some(self.separator)
-    }
-}
-
-struct CoverLayout {
-    eol: &'static str,
-    // Opening (prepend) and closing (append) joins are independent.
-    inline: [InlineLayout; 2],
-    equivalent: [u8; 2],
-}
-
-impl CoverLayout {
-    fn join(&mut self, edge: usize, contained: bool) -> Option<&'static str> {
-        let join = self.inline[edge].join(contained);
-        for (i, alternative) in InlineLayout::CHOICES.iter().enumerate() {
-            if alternative.join(contained) != join {
-                self.equivalent[edge] &= !(1 << i);
-            }
+impl LayoutChoices {
+    fn choose<T: Copy>(&mut self, options: &[T]) -> T {
+        if options.len() == 1 {
+            return options[0];
         }
-        join
+        if self.used == self.path.len() {
+            self.path.push((0, options.len()));
+        }
+        let (index, _) = self.path[self.used];
+        self.used += 1;
+        options[index]
     }
+
+    fn advance(&mut self) -> bool {
+        self.path.truncate(std::mem::take(&mut self.used));
+        while let Some((index, count)) = self.path.last_mut() {
+            *index += 1;
+            if *index < *count {
+                return true;
+            }
+            self.path.pop();
+        }
+        false
+    }
+}
+
+fn matched_symbol_columns(
+    row: &VerifiedFragment<'_>,
+    witnesses: &[crate::IndexedFunctionWitness],
+) -> Option<(u32, u32)> {
+    let name = row.chunk.name.as_deref()?;
+    let suffix = format!(":{name}:{}", row.chunk.kind);
+    let mut matched = witnesses.iter().filter_map(|w| {
+        if w.start_line != row.chunk.start_line || w.end_line != row.chunk.end_line {
+            return None;
+        }
+        // The persisted identity carries columns; require a unique match on
+        // kind, name and both lines before using them to place this row.
+        let mut fields = w.prefix.strip_suffix(':')?.rsplitn(5, ':');
+        let end_col = fields.next()?.parse().ok()?;
+        fields.next()?;
+        let start_col = fields.next()?.parse().ok()?;
+        fields.next()?;
+        fields.next()?.strip_suffix(&suffix)?;
+        (end_col >= start_col).then_some((start_col, end_col))
+    });
+    let columns = matched.next()?;
+    matched.next().is_none().then_some(columns)
 }
 
 #[derive(Default)]
@@ -514,20 +595,100 @@ struct CoverInput {
 }
 
 impl CoverInput {
-    fn include(&mut self, start: u32, end: u32, source: &str, layout: &mut CoverLayout) -> bool {
-        let start = start as usize - 1;
+    fn include(
+        &mut self,
+        file_path: &str,
+        row: &VerifiedFragment<'_>,
+        end: u32,
+        source: &str,
+        eol: &str,
+        choices: &mut LayoutChoices,
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
+        let start = row.chunk.start_line as usize - 1;
         let end = end as usize - 1;
-        let contained = self.contains(start, end, source);
-        if start + 1 < self.line_starts.len() {
-            let (line, offset) = self.head;
-            if start != end || start != line {
-                return contained;
+        let contained = if end < self.line_starts.len() {
+            let end_offset = self
+                .line_starts
+                .get(end + 1)
+                .copied()
+                .unwrap_or(self.text.len());
+            if !budget.materialize(end_offset - self.line_starts[start]) {
+                return Ok(false);
             }
-            // The longest group comes first. This row can either corroborate
-            // it or supply distinct bytes before its opening on the same line.
-            let Some(inline) = layout.join(0, contained) else {
-                return true;
+            self.contains(start, end, source)
+        } else {
+            false
+        };
+        let opening = start + 1 < self.line_starts.len();
+        if opening && (start != end || start != self.head.0) {
+            // Interior rows cannot contribute bytes. Comparison can use the
+            // splitter's normalized EOL, but final re-emission must be exact.
+            return Ok(contained);
+        }
+        let inline = if start < self.line_starts.len() {
+            let columns = matched_symbol_columns(row, budget.witnesses);
+            let mut options = [Some(" "), Some(""), None];
+            let mut count = 2;
+            if contained {
+                // A byte substring alone does not occupy a retained row.
+                if !budget.materialize(self.text.len()) {
+                    return Ok(false);
+                }
+                let (emitted, _) = parse_function_wrapper_chunks(file_path, &self.text, true)?;
+                let mut matching = emitted.iter().filter(|chunk| {
+                    chunk.start_line == row.chunk.start_line
+                        && chunk.end_line == row.chunk.end_line
+                        && chunk.chunk_type == row.chunk.kind
+                        && chunk.name == row.chunk.name
+                        && chunk.content == source
+                });
+                if let Some(columns) = columns {
+                    if matching.any(|chunk| (chunk.start_col, chunk.end_col) == columns) {
+                        return Ok(true);
+                    }
+                }
+                // An empty preview may mean the prefix lacks syntax context.
+                // Keep the byte-supported alternative provisional in that case.
+                if emitted.is_empty() || (columns.is_none() && matching.next().is_some()) {
+                    options = [None, Some(" "), Some("")];
+                    count = 3;
+                }
+            }
+            if let Some((start_col, end_col)) = columns {
+                if start == end && (end_col - start_col) as usize == source.len() {
+                    let offset = if opening {
+                        self.head.1
+                    } else {
+                        self.text.len()
+                    };
+                    let col = offset - self.line_starts[start];
+                    if opening {
+                        if col != start_col as usize {
+                            return Ok(false);
+                        }
+                    } else {
+                        match (start_col as usize).checked_sub(col) {
+                            Some(0) => options[0] = Some(""),
+                            Some(1) => options[0] = Some(" "),
+                            _ => return Ok(false),
+                        }
+                        count = 1;
+                    }
+                }
+            }
+            let Some(separator) = choices.choose(&options[..count]) else {
+                return Ok(true);
             };
+            separator
+        } else {
+            ""
+        };
+        if opening {
+            let offset = self.head.1;
+            if !budget.materialize(self.text.len() - offset) {
+                return Ok(false);
+            }
             self.prefix.clear();
             self.prefix.push_str(source);
             self.prefix.push_str(inline);
@@ -536,21 +697,16 @@ impl CoverInput {
                 *position += self.prefix.len();
             }
             self.head.1 += self.prefix.len();
-            return true;
+            return Ok(true);
         }
         if start < self.line_starts.len() {
-            // Keep the adjacent interpretation even if the same bytes occur
-            // inside the preceding group on this line.
-            let Some(inline) = layout.join(1, contained) else {
-                return true;
-            };
             self.text.push_str(inline);
         } else {
             if self.line_starts.is_empty() {
                 self.line_starts.push(0);
             }
             while self.line_starts.len() <= start {
-                self.text.push_str(layout.eol);
+                self.text.push_str(eol);
                 self.line_starts.push(self.text.len());
             }
         }
@@ -562,7 +718,7 @@ impl CoverInput {
                 .map(|(index, _)| offset + index + 1),
         );
         self.text.push_str(source);
-        true
+        Ok(true)
     }
 
     fn contains(&mut self, start: usize, end: usize, source: &str) -> bool {
@@ -596,10 +752,10 @@ fn prove_covering_input(
     file_path: &str,
     rows: &[VerifiedFragment<'_>],
     by_start: &HashMap<u32, Vec<usize>>,
-    witnesses: &[crate::IndexedFunctionWitness],
+    budget: &mut SnapshotReplay<'_>,
     keys: &mut HashSet<String>,
 ) -> Result<()> {
-    if witnesses.is_empty() || rows.len() < 2 {
+    if budget.exhausted || budget.witnesses.is_empty() || rows.len() < 2 {
         return Ok(());
     }
     let mut order: Vec<_> = (0..rows.len()).collect();
@@ -618,13 +774,27 @@ fn prove_covering_input(
     for (rank, &index) in order.iter().enumerate() {
         priority[index] = rank;
     }
-    let mut tried = Vec::new();
+    let bytes = rows.iter().fold(0usize, |total, row| {
+        total.saturating_add(row.source.len()).saturating_add(1)
+    });
+    let max_line = rows.iter().map(|row| row.chunk.end_line).max().unwrap_or(0) as usize;
+    // Reserve room for assembled rows, sparse line gaps and construction
+    // scratch. No allocation proportional to an unchecked stored line number.
+    let work = bytes
+        .saturating_mul(2)
+        .saturating_add(max_line.saturating_mul(4));
+    if !budget.materialize(work) {
+        return Ok(());
+    }
     let plan = covering_groups(rows, by_start, &order, &priority, false);
-    if !replay_cover(file_path, rows, witnesses, &plan, &mut tried, keys)? && plan.contested {
+    if !replay_cover(file_path, rows, &plan, work, budget, keys)?
+        && plan.contested
+        && !budget.exhausted
+    {
         // Try the opposite preference, not the Cartesian product of competing
         // edges. Neither preference can establish proof without the digest.
         let alternate = covering_groups(rows, by_start, &order, &priority, true);
-        replay_cover(file_path, rows, witnesses, &alternate, &mut tried, keys)?;
+        replay_cover(file_path, rows, &alternate, work, budget, keys)?;
     }
     Ok(())
 }
@@ -632,21 +802,16 @@ fn prove_covering_input(
 fn replay_cover(
     file_path: &str,
     rows: &[VerifiedFragment<'_>],
-    witnesses: &[crate::IndexedFunctionWitness],
     plan: &CoverPlan,
-    tried: &mut Vec<String>,
+    work: usize,
+    budget: &mut SnapshotReplay<'_>,
     keys: &mut HashSet<String>,
 ) -> Result<bool> {
-    let witnesses: Vec<_> = witnesses
-        .iter()
-        .filter(|w| {
-            plan.groups.iter().any(|&(first, last)| {
-                rows[first].chunk.start_line <= w.start_line
-                    && w.end_line <= rows[last].chunk.end_line
-            })
+    if !budget.witnesses.iter().any(|w| {
+        plan.groups.iter().any(|&(first, last)| {
+            rows[first].chunk.start_line <= w.start_line && w.end_line <= rows[last].chunk.end_line
         })
-        .collect();
-    if witnesses.is_empty() {
+    }) {
         return Ok(false);
     }
     let mut layouts = Vec::with_capacity(plan.groups.len());
@@ -655,6 +820,9 @@ fn replay_cover(
         if row.line_aligned() {
             layouts.push(None);
         } else {
+            if !budget.materialize(row.source.len()) {
+                return Ok(false);
+            }
             let Some(layout) = merged_layout(file_path, row)? else {
                 return Ok(false);
             };
@@ -663,105 +831,103 @@ fn replay_cover(
     }
     let mut input = CoverInput::default();
     let mut restored = String::new();
+    let mut retained = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if retained
+            .insert(row.chunk.key(), row.source)
+            .is_some_and(|source| source != row.source)
+        {
+            return Ok(false);
+        }
+    }
     for eol in ["\n", "\r\n"] {
-        // At most four policies per edge, independent of the number of rows.
-        // Skip any policy that already made the same decisions in this plan.
-        let mut seen = [0; InlineLayout::CHOICES.len()];
-        for (i, opening) in InlineLayout::CHOICES.into_iter().enumerate() {
-            for (j, closing) in InlineLayout::CHOICES.into_iter().enumerate() {
-                if seen[i] & (1 << j) != 0 {
-                    continue;
-                }
-                let mut layout = CoverLayout {
-                    eol,
-                    inline: [opening, closing],
-                    equivalent: [0b1111; 2],
-                };
-                input.text.clear();
-                input.line_starts.clear();
-                let mut complete = true;
-                for (&(first, last), merged) in plan.groups.iter().zip(&layouts) {
-                    let row = &rows[first];
-                    restored.clear();
-                    let source = if let Some((pieces, merged_inline)) = merged {
-                        if !restore_merged_source(
-                            row.source,
-                            pieces,
-                            if *merged_inline { " " } else { eol },
-                            &mut restored,
-                        ) {
-                            return Ok(false);
-                        }
-                        &restored
-                    } else if first != last {
-                        restored.push_str(row.lines[0]);
-                        let mut index = first;
-                        let mut skip = 1;
-                        loop {
-                            for line in &rows[index].lines[skip..] {
-                                restored.push_str(eol);
-                                restored.push_str(line);
-                            }
-                            let Some(continuation) = plan.next[index] else {
-                                break;
-                            };
-                            index = continuation;
-                            skip = OVERLAP_LINES;
-                        }
-                        &restored
-                    } else {
-                        row.source
-                    };
-                    if !input.include(
-                        row.chunk.start_line,
-                        rows[last].chunk.end_line,
-                        source,
-                        &mut layout,
+        let mut choices = LayoutChoices::default();
+        loop {
+            if !budget.materialize(work) {
+                return Ok(false);
+            }
+            input.text.clear();
+            input.line_starts.clear();
+            let mut complete = true;
+            for (&(first, last), merged) in plan.groups.iter().zip(&layouts) {
+                let row = &rows[first];
+                restored.clear();
+                let source = if let Some((pieces, merged_inline)) = merged {
+                    if !restore_merged_source(
+                        row.source,
+                        pieces,
+                        if *merged_inline { " " } else { eol },
+                        &mut restored,
                     ) {
-                        complete = false;
-                        break;
+                        return Ok(false);
                     }
-                }
-                for (i, mask) in seen.iter_mut().enumerate() {
-                    if layout.equivalent[0] & (1 << i) != 0 {
-                        *mask |= layout.equivalent[1];
+                    &restored
+                } else if first != last {
+                    restored.push_str(row.lines[0]);
+                    let mut index = first;
+                    let mut skip = 1;
+                    loop {
+                        for line in &rows[index].lines[skip..] {
+                            restored.push_str(eol);
+                            restored.push_str(line);
+                        }
+                        let Some(continuation) = plan.next[index] else {
+                            break;
+                        };
+                        index = continuation;
+                        skip = OVERLAP_LINES;
                     }
+                    &restored
+                } else {
+                    row.source
+                };
+                if !input.include(
+                    file_path,
+                    row,
+                    rows[last].chunk.end_line,
+                    source,
+                    eol,
+                    &mut choices,
+                    budget,
+                )? {
+                    complete = false;
+                    break;
                 }
-                if !complete {
-                    continue;
-                }
+            }
+            if complete {
                 for suffix in ["", eol] {
                     input.text.push_str(suffix);
-                    if tried.iter().any(|source| source == &input.text) {
-                        continue;
-                    }
-                    let hash = crate::hasher::xxhash_content(&input.text);
-                    if !witnesses
-                        .iter()
-                        .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
-                    {
+                    if !budget.authenticates(&input.text) {
+                        if budget.exhausted {
+                            return Ok(false);
+                        }
                         continue;
                     }
                     let (emitted, proof) =
                         parse_function_wrapper_chunks(file_path, &input.text, true)?;
-                    let retained_keys: HashSet<_> =
-                        rows.iter().map(|row| row.chunk.key()).collect();
                     let emitted_keys: Vec<_> =
                         emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
-                    let all_keys: HashSet<_> = emitted_keys.iter().collect();
-                    if !retained_keys.iter().all(|key| all_keys.contains(key)) {
-                        // Collapse byte-identical digest matches across plans.
-                        tried.push(input.text.clone());
+                    let verified: HashSet<_> = emitted_keys
+                        .iter()
+                        .zip(&emitted)
+                        .filter_map(|(key, chunk)| {
+                            (retained.get(key) == Some(&chunk.content.as_str())).then_some(key)
+                        })
+                        .collect();
+                    if verified.len() != retained.len() {
                         continue;
                     }
                     for wrapper in &proof.wrappers {
                         let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
-                        if wrapper_keys.iter().all(|key| retained_keys.contains(key)) {
+                        if wrapper_keys.iter().all(|key| retained.contains_key(key)) {
                             keys.extend(wrapper_keys.iter().cloned());
                         }
                     }
                     return Ok(true);
                 }
+            }
+            if budget.exhausted || !choices.advance() {
+                break;
             }
         }
     }
@@ -773,7 +939,8 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
     chunks: &[crate::IndexedFunctionChunk],
     snapshots: &[crate::IndexedFunctionSnapshot],
     source: Option<&str>,
-) -> Result<Vec<String>> {
+    query: &mut FunctionReplayBudget,
+) -> Result<(Vec<String>, bool)> {
     let live = source
         .map(|source| parse_function_wrapper_chunks(file_path, source, false))
         .transpose()?;
@@ -785,12 +952,20 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
         })
         .map(crate::hasher::xxhash_content);
     let mut keys = HashSet::new();
+    let mut exhausted = false;
     for snapshot in snapshots {
         let rows: Vec<_> = snapshot
             .rows
             .iter()
             .filter_map(|&i| chunks.get(i as usize))
             .collect();
+        let mut budget = SnapshotReplay {
+            query,
+            remaining: SNAPSHOT_REPLAY_LIMITS,
+            witnesses: &snapshot.witnesses,
+            authenticated: HashMap::new(),
+            exhausted: false,
+        };
         prove_indexed_snapshot(
             file_path,
             &rows,
@@ -798,11 +973,12 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
             live_hash
                 .as_deref()
                 .is_some_and(|hash| matches_parser_input(&snapshot.witnesses, hash)),
-            &snapshot.witnesses,
+            &mut budget,
             &mut keys,
         )?;
+        exhausted |= budget.exhausted;
     }
-    Ok(keys.into_iter().collect())
+    Ok((keys.into_iter().collect(), exhausted))
 }
 
 fn prove_indexed_snapshot(
@@ -810,10 +986,10 @@ fn prove_indexed_snapshot(
     chunks: &[&crate::IndexedFunctionChunk],
     live: Option<&(Vec<CodeChunk>, FunctionProvenance)>,
     matches_live_source: bool,
-    witnesses: &[crate::IndexedFunctionWitness],
+    budget: &mut SnapshotReplay<'_>,
     keys: &mut HashSet<String>,
 ) -> Result<()> {
-    let fragments: Vec<_> = chunks
+    let mut fragments: Vec<_> = chunks
         .iter()
         .filter_map(|chunk| VerifiedFragment::from_indexed_text(chunk))
         .collect();
@@ -827,6 +1003,23 @@ fn prove_indexed_snapshot(
             keys,
         );
     }
+    fragments.sort_unstable_by(|a, b| {
+        (
+            a.chunk.start_line,
+            a.chunk.end_line,
+            &a.chunk.kind,
+            &a.chunk.name,
+            a.source,
+        )
+            .cmp(&(
+                b.chunk.start_line,
+                b.chunk.end_line,
+                &b.chunk.kind,
+                &b.chunk.name,
+                b.source,
+            ))
+    });
+    let witnesses = budget.witnesses;
     let mut by_start = HashMap::<_, Vec<_>>::new();
     let mut by_end = HashMap::<_, Vec<_>>::new();
     for (index, fragment) in fragments.iter().enumerate() {
@@ -848,7 +1041,7 @@ fn prove_indexed_snapshot(
         let siblings = by_end.get(&chunk.start_line).map_or(&[][..], Vec::as_slice);
         let already_proven = keys.contains(&first_key);
         let has_indexed_opening = first.has_indexed_opening(siblings);
-        if (already_proven && first.lines.len() != SPLIT_WINDOW_LINES)
+        if (already_proven && (matches_live_source || first.lines.len() != SPLIT_WINDOW_LINES))
             || (!has_indexed_opening && witnesses.is_empty())
         {
             continue;
@@ -862,7 +1055,7 @@ fn prove_indexed_snapshot(
         };
         if replay.merged {
             if !already_proven {
-                if prove_merged_source(&replay, std::slice::from_ref(&first_key))? {
+                if prove_merged_source(&replay, std::slice::from_ref(&first_key), budget)? {
                     keys.insert(first_key);
                 } else {
                     needs_covering_input = true;
@@ -877,7 +1070,7 @@ fn prove_indexed_snapshot(
             continue;
         }
         if !already_proven
-            && replay.proves_windows(first.source, std::slice::from_ref(&first_key))?
+            && replay.proves_windows(first.source, std::slice::from_ref(&first_key), budget)?
         {
             keys.insert(first_key);
             continue;
@@ -921,12 +1114,12 @@ fn prove_indexed_snapshot(
             }
             expected.push(next.chunk.key());
         }
-        if replay.proves_windows(&source, &expected)? {
+        if replay.proves_windows(&source, &expected, budget)? {
             keys.extend(expected);
         }
     }
     if needs_covering_input && fragments.len() == chunks.len() {
-        prove_covering_input(file_path, &fragments, &by_start, witnesses, keys)?;
+        prove_covering_input(file_path, &fragments, &by_start, budget, keys)?;
     }
     Ok(())
 }

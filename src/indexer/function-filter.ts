@@ -1,6 +1,7 @@
 import type { Database } from "../native/database.js";
 import type { ChunkMetadata, SymbolData } from "../native/types.js";
 import type { RankedCandidate } from "./search-ranking.js";
+import type { Logger } from "../utils/logger.js";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { native } from "../native/binding.js";
@@ -89,15 +90,32 @@ function isEnclosedPythonFunction(declaration: SymbolData, symbols: readonly Sym
 
 const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
 
+interface LoadedSource {
+  source?: string;
+  mayUseEmbedding: boolean;
+}
+
+async function loadSource(sourcePath: string): Promise<LoadedSource> {
+  try {
+    return { source: await readRegularSource(sourcePath), mayUseEmbedding: true };
+  } catch (error: unknown) {
+    return {
+      mayUseEmbedding: error instanceof Error && "code" in error && error.code === "ENOENT",
+    };
+  }
+}
+
 export class FunctionWrapperFilter {
   private allBranches: string[] | undefined;
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
   private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
+  private readonly replay = new native.IndexedFunctionReplay();
 
   constructor(
     private readonly resolveSourcePath: (storedPath: string) => string,
     private readonly database: Database,
     private readonly branchKeys?: readonly string[],
+    private readonly logger?: Logger,
   ) {}
 
   private get branches(): readonly string[] {
@@ -118,7 +136,11 @@ export class FunctionWrapperFilter {
     return symbols;
   }
 
-  private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
+  private loadKeys(
+    storedPath: string,
+    sourcePath: string,
+    { source, mayUseEmbedding }: LoadedSource,
+  ): ReadonlySet<string> {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
         ? [{
@@ -128,12 +150,6 @@ export class FunctionWrapperFilter {
         : []);
     if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
 
-    const sourcePath = this.resolveSourcePath(storedPath);
-    let mayUseEmbedding = true;
-    const source = await readRegularSource(sourcePath).catch((error: unknown) => {
-      mayUseEmbedding = error instanceof Error && "code" in error && error.code === "ENOENT";
-      return undefined;
-    });
     // A changed regular file cannot veto a complete indexed body. Do not
     // treat a non-regular or inaccessible replacement as a deleted file.
     const texts = mayUseEmbedding && chunks.some((chunk) => chunk.source === undefined)
@@ -143,7 +159,7 @@ export class FunctionWrapperFilter {
       return NO_FUNCTION_WRAPPERS;
     }
 
-    const snapshots = this.branches.flatMap((branch) => {
+    const snapshots = [...this.branches].sort().flatMap((branch) => {
       const rows = chunks.flatMap(({ chunkId }, index) =>
         this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
       if (rows.length === 0) return [];
@@ -159,7 +175,11 @@ export class FunctionWrapperFilter {
     const proofChunks = texts ? chunks.map((chunk) => ({
       ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
     })) : chunks;
-    const keys: string[] = native.getIndexedFunctionWrapperChunkKeys(sourcePath, proofChunks, snapshots, source);
+    const { keys, replayBudgetExhausted }: { keys: string[]; replayBudgetExhausted: boolean } =
+      this.replay.prove(sourcePath, proofChunks, snapshots, source);
+    if (replayBudgetExhausted) {
+      this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath: storedPath });
+    }
     return new Set(keys);
   }
 
@@ -183,9 +203,12 @@ export class FunctionWrapperFilter {
       }
     }
     if (filesToRead) {
-      await Promise.all([...filesToRead].map(async (storedPath) => {
-        this.keysByFile.set(storedPath, await this.loadKeys(storedPath));
-      }));
+      // Spend the shared budget in filename order without retaining multiple
+      // live sources or changing the order of the returned candidates.
+      for (const storedPath of [...filesToRead].sort()) {
+        const sourcePath = this.resolveSourcePath(storedPath);
+        this.keysByFile.set(storedPath, this.loadKeys(storedPath, sourcePath, await loadSource(sourcePath)));
+      }
     }
     return candidates.filter(({ id, metadata }) => {
       const kind: string = metadata.chunkType;
