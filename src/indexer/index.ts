@@ -7510,15 +7510,9 @@ export class Indexer {
       });
     }
 
-    const rerankTopN = this.config.search.rerankTopN;
+    const functionOnly = options?.chunkType === "function";
 
-    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
-      rerankTopN,
-      limit,
-      prioritizeSourcePaths: false,
-    });
-
-    const scoped = ranked.filter((r) => {
+    const isAllowedCandidate = (r: RankedCandidate): boolean => {
       if (r.score < this.config.search.minScore) return false;
 
       if (excludedStoredFile) {
@@ -7526,14 +7520,23 @@ export class Indexer {
       }
 
       return matchesHardSearchFilters(r, options, this.projectRoot);
-    });
-    const filtered = (options?.chunkType === "function"
+    };
+
+    // Same-span deduplication can otherwise keep a lexical container and
+    // discard its named function expression before the filter sees either.
+    const candidates = functionOnly
       ? await new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? branchChunkIds : null,
-        ).filter(scoped)
-      : scoped).slice(0, limit);
+        ).filter(semanticCandidates.filter(isAllowedCandidate))
+      : semanticCandidates;
+    const ranked = rankSemanticOnlyResults(code, candidates, {
+      rerankTopN: this.config.search.rerankTopN,
+      limit,
+      prioritizeSourcePaths: false,
+    });
+    const filtered = (functionOnly ? ranked : ranked.filter(isAllowedCandidate)).slice(0, limit);
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {

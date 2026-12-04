@@ -186,16 +186,25 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
     search: { minScore: 0 },
   });
-  const query = "retrieve implementation fixtures";
+  // Give the named expression a relevance signal even in the frozen index,
+  // where it and its enclosing lexical declaration have identical vectors.
+  const query = "retrieve implementation fixtures namedExpression";
   const methodQuery = "python_method_only";
-  const code = "return fixture";
+  const code = "return fixture namedExpression";
+  const assignmentCode = "compare assignment shape";
+  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode] : [])];
   let acceptingIndexWrites = !savedRoot;
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-    if (!acceptingIndexWrites) expect(input).toEqual([
-      expect.stringMatching(/^(retrieve implementation fixtures|return fixture|python_method_only|short_free)$/),
-    ]);
-    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+    if (!acceptingIndexWrites) {
+      expect(input).toHaveLength(1);
+      expect(queryInputs).toContain(input[0]);
+    }
+    return Response.json({ data: input.map((text) => {
+      if (text === assignmentCode) return { embedding: [0, 1, 0, 0] };
+      if (text.includes("const expr = function namedExpression()")) return { embedding: [0.6, 0.8, 0, 0] };
+      return { embedding: [1, 0, 0, 0] };
+    }) });
   });
 
   try {
@@ -309,6 +318,14 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           const shortFreeFunction = /function_definition "short_free" in /;
           expect(await retrieveText(pythonFunctions, freeFunction)).toMatch(shortFreeFunction);
           expect.soft(await retrieveText({ ...pythonFunctions, ...functionFilter }, freeFunction)).toMatch(shortFreeFunction);
+        } else {
+          // Prefer the lexical container on purpose; filtering must expose the
+          // same-span named expression without changing either raw kind.
+          const assignment = { code: assignmentCode };
+          const unfiltered = await retrieve({}, assignment);
+          const filtered = await retrieve(functionFilter, assignment);
+          expect(unfiltered.filter((hit) => hit.endsWith(":expression.ts"))).toEqual(["lexical_declaration:expression.ts"]);
+          expect(filtered.filter((hit) => hit.endsWith(":expression.ts"))).toEqual(["function:expression.ts"]);
         }
 
         const splitClass = path.join(root, "split-class.ts");
