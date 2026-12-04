@@ -599,14 +599,13 @@ impl CoverInput {
         &mut self,
         file_path: &str,
         row: &VerifiedFragment<'_>,
-        end: u32,
-        source: &str,
+        (end_line, source): (u32, &str),
         eol: &str,
         choices: &mut LayoutChoices,
         budget: &mut SnapshotReplay<'_>,
     ) -> Result<bool> {
         let start = row.chunk.start_line as usize - 1;
-        let end = end as usize - 1;
+        let end = end_line as usize - 1;
         let contained = if end < self.line_starts.len() {
             let end_offset = self
                 .line_starts
@@ -884,8 +883,7 @@ fn replay_cover(
                 if !input.include(
                     file_path,
                     row,
-                    rows[last].chunk.end_line,
-                    source,
+                    (rows[last].chunk.end_line, source),
                     eol,
                     &mut choices,
                     budget,
