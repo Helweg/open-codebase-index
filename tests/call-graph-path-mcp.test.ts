@@ -194,6 +194,55 @@ function runFifoProbe(mode: "query" | "blocking-control", root: string, query: s
   return promise;
 }
 
+it("uses persisted structural syntax for missing files without admitting a Zig struct method", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-structural-functions-")));
+  const structuralConfig = parseConfig({ ...config, include: ["**/*.ts", "**/*.zig"] });
+  const source = {
+    "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
+    "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
+    "split-export.ts": `export default function () {\n${Array.from({ length: 22 }, (_, i) =>
+      `  console.log("continuation evidence ${i}: ${"x".repeat(90)}");`,
+    ).join("\n")}\n}\n`,
+    "worker.zig": "pub const Worker = struct {\n    pub fn structMethod(self: *Worker) void { _ = self; }\n};\n",
+  };
+  for (const [file, text] of Object.entries(source)) fs.writeFileSync(path.join(root, file), text);
+  key = getIndexerCacheKey(root, host);
+  const writer = createMcpServer(root, structuralConfig, host);
+  try {
+    await getIndexerForProject(root, host).index();
+  } finally {
+    await writer.close();
+    await indexerCache.get(key)?.close();
+    indexerCache.delete(key);
+  }
+  fs.unlinkSync(path.join(root, "export.ts"));
+  fs.unlinkSync(path.join(root, "control.ts"));
+  fs.unlinkSync(path.join(root, "split-export.ts"));
+
+  server = createMcpServer(root, structuralConfig, host);
+  client = new Client({ name: "structural-function-filter-test", version: "1.0.0" });
+  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+  await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+  const search = async (query: string, chunkType?: "function") => {
+    const result = await client!.callTool({ name: "codebase_search", arguments: { query, chunkType, limit: 10 } });
+    const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+    expect(result.isError, text).not.toBe(true);
+    return text;
+  };
+
+  const unfiltered = await search("catalog evidence marker");
+  expect(unfiltered).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
+  expect(unfiltered).toMatch(/export_statement[^\n]*[/\\]control\.ts:1-1\b/);
+  const filtered = await search("catalog evidence marker", "function");
+  expect(filtered).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
+  expect(filtered).not.toContain("control.ts");
+  const continuation = /export_statement[^\n]*[/\\]split-export\.ts:10-21\b/;
+  expect(await search("continuation evidence")).toMatch(continuation);
+  expect(await search("continuation evidence", "function")).not.toMatch(continuation);
+  expect(await search("structMethod")).toMatch(/function_declaration "structMethod" in .*[/\\]worker\.zig:/);
+  expect(await search("structMethod", "function")).not.toContain("worker.zig");
+});
+
 it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {
   const savedRoot = process.env.OCBI_566_FIXTURE;
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-filter-")));

@@ -7536,14 +7536,14 @@ export class Indexer {
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? branchChunkIds : null,
-        ).filter(semanticCandidates.filter(isAllowedCandidate))
+        ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function")))
       : semanticCandidates;
     const ranked = rankSemanticOnlyResults(code, candidates, {
       rerankTopN: this.config.search.rerankTopN,
       limit,
       prioritizeSourcePaths: false,
     });
-    const filtered = (functionOnly ? ranked : ranked.filter(isAllowedCandidate)).slice(0, limit);
+    const filtered = ranked.filter(isAllowedCandidate).slice(0, limit);
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {

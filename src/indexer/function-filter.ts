@@ -25,18 +25,13 @@ const JS_WRAPPER_PROOF_KINDS = {
   for_in_statement: true,
 };
 
+function isJavaScriptFamily(language: string): boolean {
+  return language === "typescript" || language === "tsx" || language === "javascript" || language === "jsx";
+}
+
 function needsFunctionProof(kind: string, language: string): boolean {
-  switch (language) {
-    case "typescript":
-    case "tsx":
-    case "javascript":
-    case "jsx":
-      return Object.hasOwn(JS_WRAPPER_PROOF_KINDS, kind);
-    case "python":
-      return kind === "decorated_definition" || kind === "class_definition";
-    default:
-      return false;
-  }
+  if (isJavaScriptFamily(language)) return Object.hasOwn(JS_WRAPPER_PROOF_KINDS, kind);
+  return language === "python" && (kind === "decorated_definition" || kind === "class_definition");
 }
 
 // Provisional candidates still need a syntax-bearing prefix with indexed bytes.
@@ -47,9 +42,15 @@ export function matchesChunkType(metadata: ChunkMetadata, requested: string): bo
 
   switch (kind) {
     case "function_declaration":
-    case "function_item":
+      // Other grammars reuse this kind for methods, including Zig containers.
+      // Go and the JS family emit a distinct kind for methods.
+      return isJavaScriptFamily(metadata.language) || metadata.language === "go";
     case "arrow_function":
-      return true;
+      return isJavaScriptFamily(metadata.language);
+    case "function_item":
+      // Rust impl and trait bodies are not emitted as standalone chunks.
+      // The symbol lane is not subject to that traversal rule.
+      return metadata.language === "rust";
     case "function_definition":
       // Other grammars reuse this kind for methods (including GDScript's
       // implicit script class). Python symbol hits also need ownership checks.
@@ -91,17 +92,34 @@ export class FunctionWrapperFilter {
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const sourcePath = this.resolveSourcePath(storedPath);
     const source = await readRegularSource(sourcePath).catch(() => undefined);
-    if (source === undefined) return NO_FUNCTION_WRAPPERS;
-
-    const proofs: Array<{ headerCount: number; chunkKeys: string[] }> =
-      native.getFunctionWrapperChunkProofs(sourcePath, source);
-    if (proofs.length === 0) return NO_FUNCTION_WRAPPERS;
+    const proofs: Array<{ headerCount: number; chunkKeys: string[] }> | undefined =
+      source === undefined ? undefined : native.getFunctionWrapperChunkProofs(sourcePath, source);
+    if (proofs?.length === 0) return NO_FUNCTION_WRAPPERS;
+    const chunks = this.database.getChunksByFile(storedPath).filter((chunk) =>
+      chunk.nodeType !== undefined && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId)));
+    if (!proofs) {
+      const keys = new Set<string>();
+      for (const chunk of chunks) {
+        const { nodeType, sourceText, contentHash, startLine, endLine, language } = chunk;
+        if (!nodeType || sourceText === undefined || !needsFunctionProof(nodeType, language)) continue;
+        const standaloneProofs: Array<{ chunkKeys: [string, ...string[]] }> =
+          native.getFunctionWrapperChunkProofs(sourcePath, sourceText, true);
+        // The entire stored text must re-emit as one syntax-proven chunk of
+        // the same kind and hash. Coordinates in the reparse are chunk-local.
+        if (!standaloneProofs.some(({ chunkKeys }) => chunkKeys.length === 1
+          && chunkKeys[0].startsWith(`${nodeType}:1:`) && chunkKeys[0].endsWith(`:${contentHash}`))
+          || native.hashContent(sourceText) !== contentHash) continue;
+        // Do not reinterpret a known continuation as a standalone declaration.
+        if (chunks.some((previous) => previous.nodeType === nodeType && previous.name === chunk.name
+          && previous.startLine < startLine && previous.endLine >= startLine)) continue;
+        keys.add(wrapperKey(nodeType, startLine, endLine, contentHash));
+      }
+      return keys;
+    }
 
     const indexed = new Set<string>();
-    for (const chunk of this.database.getChunksByFile(storedPath)) {
-      if (chunk.nodeType && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId))) {
-        indexed.add(wrapperKey(chunk.nodeType, chunk.startLine, chunk.endLine, chunk.contentHash));
-      }
+    for (const { nodeType, startLine, endLine, contentHash } of chunks) {
+      if (nodeType) indexed.add(wrapperKey(nodeType, startLine, endLine, contentHash));
     }
 
     const keys = new Set<string>();

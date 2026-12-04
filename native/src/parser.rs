@@ -37,13 +37,18 @@ struct FunctionWrapper {
 struct FunctionProvenance {
     wrappers: Vec<FunctionWrapper>,
     final_chunk_indices: Vec<usize>,
+    require_complete_syntax: bool,
 }
 
 pub(crate) fn function_wrapper_chunk_proofs(
     file_path: &str,
     content: &str,
+    require_complete_syntax: bool,
 ) -> Result<Vec<crate::FunctionWrapperChunkProof>> {
-    let mut provenance = FunctionProvenance::default();
+    let mut provenance = FunctionProvenance {
+        require_complete_syntax,
+        ..Default::default()
+    };
     // The line-window setting only affects text fallback, which cannot emit wrappers.
     let chunks = parse_file_chunks(
         file_path,
@@ -59,6 +64,7 @@ pub(crate) fn function_wrapper_chunk_proofs(
     let FunctionProvenance {
         wrappers,
         final_chunk_indices,
+        ..
     } = provenance;
     Ok(wrappers
         .into_iter()
@@ -144,6 +150,13 @@ fn parse_file_chunks(
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
+    if function_wrappers
+        .as_ref()
+        .is_some_and(|proof| proof.require_complete_syntax)
+        && tree.root_node().has_error()
+    {
+        return Ok(Vec::new());
+    }
 
     extract_chunks(
         &tree,

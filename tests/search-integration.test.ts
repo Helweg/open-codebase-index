@@ -249,6 +249,43 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     );
   });
 
+  it("keeps excluded functions inside the similarity rerank window", async () => {
+    const root = path.join(tempDir, "similarity");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "first.ts"), "function firstCandidate() { return 1; }\n");
+    fs.writeFileSync(path.join(root, "second.ts"), "function secondCandidate() { return 2; }\n");
+    fs.writeFileSync(path.join(root, "third.ts"), "function exactThirdCandidate() { return 3; }\n");
+    // Docs intent boosts a name match only inside the rerank window; unlike
+    // identifier-only queries, it does not promote exact matches from the tail.
+    const query = "examples for exactThirdCandidate";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("firstCandidate") ? [1, 0, 0, 0]
+          : text.includes("secondCandidate") ? [0.8, 0.6, 0, 0]
+          : [0.6, 0.8, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 2 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const paths = async (options: { excludeFile?: string; chunkType?: string }) =>
+      (await indexer.findSimilar(query, 3, { filterByBranch: false, ...options }))
+        .map((result) => path.basename(result.filePath));
+    expect(await paths({ chunkType: "function" })).toEqual(["first.ts", "second.ts", "third.ts"]);
+    const excludeFirst = { excludeFile: path.join(root, "first.ts") };
+    expect(await paths(excludeFirst)).toEqual(["second.ts", "third.ts"]);
+    expect(await paths({ ...excludeFirst, chunkType: "function" })).toEqual(["second.ts", "third.ts"]);
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [

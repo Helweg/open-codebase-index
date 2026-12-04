@@ -89,9 +89,14 @@ pub struct FunctionWrapperChunkProof {
 pub fn get_function_wrapper_chunk_proofs(
     file_path: String,
     content: String,
+    require_complete_syntax: Option<bool>,
 ) -> Result<Vec<FunctionWrapperChunkProof>> {
-    parser::function_wrapper_chunk_proofs(&file_path, &content)
-        .map_err(|e| Error::from_reason(e.to_string()))
+    parser::function_wrapper_chunk_proofs(
+        &file_path,
+        &content,
+        require_complete_syntax.unwrap_or(false),
+    )
+    .map_err(|e| Error::from_reason(e.to_string()))
 }
 
 #[napi]
