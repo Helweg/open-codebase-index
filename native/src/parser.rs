@@ -848,7 +848,36 @@ fn replay_cover(
             input.text.clear();
             input.line_starts.clear();
             let mut complete = true;
-            for (&(first, last), merged) in plan.groups.iter().zip(&layouts) {
+            let mut site = 0..0;
+            let mut reverse_site = false;
+            for position in 0..plan.groups.len() {
+                if position == site.end {
+                    let (first, last) = plan.groups[position];
+                    let line = rows[first].chunk.start_line;
+                    let end = if rows[last].chunk.end_line == line {
+                        position
+                            + plan.groups[position..]
+                                .iter()
+                                .take_while(|&&(first, last)| {
+                                    rows[first].chunk.start_line == line
+                                        && rows[last].chunk.end_line == line
+                                })
+                                .count()
+                    } else {
+                        position + 1
+                    };
+                    // Same-line rows have no catalog column order. Try both
+                    // preferences independently at each evidenced line.
+                    site = position..end;
+                    reverse_site = site.len() > 1 && choices.choose(&[false, true]);
+                }
+                let index = if reverse_site {
+                    site.end - 1 - (position - site.start)
+                } else {
+                    position
+                };
+                let (first, last) = plan.groups[index];
+                let merged = &layouts[index];
                 let row = &rows[first];
                 restored.clear();
                 let source = if let Some((pieces, merged_inline)) = merged {

@@ -1255,16 +1255,23 @@ export function selectIndexableChunks<T extends { chunkType: string; documentLoc
   return selectChunksWithFileCoverage(indexableChunks, limit);
 }
 
+function matchesSearchPathFilters(
+  filePath: string,
+  options: Pick<SearchFilterOptions, "fileType" | "directory"> | undefined,
+  projectRoot: string,
+): boolean {
+  if (options?.fileType && !matchesFinalFileExtension(filePath, options.fileType)) {
+    return false;
+  }
+  return !options?.directory || isPathInCanonicalDirectory(filePath, options.directory, projectRoot);
+}
+
 function matchesHardSearchFilters(
   candidate: RankedCandidate,
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType && !matchesFinalFileExtension(candidate.metadata.filePath, options.fileType)) {
-    return false;
-  }
-
-  if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {
+  if (!matchesSearchPathFilters(candidate.metadata.filePath, options, projectRoot)) {
     return false;
   }
 
@@ -7587,13 +7594,18 @@ export class Indexer {
       return matchesHardSearchFilters(r, options, this.projectRoot);
     };
 
+    // Out-of-scope files cannot contribute results. Keep their ranking slots,
+    // but do not spend the shared source proof budget on them.
     const eligible = functionOnly
       ? new Set((await new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
           this.logger,
-        ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function"))))
+        ).filter(semanticCandidates.filter(({ metadata }) =>
+          metadata.filePath !== excludedStoredFile
+          && matchesSearchPathFilters(metadata.filePath, options, this.projectRoot)
+          && matchesChunkType(metadata, "function"))))
           .map(({ id }) => id))
       : undefined;
     const ranked = rankSemanticOnlyResults(code, semanticCandidates, {

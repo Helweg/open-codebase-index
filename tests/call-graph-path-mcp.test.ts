@@ -702,17 +702,21 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
   const query = "legacy layout replay marker";
   const leading = "\n".repeat(19);
   const statement = (i: number) => `console.log("adjacent${i} ${"s".repeat(90)}");`;
-  const block = (i: number, separator: string, nested = false) => [
+  const block = (i: number, separator: string, nested = false, trailing = statement(i)) => [
     `export function replay${i}() {`,
     ...Array.from({ length: 12 }, (_, line) => `  console.log("${query} ${i}:${line} ${"x".repeat(184)}");`),
     (nested ? `  (function nestedWitness(){ console.log("${"n".repeat(120)}"); })(); ${statement(i)} ` : "")
-      + `}${separator}${statement(i)}`,
+      + `}${separator}${trailing}`,
   ].join("\n");
   const mixed = `${leading}${block(0, " ")}\n\n${block(1, "")}\n`;
+  const longer = (i: number) => `console.log("longer${i} ${"l".repeat(130)}");`;
+  const mixedOrder = `${leading}${block(2, " ", false, `${longer(2)} ${statement(2)}`)}\n\n`
+    + `${block(3, " ", false, `${statement(3)} ${longer(3)}`)}\n`;
   const sources = {
     "nested.ts": `${leading}${block(0, " ", true)}\n`,
     "mixed.ts": mixed,
     "missing.ts": `0;${mixed}`,
+    "order.ts": mixedOrder,
     // The first tight join is in the second half of a 2^12-layout family.
     "over.ts": leading + Array.from({ length: 12 }, (_, i) => block(i, i % 2 ? " " : "")).join("\n\n") + "\n",
   };
@@ -736,6 +740,21 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
     server = createMcpServer(root, hybridConfig, host);
     const indexer = getIndexerForProject(root, host);
     await indexer.index();
+    const database = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
+    try {
+      const retained = database.getChunksByFile("order.ts");
+      expect(retained.filter(({ nodeType }) => nodeType === "export_statement")
+        .map(({ startLine, endLine }) => `${startLine}-${endLine}`))
+        .toEqual(["20-31", "29-33", "35-46", "44-48"]);
+      expect(retained.filter(({ nodeType }) => nodeType === "expression_statement")
+        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort())
+        .toEqual([
+          `33-33:${hashContent(longer(2))}`, `33-33:${hashContent(statement(2))}`,
+          `48-48:${hashContent(statement(3))}`, `48-48:${hashContent(longer(3))}`,
+        ].sort());
+    } finally {
+      database.close();
+    }
     client = new Client({ name: "legacy-layout-budget-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
@@ -747,7 +766,11 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
       return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.ts):(\d+-\d+)\b/g)]
         .map(([, file, span]) => `${file}:${span}`).sort();
     };
-    const expected = ["mixed.ts:20-31", "mixed.ts:29-33", "mixed.ts:35-46", "mixed.ts:44-48", "nested.ts:20-31", "nested.ts:29-33"];
+    const expected = [
+      "mixed.ts:20-31", "mixed.ts:29-33", "mixed.ts:35-46", "mixed.ts:44-48",
+      "nested.ts:20-31", "nested.ts:29-33",
+      "order.ts:20-31", "order.ts:29-33", "order.ts:35-46", "order.ts:44-48",
+    ];
     for (const [name, input] of tools) {
       const live = await rows(name, input, "function");
       expect(live, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
@@ -761,6 +784,70 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
       expect(indexer.getLogger().getLogs().slice(before)
         .filter(({ message }) => message === "Legacy function replay budget exhausted")
         .map(({ data }) => data?.filePath), name).toEqual(["over.ts"]);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each([
+  { scope: "directory", distractor: "earlier/a0.ts", filters: { directory: "kept" } },
+  { scope: "fileType", distractor: "kept/a0.js", filters: { fileType: "ts" } },
+  { scope: "excludeFile", distractor: "kept/a0.ts", filters: { excludeFile: "kept/a0.ts" } },
+])("keeps deleted wrapper windows when $scope excludes earlier replay work", async ({ scope, distractor, filters }) => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-scoped-replay-")));
+  const query = "scoped replay marker";
+  const block = (i: number) => [
+    `export function replay${i}() {`,
+    ...Array.from({ length: 12 }, (_, line) => `  console.log("${query} ${i}:${line} ${"x".repeat(154)}");`),
+    `} console.log("adjacent${i} ${"s".repeat(90)}");`,
+  ].join("\n");
+  const leading = "\n".repeat(19);
+  const target = "kept/z.ts";
+  // The discarded prefix makes the 9 independently joined statements
+  // unauthenticatable; four earlier snapshots spend the shared digest budget.
+  const drain = `0;${leading}${Array.from({ length: 9 }, (_, i) => block(i)).join("\n\n")}\n`;
+  const files = [distractor, "kept/a1.ts", "kept/a2.ts", "kept/a3.ts", target];
+  for (const file of files) {
+    const fullPath = path.join(root, file);
+    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
+    fs.writeFileSync(fullPath, file === target ? `${leading}${block(0)}\n` : drain);
+  }
+  const hybridConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts", "**/*.js"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6 },
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map((text) => ({
+      embedding: text.includes(query) ? [1, 0, 0, 0] : [0, 1, 0, 0],
+    })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, hybridConfig, host);
+    await getIndexerForProject(root, host).index();
+    client = new Client({ name: "scoped-replay-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    for (const file of files) fs.unlinkSync(path.join(root, file));
+
+    for (const [name, input] of [["codebase_search", { query }], ["find_similar", { code: query }]] as const) {
+      if (scope === "excludeFile" && name === "codebase_search") continue;
+      const rows = async (args: object) => {
+        const response = await client!.callTool({ name, arguments: { ...input, ...args, limit: 80 } });
+        const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(response.isError, text).not.toBe(true);
+        return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.[jt]s):(\d+-\d+)\b/g)]
+          .map(([, file, span]) => `${file}:${span}`).sort();
+      };
+      const expected = ["z.ts:20-31", "z.ts:29-33"];
+      expect(await rows(filters), name).toEqual(expect.arrayContaining(expected));
+      expect(await rows({ chunkType: "function" }), name).toEqual([]);
+      expect(await rows({ ...filters, chunkType: "function" }), name).toEqual(expected);
     }
   } finally {
     fetch.mockRestore();
