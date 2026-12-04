@@ -1,15 +1,45 @@
 import type { Database } from "../native/database.js";
 import type { ChunkMetadata, SymbolData } from "../native/types.js";
 import type { RankedCandidate } from "./search-ranking.js";
-import { readFile } from "node:fs/promises";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
 import { native } from "../native/binding.js";
 
-function isFunctionWrapper(kind: string): boolean {
-  return kind === "export_statement" || kind === "decorated_definition";
+// A merged chunk keeps its leading kind. Only the Python and JS/TS kinds
+// that can retain a wrapper's fragments need provisional source verification.
+const JS_WRAPPER_PROOF_KINDS = {
+  export_statement: true,
+  method_definition: true,
+  class_declaration: true,
+  interface_declaration: true,
+  type_alias_declaration: true,
+  enum_declaration: true,
+  lexical_declaration: true,
+  expression_statement: true,
+  if_statement: true,
+  for_statement: true,
+  return_statement: true,
+  try_statement: true,
+  while_statement: true,
+  statement_block: true,
+  for_in_statement: true,
+};
+
+function needsFunctionProof(kind: string, language: string): boolean {
+  switch (language) {
+    case "typescript":
+    case "tsx":
+    case "javascript":
+    case "jsx":
+      return Object.hasOwn(JS_WRAPPER_PROOF_KINDS, kind);
+    case "python":
+      return kind === "decorated_definition" || kind === "class_definition";
+    default:
+      return false;
+  }
 }
 
-// Wrappers pass the metadata check provisionally; the query-local filter
-// below verifies their indexed identity against the original syntax.
+// Provisional candidates still need a syntax-bearing prefix with indexed bytes.
 export function matchesChunkType(metadata: ChunkMetadata, requested: string): boolean {
   const kind: string = metadata.chunkType;
   if (kind === requested) return true;
@@ -21,10 +51,27 @@ export function matchesChunkType(metadata: ChunkMetadata, requested: string): bo
     case "arrow_function":
       return true;
     case "function_definition":
-      // These grammars also use this kind for out-of-line methods.
-      return metadata.language !== "cpp" && metadata.language !== "metal";
+      // Other grammars reuse this kind for methods (including GDScript's
+      // implicit script class). Python symbol hits also need ownership checks.
+      return metadata.language === "python" || metadata.language === "bash"
+        || metadata.language === "c" || metadata.language === "php";
     default:
-      return isFunctionWrapper(kind);
+      return needsFunctionProof(kind, metadata.language);
+  }
+}
+
+async function readRegularSource(sourcePath: string): Promise<string | undefined> {
+  try {
+    // Opening a FIFO for reading without O_NONBLOCK can hang before fstat.
+    const file = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+    try {
+      if (!(await file.stat()).isFile()) return undefined;
+      return await file.readFile("utf8");
+    } finally {
+      await file.close();
+    }
+  } catch {
+    return undefined;
   }
 }
 
@@ -47,7 +94,7 @@ export class FunctionWrapperFilter {
 
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const sourcePath = this.resolveSourcePath(storedPath);
-    const source = await readFile(sourcePath, "utf8").catch(() => undefined);
+    const source = await readRegularSource(sourcePath);
     if (source === undefined) return NO_FUNCTION_WRAPPERS;
 
     const proofs: Array<{ headerCount: number; chunkKeys: string[] }> =
@@ -56,8 +103,7 @@ export class FunctionWrapperFilter {
 
     const indexed = new Set<string>();
     for (const chunk of this.database.getChunksByFile(storedPath)) {
-      if (chunk.nodeType && isFunctionWrapper(chunk.nodeType)
-        && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId))) {
+      if (chunk.nodeType && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId))) {
         indexed.add(wrapperKey(chunk.nodeType, chunk.startLine, chunk.endLine, chunk.contentHash));
       }
     }
@@ -93,7 +139,7 @@ export class FunctionWrapperFilter {
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
     let filesToRead: Set<string> | undefined;
     for (const { metadata } of candidates) {
-      if (isFunctionWrapper(metadata.chunkType) && !this.keysByFile.has(metadata.filePath)) {
+      if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
         (filesToRead ??= new Set()).add(metadata.filePath);
       }
     }
@@ -112,7 +158,7 @@ export class FunctionWrapperFilter {
         return kind === "function_definition" && metadata.language === "python"
           && this.isFreePythonFunction(id, metadata.filePath);
       }
-      return !isFunctionWrapper(kind)
+      return !needsFunctionProof(kind, metadata.language)
         || this.keysByFile.get(metadata.filePath)?.has(
           wrapperKey(kind, metadata.startLine, metadata.endLine, metadata.hash),
         );

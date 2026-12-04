@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. In code search, short Python free functions can also match by indexed symbol. Ambiguous wrapped chunks are omitted when available source cannot be verified against indexed chunks.
+- **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. In code search, short Python free functions can also match by indexed symbol. Wrapped functions can match chunks merged behind another declaration when regular source files prove the indexed bytes; unverifiable chunks are omitted.
 - **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.0 and `minimatch` 11.0.8.
 - **PDF indexing**: Retry unchanged PDFs on the next indexing run after a temporary parser failure.
 - **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.

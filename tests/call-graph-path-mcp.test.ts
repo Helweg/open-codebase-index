@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { IndexerCacheKey } from "../src/tools/operation-runtime.js";
+import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -168,6 +169,11 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       "split-class.ts": `export default class {\n  static {\n${sharedBody}\n  }\n}\n`,
       "merged.ts": 'export function first() { return "first merged function"; }\nexport interface FollowingControl { description: string; }\n',
       "merged-reverse.ts": 'export interface PrecedingControl { description: string; }\nexport function last() { return "last merged function"; }\n',
+      "merged-interface.ts": 'interface LeadingControl { description: string; handler: () => void; }\nexport function afterInterface() { return "merged behind an interface"; }\n',
+      "plain-interface.ts": 'interface StandaloneControl { description: string; handler: () => void; }\n',
+      "merged-lexical.ts": 'const leadingValue = "small lexical chunk that can retain its kind after merging";\nexport function afterValue() { return "merged behind a lexical declaration"; }\n',
+      "merged-class.py": 'class LeadingPythonControl:\n    description = "leading class fixture"\n@trace\ndef after_class():\n    return "merged behind a Python class"\n',
+      "node.gd": 'extends Node\n\nfunc _ready():\n    print("GDScript lifecycle method; the script itself is a class")\n',
       "split.ts": `export function split() {\n${Array.from({ length: 22 }, (_, i) =>
         `  console.log("split export function fixture line ${i}: ${"x".repeat(90)}");`,
       ).join("\n")}\n}\n`,
@@ -176,7 +182,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   const fixtureConfig = parseConfig({
     embeddingProvider: "custom",
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-    include: ["**/*.ts", "**/*.py"],
+    include: ["**/*.ts", "**/*.py", "**/*.gd"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
     search: { minScore: 0 },
   });
@@ -240,6 +246,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         "function_definition:ordinary.py",
         "method_definition:class.ts",
         ...(!savedRoot ? [
+          "class_definition:merged-class.py",
           "class_definition:python-class.py",
           "decorated_definition:decorated-class.py",
           "decorated_definition:decorated.py",
@@ -253,10 +260,15 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "export_statement:split.ts",
           "export_statement:split.ts",
           "export_statement:split.ts",
+          "function_definition:node.gd",
+          "interface_declaration:merged-interface.ts",
+          "interface_declaration:plain-interface.ts",
+          "lexical_declaration:merged-lexical.ts",
         ] : []),
       ].sort());
       expect(await retrieve({ fileType: "py" }), name).toEqual([
         ...(!savedRoot ? [
+          "class_definition:merged-class.py",
           "class_definition:python-class.py",
           "decorated_definition:decorated-class.py",
           "decorated_definition:decorated.py",
@@ -271,6 +283,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         "function_declaration:ordinary.ts",
         "function_definition:ordinary.py",
         ...(!savedRoot ? [
+          "class_definition:merged-class.py",
           "decorated_definition:decorated.py",
           "export_statement:anonymous.ts",
           "export_statement:merged-reverse.ts",
@@ -278,6 +291,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "export_statement:split.ts",
           "export_statement:split.ts",
           "export_statement:split.ts",
+          "interface_declaration:merged-interface.ts",
+          "lexical_declaration:merged-lexical.ts",
         ] : []),
       ];
       const functionFilter = { chunkType: "function" };
@@ -305,6 +320,16 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         } finally {
           fs.writeFileSync(splitClass, files["split-class.ts"]!);
         }
+
+        const mergedInterface = path.join(root, "merged-interface.ts");
+        try {
+          fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!.replace("LeadingControl", "EditedControl"));
+          expect.soft(await retrieve(functionFilter), `${name}: stale merged bytes`).toEqual(
+            expectedFunctions.filter((hit) => hit !== "interface_declaration:merged-interface.ts"),
+          );
+        } finally {
+          fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!);
+        }
       }
 
       const exported = path.join(root, "exported.ts");
@@ -324,6 +349,32 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         fs.writeFileSync(exported, files["exported.ts"]);
         fs.writeFileSync(exportedInterface, files["interface.ts"]);
         fs.writeFileSync(ordinary, files["ordinary.ts"]);
+      }
+
+      if (!savedRoot && (process.platform === "darwin" || process.platform === "linux")) {
+        fs.unlinkSync(exported);
+        try {
+          execFileSync("mkfifo", [exported]);
+          // Keep the FIFO open in both directions so even a regressed blocking
+          // read can finish when the deadline closes the last writer.
+          // Use a real deadline only to release the kernel read on regression.
+          const keeper = fs.openSync(exported, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
+          let waitedForWriter = false;
+          const release = setTimeout(() => {
+            waitedForWriter = true;
+            fs.closeSync(keeper);
+          }, 1_000);
+          try {
+            expect.soft(await retrieve(functionFilter), `${name}: non-regular source`).toEqual(withoutExported);
+            expect.soft(waitedForWriter, `${name}: must not wait for FIFO EOF`).toBe(false);
+          } finally {
+            clearTimeout(release);
+            if (!waitedForWriter) fs.closeSync(keeper);
+          }
+        } finally {
+          if (fs.existsSync(exported)) fs.unlinkSync(exported);
+          fs.writeFileSync(exported, files["exported.ts"]);
+        }
       }
     }
   } finally {

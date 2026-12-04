@@ -52,14 +52,13 @@ pub(crate) fn function_wrapper_chunk_proofs(
         crate::DEFAULT_LINES_PER_CHUNK as usize,
         Some(&mut provenance),
     )?;
+    if provenance.wrappers.is_empty() {
+        return Ok(Vec::new());
+    }
+    // A wrapper fragment can merge into a preceding chunk of another kind.
+    // Only starts reached through the wrapper's recorded fragments become proofs.
     let chunks_by_start: HashMap<_, _> = chunks
         .iter()
-        .filter(|chunk| {
-            matches!(
-                chunk.chunk_type.as_str(),
-                "export_statement" | "decorated_definition"
-            )
-        })
         .map(|chunk| ((chunk.start_line, chunk.start_col), chunk))
         .collect();
     let FunctionProvenance {
