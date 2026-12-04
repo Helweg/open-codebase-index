@@ -194,30 +194,66 @@ function runFifoProbe(mode: "query" | "blocking-control", root: string, query: s
   return promise;
 }
 
-it("uses persisted structural syntax for missing files without admitting a Zig struct method", async () => {
+it("proves persisted structural function syntax after source drift without admitting detached text or a Zig method", async () => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-structural-functions-")));
   const structuralConfig = parseConfig({ ...config, include: ["**/*.ts", "**/*.zig"] });
+  // The legacy splitter skips the short opening and closing windows of the
+  // template. Both sources retain the same two overlapping windows at 10–21
+  // and 19–30; the missing opening is the only syntax that distinguishes them.
+  const ambiguousWindows = [
+    "export default", "()=>{", "",
+    `void "detached template evidence ${"x".repeat(1100)}";`,
+    ...Array<string>(7).fill(""),
+    `return "${"y".repeat(1100)}";`,
+    ...Array<string>(8).fill(""), "};",
+  ].join("\n");
+  const detachedFunction = `${"\n".repeat(9)}${ambiguousWindows}\n`;
+  const detachedTemplate = `export default \`\n${"\n".repeat(8)}${ambiguousWindows}\n\`;\n`;
+  const singleWindow = [
+    "export default", "()=>{", "",
+    `return "single unanchored window ${"z".repeat(2200)}";`,
+    ...Array<string>(7).fill(""), "};",
+  ].join("\n");
   const source = {
     "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
     "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
     "split-export.ts": `export default function () {\n${Array.from({ length: 22 }, (_, i) =>
       `  console.log("continuation evidence ${i}: ${"x".repeat(90)}");`,
     ).join("\n")}\n}\n`,
+    "siblings.ts": `export interface Shared {\n${Array.from({ length: 10 }, (_, i) =>
+      `  value${i}: string;`,
+    ).join("\n")}\n} export function Shared() {\n  const value = "same line sibling evidence";\n  console.log(value);\n  return value;\n}\n`,
+    "ambiguous-function.ts": detachedFunction,
+    "ambiguous-template.ts": detachedFunction,
+    "detached-template.ts": `export default \`\n${"\n".repeat(8)}${singleWindow}\n\`;\n`,
+    "invalid.ts": "export const = ;\n",
     "worker.zig": "pub const Worker = struct {\n    pub fn structMethod(self: *Worker) void { _ = self; }\n};\n",
   };
   for (const [file, text] of Object.entries(source)) fs.writeFileSync(path.join(root, file), text);
   key = getIndexerCacheKey(root, host);
   const writer = createMcpServer(root, structuralConfig, host);
+  // Swap only the parser's read, not discovery and hashing. Even a matching
+  // discovery hash cannot distinguish those two stored windows after reopen.
+  const readFile = fs.promises.readFile;
+  const read = vi.spyOn(fs.promises, "readFile").mockImplementation(async (...args) =>
+    args[0] === path.join(root, "ambiguous-template.ts") ? Buffer.from(detachedTemplate) : readFile(...args));
   try {
     await getIndexerForProject(root, host).index();
+    expect(read.mock.calls.filter(([file]) => file === path.join(root, "ambiguous-template.ts"))).toHaveLength(1);
   } finally {
+    read.mockRestore();
     await writer.close();
     await indexerCache.get(key)?.close();
     indexerCache.delete(key);
   }
-  fs.unlinkSync(path.join(root, "export.ts"));
+  fs.writeFileSync(path.join(root, "export.ts"), "export default class Stale {}\n");
   fs.unlinkSync(path.join(root, "control.ts"));
   fs.unlinkSync(path.join(root, "split-export.ts"));
+  fs.unlinkSync(path.join(root, "siblings.ts"));
+  fs.unlinkSync(path.join(root, "detached-template.ts"));
+  for (const file of ["ambiguous-function.ts", "ambiguous-template.ts"]) {
+    fs.writeFileSync(path.join(root, file), `class Stale {}\n${"\n".repeat(30)}`);
+  }
 
   server = createMcpServer(root, structuralConfig, host);
   client = new Client({ name: "structural-function-filter-test", version: "1.0.0" });
@@ -234,11 +270,24 @@ it("uses persisted structural syntax for missing files without admitting a Zig s
   expect(unfiltered).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
   expect(unfiltered).toMatch(/export_statement[^\n]*[/\\]control\.ts:1-1\b/);
   const filtered = await search("catalog evidence marker", "function");
-  expect(filtered).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
+  expect.soft(filtered).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
   expect(filtered).not.toContain("control.ts");
+  fs.unlinkSync(path.join(root, "export.ts"));
+  expect.soft(await search("catalog evidence marker", "function")).toMatch(/export_statement[^\n]*[/\\]export\.ts:1-1\b/);
   const continuation = /export_statement[^\n]*[/\\]split-export\.ts:10-21\b/;
   expect(await search("continuation evidence")).toMatch(continuation);
-  expect(await search("continuation evidence", "function")).not.toMatch(continuation);
+  expect.soft(await search("continuation evidence", "function")).toMatch(continuation);
+  expect(await search("same line sibling evidence")).toMatch(/export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/);
+  expect.soft(await search("same line sibling evidence", "function")).toMatch(
+    /export_statement "Shared" in .*[/\\]siblings\.ts:12-16\b/,
+  );
+  const detached = /export_statement[^\n]*[/\\]ambiguous-(?:function|template)\.ts:10-21\b/g;
+  const unfilteredDetached = await search("detached template evidence");
+  expect(unfilteredDetached.match(detached) ?? [], unfilteredDetached).toHaveLength(2);
+  expect.soft(await search("detached template evidence", "function")).not.toMatch(/[/\\]ambiguous-(?:function|template)\.ts:/);
+  const single = /export_statement[^\n]*[/\\]detached-template\.ts:10-21\b/;
+  expect(await search("single unanchored window")).toMatch(single);
+  expect.soft(await search("single unanchored window", "function")).not.toContain("detached-template.ts");
   expect(await search("structMethod")).toMatch(/function_declaration "structMethod" in .*[/\\]worker\.zig:/);
   expect(await search("structMethod", "function")).not.toContain("worker.zig");
 });

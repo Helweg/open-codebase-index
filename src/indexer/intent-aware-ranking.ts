@@ -484,10 +484,11 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
   return nested && (sameNamedSymbol || eitherWeakContainer);
 }
 
-function deduplicateEvidence(entries: ScoredCandidate[]): ScoredCandidate[] {
+function deduplicateEvidence(entries: ScoredCandidate[], eligible?: ReadonlySet<string>): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
   for (const entry of entries) {
+    if (eligible && !eligible.has(entry.candidate.id)) continue;
     const filePath = normalizePath(entry.candidate.metadata.filePath);
     const existing = byFile.get(filePath);
     if (existing?.some((other) => areDuplicateFileEvidence(other.candidate, entry.candidate))) continue;
@@ -536,9 +537,12 @@ export function rankIntentAwareCandidates(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean },
+  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; eligibleIds?: ReadonlySet<string> },
 ): RankedCandidate[] {
-  if (rerankTopN <= 0 || candidates.length <= 1) return candidates;
+  const eligible = options?.eligibleIds;
+  if (rerankTopN <= 0 || candidates.length <= 1) {
+    return eligible ? candidates.filter(({ id }) => eligible.has(id)) : candidates;
+  }
   const intent = analyzeQueryIntent(query);
   if (options?.prioritizeSourcePaths !== undefined && options.prioritizeSourcePaths !== intent.preferSourcePaths) {
     intent.preferSourcePaths = options.prioritizeSourcePaths;
@@ -559,7 +563,9 @@ export function rankIntentAwareCandidates(
     originalIndex: topN + index,
     nameMatch: nameMatchStrength(candidate.metadata.name, intent.identifierHints),
   }));
-  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail]);
+  // Keep the original scoring positions. Remove ineligible evidence only
+  // before span deduplication can let it hide an eligible result.
+  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");

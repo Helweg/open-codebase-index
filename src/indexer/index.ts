@@ -7529,19 +7529,19 @@ export class Indexer {
       return matchesHardSearchFilters(r, options, this.projectRoot);
     };
 
-    // Same-span deduplication can otherwise keep a lexical container and
-    // discard its named function expression before the filter sees either.
-    const candidates = functionOnly
-      ? await new FunctionWrapperFilter(
+    const eligible = functionOnly
+      ? new Set((await new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? branchChunkIds : null,
-        ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function")))
-      : semanticCandidates;
-    const ranked = rankSemanticOnlyResults(code, candidates, {
+        ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function"))))
+          .map(({ id }) => id))
+      : undefined;
+    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
       rerankTopN: this.config.search.rerankTopN,
       limit,
       prioritizeSourcePaths: false,
+      eligibleIds: eligible,
     });
     const filtered = ranked.filter(isAllowedCandidate).slice(0, limit);
 

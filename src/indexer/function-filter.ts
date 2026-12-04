@@ -79,6 +79,7 @@ function wrapperKey(kind: string, startLine: number, endLine: number, hash: stri
 const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
 
 export class FunctionWrapperFilter {
+  private branches: string[] | undefined;
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
   private readonly pythonSymbolsByFile = new Map<string, SymbolData[]>();
 
@@ -92,30 +93,12 @@ export class FunctionWrapperFilter {
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const sourcePath = this.resolveSourcePath(storedPath);
     const source = await readRegularSource(sourcePath).catch(() => undefined);
-    const proofs: Array<{ headerCount: number; chunkKeys: string[] }> | undefined =
-      source === undefined ? undefined : native.getFunctionWrapperChunkProofs(sourcePath, source);
-    if (proofs?.length === 0) return NO_FUNCTION_WRAPPERS;
+    const proofs: Array<{ headerCount: number; chunkKeys: string[] }> = source === undefined
+      ? []
+      : native.getFunctionWrapperChunkProofs(sourcePath, source);
     const chunks = this.database.getChunksByFile(storedPath).filter((chunk) =>
       chunk.nodeType !== undefined && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId)));
-    if (!proofs) {
-      const keys = new Set<string>();
-      for (const chunk of chunks) {
-        const { nodeType, sourceText, contentHash, startLine, endLine, language } = chunk;
-        if (!nodeType || sourceText === undefined || !needsFunctionProof(nodeType, language)) continue;
-        const standaloneProofs: Array<{ chunkKeys: [string, ...string[]] }> =
-          native.getFunctionWrapperChunkProofs(sourcePath, sourceText, true);
-        // The entire stored text must re-emit as one syntax-proven chunk of
-        // the same kind and hash. Coordinates in the reparse are chunk-local.
-        if (!standaloneProofs.some(({ chunkKeys }) => chunkKeys.length === 1
-          && chunkKeys[0].startsWith(`${nodeType}:1:`) && chunkKeys[0].endsWith(`:${contentHash}`))
-          || native.hashContent(sourceText) !== contentHash) continue;
-        // Do not reinterpret a known continuation as a standalone declaration.
-        if (chunks.some((previous) => previous.nodeType === nodeType && previous.name === chunk.name
-          && previous.startLine < startLine && previous.endLine >= startLine)) continue;
-        keys.add(wrapperKey(nodeType, startLine, endLine, contentHash));
-      }
-      return keys;
-    }
+    if (chunks.length === 0) return NO_FUNCTION_WRAPPERS;
 
     const indexed = new Set<string>();
     for (const { nodeType, startLine, endLine, contentHash } of chunks) {
@@ -128,6 +111,24 @@ export class FunctionWrapperFilter {
         for (const key of chunkKeys) {
           if (indexed.has(key)) keys.add(key);
         }
+      }
+    }
+    const retained = chunks.filter(({ sourceText, documentKind }) => sourceText !== undefined && !documentKind);
+    if (retained.some(({ nodeType, language, startLine, endLine, contentHash }) =>
+      nodeType && needsFunctionProof(nodeType, language) && !keys.has(wrapperKey(nodeType, startLine, endLine, contentHash))
+    )) {
+      // The same stored path can have rows from different snapshots. Prove
+      // each set of fragments within one persisted branch membership, never
+      // using an overlapping row (or same-line witness) from another branch.
+      this.branches ??= this.database.getAllBranches();
+      for (const branch of this.branches) {
+        const fragments = retained.flatMap(({ chunkId, nodeType, name, startLine, endLine, contentHash, sourceText }) =>
+          this.database.chunkExistsOnBranch(branch, chunkId)
+            ? [{ kind: nodeType, name, startLine, endLine, hash: contentHash, source: sourceText }]
+            : []);
+        if (fragments.length === 0) continue;
+        const persistedKeys: string[] = native.getPersistedFunctionWrapperChunkKeys(sourcePath, fragments);
+        for (const key of persistedKeys) keys.add(key);
       }
     }
     return keys;

@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 #[cfg(debug_assertions)]
@@ -17,6 +17,8 @@ const MIN_CHUNK_SIZE: usize = 50;
 const MAX_CHUNK_SIZE: usize = 2000;
 const TARGET_CHUNK_SIZE: usize = 500;
 const OVERLAP_LINES: usize = 3;
+const SPLIT_WINDOW_LINES: usize = TARGET_CHUNK_SIZE / 40;
+const SPLIT_STEP_LINES: usize = SPLIT_WINDOW_LINES - OVERLAP_LINES;
 
 pub fn parse_file_internal(
     file_path: &str,
@@ -31,6 +33,7 @@ type ChunkStart = (u32, u32);
 struct FunctionWrapper {
     header_last_fragment: usize,
     fragments: std::ops::Range<usize>,
+    whole_input: bool,
 }
 
 #[derive(Default)]
@@ -44,6 +47,8 @@ pub(crate) fn function_wrapper_chunk_proofs(
     file_path: &str,
     content: &str,
     require_complete_syntax: bool,
+    require_whole_input: bool,
+    line_offset: u32,
 ) -> Result<Vec<crate::FunctionWrapperChunkProof>> {
     let mut provenance = FunctionProvenance {
         require_complete_syntax,
@@ -68,6 +73,7 @@ pub(crate) fn function_wrapper_chunk_proofs(
     } = provenance;
     Ok(wrappers
         .into_iter()
+        .filter(|wrapper| !require_whole_input || wrapper.whole_input)
         .map(|wrapper| {
             let first = final_chunk_indices[wrapper.fragments.start];
             let last = final_chunk_indices[wrapper.fragments.end - 1];
@@ -79,8 +85,8 @@ pub(crate) fn function_wrapper_chunk_proofs(
                     format!(
                         "{}:{}:{}:{}",
                         chunk.chunk_type,
-                        chunk.start_line,
-                        chunk.end_line,
+                        chunk.start_line + line_offset,
+                        chunk.end_line + line_offset,
                         crate::hasher::xxhash_content(&chunk.content),
                     )
                 })
@@ -91,6 +97,142 @@ pub(crate) fn function_wrapper_chunk_proofs(
             }
         })
         .collect())
+}
+
+struct VerifiedFragment<'a> {
+    chunk: &'a crate::PersistedFunctionChunk,
+    lines: Vec<&'a str>,
+}
+
+impl VerifiedFragment<'_> {
+    fn key(&self) -> String {
+        let chunk = self.chunk;
+        format!(
+            "{}:{}:{}:{}",
+            chunk.kind, chunk.start_line, chunk.end_line, chunk.hash
+        )
+    }
+}
+
+pub(crate) fn persisted_function_wrapper_chunk_keys(
+    file_path: &str,
+    chunks: &[crate::PersistedFunctionChunk],
+) -> Result<Vec<String>> {
+    let fragments: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| {
+            let lines: Vec<_> = chunk.source.split('\n').collect();
+            if chunk.start_line == 0
+                || chunk.end_line.checked_sub(chunk.start_line)? as usize + 1 != lines.len()
+                || crate::hasher::xxhash_content(&chunk.source) != chunk.hash
+            {
+                return None;
+            }
+            Some(VerifiedFragment { chunk, lines })
+        })
+        .collect();
+    let mut by_start = HashMap::<_, Vec<_>>::new();
+    let mut by_end = HashMap::<_, Vec<_>>::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        by_start
+            .entry(fragment.chunk.start_line)
+            .or_default()
+            .push(index);
+        by_end
+            .entry(fragment.chunk.end_line)
+            .or_default()
+            .push(index);
+    }
+    let mut keys = Vec::new();
+    'anchors: for (index, first) in fragments.iter().enumerate() {
+        let chunk = first.chunk;
+        if !matches!(
+            chunk.kind.as_str(),
+            "export_statement" | "decorated_definition"
+        ) {
+            continue;
+        }
+        // A noninitial window begins at column zero, at least one stride
+        // into the file, and includes at least one line after the overlap.
+        // A branch-owned sibling ending on this line can also contradict a
+        // column-zero start: its last bytes must occur in that full first line.
+        let anchored = chunk.start_line <= SPLIT_STEP_LINES as u32
+            || first.lines.len() <= OVERLAP_LINES
+            || by_end.get(&chunk.start_line).is_some_and(|siblings| {
+                siblings.iter().any(|&sibling| {
+                    let preceding = &fragments[sibling];
+                    preceding.chunk.start_line < chunk.start_line
+                        && preceding.lines.last().is_some_and(|tail| {
+                            let tail = tail.trim_end_matches('\r');
+                            !tail.is_empty() && !first.lines[0].contains(tail)
+                        })
+                })
+            });
+        if !anchored {
+            continue;
+        }
+        let first_key = first.key();
+        let line_offset = chunk.start_line - 1;
+        let standalone =
+            function_wrapper_chunk_proofs(file_path, &chunk.source, true, true, line_offset)?;
+        if standalone
+            .iter()
+            .any(|proof| proof.chunk_keys == [first_key.as_str()])
+        {
+            keys.push(first_key);
+            continue;
+        }
+
+        // Reconstruct only contiguous original windows. A gap (including
+        // an opening window skipped by the minimum size) supplies no bytes.
+        let mut current = index;
+        let mut rest = Vec::new();
+        while fragments[current].lines.len() == SPLIT_WINDOW_LINES {
+            let window = &fragments[current];
+            let next_line = window.chunk.start_line + SPLIT_STEP_LINES as u32;
+            let Some(options) = by_start.get(&next_line) else {
+                break;
+            };
+            let mut matching = options.iter().copied().filter(|&next| {
+                let next = &fragments[next];
+                next.chunk.kind == chunk.kind
+                    && next.chunk.name == chunk.name
+                    && (OVERLAP_LINES + 1..=SPLIT_WINDOW_LINES).contains(&next.lines.len())
+                    && window.lines[SPLIT_STEP_LINES..] == next.lines[..OVERLAP_LINES]
+            });
+            let Some(next) = matching.next() else {
+                break;
+            };
+            if matching.next().is_some() {
+                continue 'anchors;
+            }
+            rest.push(next);
+            current = next;
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let mut source = chunk.source.clone();
+        let mut expected = Vec::with_capacity(rest.len() + 1);
+        expected.push(first_key);
+        for next in rest {
+            let next = &fragments[next];
+            for line in &next.lines[OVERLAP_LINES..] {
+                source.push('\n');
+                source.push_str(line);
+            }
+            expected.push(next.key());
+        }
+        // Overlap is only a way to recover bytes. Admission requires a
+        // complete declaration in those bytes that re-emits every exact row.
+        if function_wrapper_chunk_proofs(file_path, &source, true, true, line_offset)?
+            .iter()
+            .any(|proof| proof.chunk_keys == expected)
+        {
+            keys.extend(expected);
+        }
+    }
+    Ok(keys)
 }
 
 fn parse_file_chunks(
@@ -706,6 +848,7 @@ fn extract_semantic_nodes(
                                 wrappers.push(FunctionWrapper {
                                     header_last_fragment: first + offset,
                                     fragments: first..chunks.len(),
+                                    whole_input: start_byte == 0 && end_byte == source.len(),
                                 });
                                 break;
                             }
@@ -1641,12 +1784,8 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
         return;
     }
 
-    let lines_per_chunk = TARGET_CHUNK_SIZE / 40;
-    let step_size = if lines_per_chunk > OVERLAP_LINES {
-        lines_per_chunk - OVERLAP_LINES
-    } else {
-        lines_per_chunk
-    };
+    let lines_per_chunk = SPLIT_WINDOW_LINES;
+    let step_size = SPLIT_STEP_LINES;
     let mut start = 0;
 
     while start < total_lines {

@@ -45,6 +45,7 @@ interface SemanticRankOptions {
   rerankTopN: number;
   limit: number;
   prioritizeSourcePaths?: boolean;
+  eligibleIds?: ReadonlySet<string>;
 }
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
@@ -338,7 +339,8 @@ export function rankSemanticOnlyResults(
 ): RankedCandidate[] {
   const overfetchLimit = Math.max(options.limit * 4, options.limit);
   const bounded = semanticResults.slice(0, overfetchLimit);
-  return rerankResults(query, bounded, options.rerankTopN, {
+  return rankIntentAwareCandidates(query, bounded, options.rerankTopN, {
     prioritizeSourcePaths: options.prioritizeSourcePaths ?? false,
+    eligibleIds: options.eligibleIds,
   });
 }

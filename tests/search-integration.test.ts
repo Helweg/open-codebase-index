@@ -249,12 +249,17 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     );
   });
 
-  it("keeps excluded functions inside the similarity rerank window", async () => {
+  it.each([
+    { firstKind: "function", firstSource: "function firstCandidate() { return 1; }\n",
+      functionHits: ["first.ts", "second.ts", "third.ts"] },
+    { firstKind: "class", firstSource: "class firstCandidate { readonly control = 'original first vector hit'; }\n",
+      functionHits: ["second.ts", "third.ts"] },
+  ])("keeps a first-ranked $firstKind in its similarity rerank slot", async ({ firstSource, functionHits }) => {
     const root = path.join(tempDir, "similarity");
     fs.mkdirSync(root);
-    fs.writeFileSync(path.join(root, "first.ts"), "function firstCandidate() { return 1; }\n");
-    fs.writeFileSync(path.join(root, "second.ts"), "function secondCandidate() { return 2; }\n");
-    fs.writeFileSync(path.join(root, "third.ts"), "function exactThirdCandidate() { return 3; }\n");
+    fs.writeFileSync(path.join(root, "first.ts"), firstSource);
+    fs.writeFileSync(path.join(root, "second.ts"), "const b=function secondCandidate(){};\n");
+    fs.writeFileSync(path.join(root, "third.ts"), "const c=function exactThirdCandidate(){};\n");
     // Docs intent boosts a name match only inside the rerank window; unlike
     // identifier-only queries, it does not promote exact matches from the tail.
     const query = "examples for exactThirdCandidate";
@@ -280,7 +285,8 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     const paths = async (options: { excludeFile?: string; chunkType?: string }) =>
       (await indexer.findSimilar(query, 3, { filterByBranch: false, ...options }))
         .map((result) => path.basename(result.filePath));
-    expect(await paths({ chunkType: "function" })).toEqual(["first.ts", "second.ts", "third.ts"]);
+    expect(await paths({})).toEqual(["first.ts", "second.ts", "third.ts"]);
+    expect(await paths({ chunkType: "function" })).toEqual(functionHits);
     const excludeFirst = { excludeFile: path.join(root, "first.ts") };
     expect(await paths(excludeFirst)).toEqual(["second.ts", "third.ts"]);
     expect(await paths({ ...excludeFirst, chunkType: "function" })).toEqual(["second.ts", "third.ts"]);
