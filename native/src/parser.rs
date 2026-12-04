@@ -6,7 +6,7 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{LazyLock, Mutex};
 #[cfg(debug_assertions)]
@@ -29,15 +29,14 @@ pub fn parse_file_internal(
 type ChunkStart = (u32, u32);
 
 struct FunctionWrapper {
-    start: ChunkStart,
-    header_end: ChunkStart,
-    fragments: Vec<ChunkStart>,
+    header_last_fragment: usize,
+    fragments: std::ops::Range<usize>,
 }
 
 #[derive(Default)]
 struct FunctionProvenance {
     wrappers: Vec<FunctionWrapper>,
-    merged_starts: HashMap<ChunkStart, ChunkStart>,
+    final_chunk_indices: Vec<usize>,
 }
 
 pub(crate) fn function_wrapper_chunk_proofs(
@@ -55,57 +54,35 @@ pub(crate) fn function_wrapper_chunk_proofs(
     if provenance.wrappers.is_empty() {
         return Ok(Vec::new());
     }
-    // A wrapper fragment can merge into a preceding chunk of another kind.
-    // Only starts reached through the wrapper's recorded fragments become proofs.
-    let chunks_by_start: HashMap<_, _> = chunks
-        .iter()
-        .map(|chunk| ((chunk.start_line, chunk.start_col), chunk))
-        .collect();
+    // Each emitted fragment maps to its final chunk, even when a nested
+    // declaration and a split continuation have identical coordinates.
     let FunctionProvenance {
         wrappers,
-        merged_starts,
+        final_chunk_indices,
     } = provenance;
     Ok(wrappers
         .into_iter()
-        .filter_map(|wrapper| {
-            let mut covered = wrapper.start;
-            let mut header_count = 0;
-            let mut chunk_keys = Vec::new();
-            let mut previous_start = None;
-            for start in wrapper.fragments {
-                // A merged chunk keeps its first constituent's start.
-                let start = merged_starts.get(&start).copied().unwrap_or(start);
-                if previous_start == Some(start) {
-                    continue;
-                }
-                previous_start = Some(start);
-                let Some(chunk) = chunks_by_start.get(&start) else {
-                    continue;
-                };
-                if header_count == 0 {
-                    if start > covered {
-                        return None;
-                    }
-                    covered = (chunk.end_line, chunk.end_col);
-                    if covered >= wrapper.header_end {
-                        header_count = chunk_keys.len() + 1;
-                    }
-                }
-                chunk_keys.push(format!(
-                    "{}:{}:{}:{}",
-                    chunk.chunk_type,
-                    chunk.start_line,
-                    chunk.end_line,
-                    crate::hasher::xxhash_content(&chunk.content),
-                ));
-            }
-            if header_count == 0 {
-                return None;
-            }
-            Some(crate::FunctionWrapperChunkProof {
-                header_count: header_count as u32,
+        .map(|wrapper| {
+            let first = final_chunk_indices[wrapper.fragments.start];
+            let last = final_chunk_indices[wrapper.fragments.end - 1];
+            let header_index = final_chunk_indices[wrapper.header_last_fragment];
+            // Merging maps a contiguous emitted span to a contiguous final span.
+            let chunk_keys = chunks[first..=last]
+                .iter()
+                .map(|chunk| {
+                    format!(
+                        "{}:{}:{}:{}",
+                        chunk.chunk_type,
+                        chunk.start_line,
+                        chunk.end_line,
+                        crate::hasher::xxhash_content(&chunk.content),
+                    )
+                })
+                .collect();
+            crate::FunctionWrapperChunkProof {
+                header_count: (header_index - first + 1) as u32,
                 chunk_keys,
-            })
+            }
         })
         .collect())
 }
@@ -519,7 +496,7 @@ fn extract_chunks(
 
     merge_small_chunks(
         &mut chunks,
-        function_wrappers.map(|proof| &mut proof.merged_starts),
+        function_wrappers.map(|proof| &mut proof.final_chunk_indices),
     );
     if *language == Language::Swift {
         deduplicate_chunks_by_span_and_content(&mut chunks);
@@ -550,12 +527,16 @@ fn deduplicate_chunks_by_span_and_content(chunks: &mut Vec<CodeChunk>) {
     });
 }
 
-fn function_wrapper_header_end(node: tree_sitter::Node<'_>) -> Option<ChunkStart> {
+fn function_wrapper_header_end(
+    node: tree_sitter::Node<'_>,
+    language: &Language,
+) -> Option<ChunkStart> {
     let declaration = match node.kind() {
         "export_statement" => node
             .child_by_field_name("declaration")
             .or_else(|| node.child_by_field_name("value")),
         "decorated_definition" => node.child_by_field_name("definition"),
+        "function_definition" if *language == Language::Python => Some(node),
         _ => return None,
     }?;
     if !matches!(
@@ -699,15 +680,23 @@ fn extract_semantic_nodes(
                 // Query-only provenance: retain original wrapper identity through
                 // splitting, then match the syntax-bearing prefix after merging.
                 if let Some(wrappers) = function_wrappers.as_deref_mut() {
-                    if let Some(header_end) = function_wrapper_header_end(node) {
-                        wrappers.push(FunctionWrapper {
-                            start: (start_line, start_col),
-                            header_end,
-                            fragments: chunks[first..]
-                                .iter()
-                                .map(|chunk| (chunk.start_line, chunk.start_col))
-                                .collect(),
-                        });
+                    if let Some(header_end) = function_wrapper_header_end(node, language) {
+                        // Check the original fragments before merging can blur
+                        // their source bounds or hide a gap in a split header.
+                        let mut covered = (start_line, start_col);
+                        for (offset, fragment) in chunks[first..].iter().enumerate() {
+                            if (fragment.start_line, fragment.start_col) > covered {
+                                break;
+                            }
+                            covered = (fragment.end_line, fragment.end_col);
+                            if covered >= header_end {
+                                wrappers.push(FunctionWrapper {
+                                    header_last_fragment: first + offset,
+                                    fragments: first..chunks.len(),
+                                });
+                                break;
+                            }
+                        }
                     }
                 }
             }
@@ -1677,8 +1666,14 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
 
 fn merge_small_chunks(
     chunks: &mut Vec<CodeChunk>,
-    mut merged_starts: Option<&mut HashMap<ChunkStart, ChunkStart>>,
+    mut final_chunk_indices: Option<&mut Vec<usize>>,
 ) {
+    if let Some(indices) = final_chunk_indices.as_deref_mut() {
+        indices.reserve(chunks.len());
+        if chunks.len() == 1 {
+            indices.push(0);
+        }
+    }
     if chunks.len() < 2 {
         return;
     }
@@ -1688,6 +1683,9 @@ fn merge_small_chunks(
 
     for chunk in chunks.drain(..) {
         let Some(mut cur) = current.take() else {
+            if let Some(indices) = final_chunk_indices.as_deref_mut() {
+                indices.push(0);
+            }
             current = Some(chunk);
             continue;
         };
@@ -1717,12 +1715,6 @@ fn merge_small_chunks(
             && cur.content.len() + chunk.content.len() <= MAX_CHUNK_SIZE
             && cur.end_line + 1 >= chunk.start_line
         {
-            if let Some(starts) = merged_starts.as_deref_mut() {
-                starts.insert(
-                    (chunk.start_line, chunk.start_col),
-                    (cur.start_line, cur.start_col),
-                );
-            }
             cur.content.push_str("\n\n");
             cur.content.push_str(&chunk.content);
             cur.end_line = chunk.end_line;
@@ -1731,6 +1723,9 @@ fn merge_small_chunks(
         } else {
             merged.push(cur);
             current = Some(chunk);
+        }
+        if let Some(indices) = final_chunk_indices.as_deref_mut() {
+            indices.push(merged.len());
         }
     }
 

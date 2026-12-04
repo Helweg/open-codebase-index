@@ -60,18 +60,14 @@ export function matchesChunkType(metadata: ChunkMetadata, requested: string): bo
   }
 }
 
-async function readRegularSource(sourcePath: string): Promise<string | undefined> {
+export async function readRegularSource(sourcePath: string): Promise<string> {
+  // Opening a FIFO for reading without O_NONBLOCK can hang before fstat.
+  const file = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
-    // Opening a FIFO for reading without O_NONBLOCK can hang before fstat.
-    const file = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
-    try {
-      if (!(await file.stat()).isFile()) return undefined;
-      return await file.readFile("utf8");
-    } finally {
-      await file.close();
-    }
-  } catch {
-    return undefined;
+    if (!(await file.stat()).isFile()) throw new Error("Source is not a regular file");
+    return await file.readFile("utf8");
+  } finally {
+    await file.close();
   }
 }
 
@@ -94,7 +90,7 @@ export class FunctionWrapperFilter {
 
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const sourcePath = this.resolveSourcePath(storedPath);
-    const source = await readRegularSource(sourcePath);
+    const source = await readRegularSource(sourcePath).catch(() => undefined);
     if (source === undefined) return NO_FUNCTION_WRAPPERS;
 
     const proofs: Array<{ headerCount: number; chunkKeys: string[] }> =
@@ -111,7 +107,9 @@ export class FunctionWrapperFilter {
     const keys = new Set<string>();
     for (const { headerCount, chunkKeys } of proofs) {
       if (chunkKeys.every((key, index) => index >= headerCount || indexed.has(key))) {
-        for (const key of chunkKeys) keys.add(key);
+        for (const key of chunkKeys) {
+          if (indexed.has(key)) keys.add(key);
+        }
       }
     }
     return keys;

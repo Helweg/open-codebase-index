@@ -1,9 +1,10 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { IndexerCacheKey } from "../src/tools/operation-runtime.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, fork } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
@@ -143,6 +144,56 @@ it("rejects links into files outside a frozen MCP fixture", () => {
   expect(fs.readFileSync(outside, "utf8")).toBe("outside");
 });
 
+function runFifoProbe(mode: "query" | "blocking-control", root: string, query: string, code: string): Promise<unknown> {
+  const child = fork(
+    fileURLToPath(new URL("./fixtures/function-filter-fifo.ts", import.meta.url)),
+    [mode, root, query, code],
+    { execArgv: ["--import", "tsx"], stdio: ["ignore", "ignore", "inherit", "ipc"] },
+  );
+  const { promise, resolve, reject } = Promise.withResolvers<unknown>();
+  let response: unknown;
+  let boundary: unknown;
+  let error: Error | undefined;
+  let control: Promise<unknown> | undefined;
+  // Failsafe only. Readiness, release and the reason for terminating the
+  // blocking child are established by IPC, not elapsed time.
+  const stop = setTimeout(() => {
+    error = new Error(`FIFO ${mode} probe exceeded its hard process deadline`);
+    child.kill("SIGKILL");
+  }, 15_000);
+  child.on("error", (failure) => { error = failure; });
+  child.on("message", (message: { event: string; value?: unknown }) => {
+    switch (message.event) {
+      case "query-paused":
+        // Hold the healthy query while a separate child submits an actual
+        // blocking open and is reaped. This delay cannot be confused with a hang.
+        control = runFifoProbe("blocking-control", root, query, code).then(() => {
+          if (child.connected) child.send("resume", (failure) => { if (failure) error = failure; });
+        }, (failure: Error) => {
+          error = failure;
+          child.kill("SIGKILL");
+        });
+        break;
+      case "blocking-open":
+        boundary = message.value;
+        child.kill("SIGKILL");
+        break;
+      case "results":
+        response = message.value;
+        break;
+    }
+  });
+  child.once("close", async (status, signal) => {
+    clearTimeout(stop);
+    await control;
+    if (error) reject(error);
+    else if (mode === "blocking-control" && boundary === "open" && signal === "SIGKILL") resolve(boundary);
+    else if (mode === "query" && boundary === undefined && status === 0 && response !== undefined && control) resolve(response);
+    else reject(new Error(`FIFO ${mode} probe failed: status=${status}, signal=${signal}, blocking open=${boundary}`));
+  });
+  return promise;
+}
+
 it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {
   const savedRoot = process.env.OCBI_566_FIXTURE;
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-filter-")));
@@ -173,9 +224,13 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       "plain-interface.ts": 'interface StandaloneControl { description: string; handler: () => void; }\n',
       "merged-lexical.ts": 'const leadingValue = "small lexical chunk that can retain its kind after merging";\nexport function afterValue() { return "merged behind a lexical declaration"; }\n',
       "merged-class.py": 'class LeadingPythonControl:\n    description = "leading class fixture"\n@trace\ndef after_class():\n    return "merged behind a Python class"\n',
+      "merged-free.py": 'class LeadingFreeControl:\n    description = "leading class fixture"\ndef after_class_undecorated():\n    return "undecorated free function behind a Python class"\n',
       "node.gd": 'extends Node\n\nfunc _ready():\n    print("GDScript lifecycle method; the script itself is a class")\n',
+      // The second export fragment and the nested expression both start at 10:0.
       "split.ts": `export function split() {\n${Array.from({ length: 22 }, (_, i) =>
-        `  console.log("split export function fixture line ${i}: ${"x".repeat(90)}");`,
+        i === 7 ? "  const nested = (" :
+          i === 8 ? 'function nestedExpression() { return "nested same-start expression"; });' :
+            `  console.log("split export function fixture line ${i}: ${"x".repeat(90)}");`,
       ).join("\n")}\n}\n`,
     }),
   };
@@ -184,15 +239,16 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
     include: ["**/*.ts", "**/*.py", "**/*.gd"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
-    search: { minScore: 0 },
+    search: { minScore: 0, includeContext: true },
   });
   // Give the named expression a relevance signal even in the frozen index,
   // where it and its enclosing lexical declaration have identical vectors.
+  const splitName = "split";
   const query = "retrieve implementation fixtures namedExpression";
   const methodQuery = "python_method_only";
   const code = "return fixture namedExpression";
   const assignmentCode = "compare assignment shape";
-  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode] : [])];
+  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode, splitName] : [])];
   let acceptingIndexWrites = !savedRoot;
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
@@ -203,6 +259,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     return Response.json({ data: input.map((text) => {
       if (text === assignmentCode) return { embedding: [0, 1, 0, 0] };
       if (text.includes("const expr = function namedExpression()")) return { embedding: [0.6, 0.8, 0, 0] };
+      if (text.startsWith("function nestedExpression()")) return { embedding: [0, 1, 0, 0] };
       return { embedding: [1, 0, 0, 0] };
     }) });
   });
@@ -243,6 +300,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       const retrieve = async (filters: Record<string, string> = {}, payload: object = input) => {
         const text = await retrieveText(filters, payload);
         return [...text.matchAll(/^\[\d+\] (\w+)(?: "[^"]+")? in .*[/\\]([^/\\:]+):\d+-\d+/gm)]
+          .filter(([, , file]) => file !== "split.ts") // Its overlapping spans are asserted separately below.
           .map(([, kind, file]) => `${kind}:${file}`)
           .sort();
       };
@@ -256,6 +314,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         "method_definition:class.ts",
         ...(!savedRoot ? [
           "class_definition:merged-class.py",
+          "class_definition:merged-free.py",
           "class_definition:python-class.py",
           "decorated_definition:decorated-class.py",
           "decorated_definition:decorated.py",
@@ -266,9 +325,6 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           "export_statement:split-class.ts",
           "export_statement:split-class.ts",
           "export_statement:split-class.ts",
-          "export_statement:split.ts",
-          "export_statement:split.ts",
-          "export_statement:split.ts",
           "function_definition:node.gd",
           "interface_declaration:merged-interface.ts",
           "interface_declaration:plain-interface.ts",
@@ -278,6 +334,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       expect(await retrieve({ fileType: "py" }), name).toEqual([
         ...(!savedRoot ? [
           "class_definition:merged-class.py",
+          "class_definition:merged-free.py",
           "class_definition:python-class.py",
           "decorated_definition:decorated-class.py",
           "decorated_definition:decorated.py",
@@ -293,13 +350,11 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         "function_definition:ordinary.py",
         ...(!savedRoot ? [
           "class_definition:merged-class.py",
+          "class_definition:merged-free.py",
           "decorated_definition:decorated.py",
           "export_statement:anonymous.ts",
           "export_statement:merged-reverse.ts",
           "export_statement:merged.ts",
-          "export_statement:split.ts",
-          "export_statement:split.ts",
-          "export_statement:split.ts",
           "interface_declaration:merged-interface.ts",
           "lexical_declaration:merged-lexical.ts",
         ] : []),
@@ -338,6 +393,24 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           fs.writeFileSync(splitClass, files["split-class.ts"]!);
         }
 
+        const split = path.join(root, "split.ts");
+        const byExportName = name === "codebase_search" ? { query: splitName } : { code: splitName };
+        const continuation = /export_statement "split" in .*[/\\]split\.ts:10-21\b/;
+        expect(await retrieveText({}, byExportName), `${name}: indexed same-start continuation`).toMatch(continuation);
+        expect.soft(await retrieveText(functionFilter, byExportName), `${name}: proven same-start continuation`).toMatch(continuation);
+        try {
+          // Keep the colliding continuation and nested expression unchanged,
+          // but remove the function header from the current source.
+          fs.writeFileSync(split, files["split.ts"]!
+            .replace("export function split() {", "export default class { static {")
+            .replace(/\n}\n$/, "\n}}\n"));
+          const text = await retrieveText(functionFilter, byExportName);
+          expect.soft(text, `${name}: stale same-start export header`).not.toMatch(/export_statement [^\n]*[/\\]split\.ts:/);
+          expect.soft(text, `${name}: unaffected nested expression`).toMatch(/function "nestedExpression" in .*[/\\]split\.ts:/);
+        } finally {
+          fs.writeFileSync(split, files["split.ts"]!);
+        }
+
         const mergedInterface = path.join(root, "merged-interface.ts");
         try {
           fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!.replace("LeadingControl", "EditedControl"));
@@ -346,6 +419,16 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           );
         } finally {
           fs.writeFileSync(mergedInterface, files["merged-interface.ts"]!);
+        }
+
+        const mergedFree = path.join(root, "merged-free.py");
+        try {
+          fs.writeFileSync(mergedFree, files["merged-free.py"]!.replace("LeadingFreeControl", "EditedFreeControl"));
+          expect.soft(await retrieve(functionFilter), `${name}: stale undecorated Python merge`).toEqual(
+            expectedFunctions.filter((hit) => hit !== "class_definition:merged-free.py"),
+          );
+        } finally {
+          fs.writeFileSync(mergedFree, files["merged-free.py"]!);
         }
       }
 
@@ -367,32 +450,18 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         fs.writeFileSync(exportedInterface, files["interface.ts"]);
         fs.writeFileSync(ordinary, files["ordinary.ts"]);
       }
+    }
 
-      if (!savedRoot && (process.platform === "darwin" || process.platform === "linux")) {
-        fs.unlinkSync(exported);
-        try {
-          execFileSync("mkfifo", [exported]);
-          // Keep the FIFO open in both directions so even a regressed blocking
-          // read can finish when the deadline closes the last writer.
-          // Use a real deadline only to release the kernel read on regression.
-          const keeper = fs.openSync(exported, fs.constants.O_RDWR | fs.constants.O_NONBLOCK);
-          let waitedForWriter = false;
-          const release = setTimeout(() => {
-            waitedForWriter = true;
-            fs.closeSync(keeper);
-          }, 1_000);
-          try {
-            expect.soft(await retrieve(functionFilter), `${name}: non-regular source`).toEqual(withoutExported);
-            expect.soft(waitedForWriter, `${name}: must not wait for FIFO EOF`).toBe(false);
-          } finally {
-            clearTimeout(release);
-            if (!waitedForWriter) fs.closeSync(keeper);
-          }
-        } finally {
-          if (fs.existsSync(exported)) fs.unlinkSync(exported);
-          fs.writeFileSync(exported, files["exported.ts"]);
-        }
+    if (process.platform === "darwin" || process.platform === "linux") {
+      for (const file of ["ordinary.ts", "exported.ts"]) {
+        const source = path.join(root, file);
+        fs.unlinkSync(source);
+        execFileSync("mkfifo", [source]);
       }
+      expect(await runFifoProbe("query", root, query, code)).toEqual([
+        { name: "codebase_search", directUnavailable: true, wrapperPresent: false },
+        { name: "find_similar", directUnavailable: true, wrapperPresent: false },
+      ]);
     }
   } finally {
     fetch.mockRestore();

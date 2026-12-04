@@ -56,7 +56,7 @@ import {
   rankSemanticOnlyResults,
   type RankedCandidate,
 } from "./search-ranking.js";
-import { FunctionWrapperFilter, matchesChunkType } from "./function-filter.js";
+import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
 export {
   applyCommunityBoost,
   fuseResultsRrf,
@@ -3192,6 +3192,7 @@ export class Indexer {
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
+      requireRegularSource?: boolean;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
@@ -3254,7 +3255,7 @@ export class Indexer {
         const documents = await Promise.all(
           bandCandidates.map(async (candidate) => ({
             id: candidate.id,
-            text: await this.createRerankerDocumentText(candidate, markupContentCache),
+            text: await this.createRerankerDocumentText(candidate, markupContentCache, options?.requireRegularSource),
           }))
         );
         const rankedIds = await this.callExternalReranker(
@@ -3385,11 +3386,13 @@ export class Indexer {
     filePath: string,
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
     if (isMarkupFilePath(filePath)) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
-        pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
+        const source = requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8");
+        pending = source.then((content) => {
           const [parsed] = parseFiles(
             [{ path: filePath, content }],
             this.config.indexing.linesPerChunk,
@@ -3415,7 +3418,7 @@ export class Indexer {
       return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
-    const source = await fsPromises.readFile(filePath, "utf-8");
+    const source = await (requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8"));
     const hasTerminalNewline = source.endsWith("\n");
     const lines = source.split("\n");
     if (hasTerminalNewline) lines.pop();
@@ -3432,6 +3435,7 @@ export class Indexer {
   private async createRerankerDocumentText(
     candidate: RankedCandidate,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<string> {
     const parts = [
       `path: ${candidate.metadata.filePath}`,
@@ -3460,6 +3464,7 @@ export class Indexer {
           this.toMaterializedFilePath(candidate.metadata.filePath),
           0,
           markupContentCache,
+          requireRegularSource,
         );
         const snippet = content.trim();
         parts.push("snippet:");
@@ -6454,6 +6459,7 @@ export class Indexer {
     });
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
+      requireRegularSource: functionWrappers !== undefined,
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6620,6 +6626,7 @@ export class Indexer {
               resolvedFilePath,
               options?.contextLines ?? this.config.search.contextLines,
               markupContentCache,
+              functionWrappers !== undefined,
             );
             content = snippet.content;
             contextStartLine = snippet.startLine;
@@ -7569,6 +7576,7 @@ export class Indexer {
               resolvedFilePath,
               0,
               markupContentCache,
+              functionOnly,
             );
             content = snippet.content;
           } catch {
