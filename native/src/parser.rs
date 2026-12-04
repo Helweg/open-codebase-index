@@ -361,10 +361,9 @@ fn covers_retained_lines(
     cover.0 <= row.0 && row.1 <= cover.1 && (cover != row || cover_source.contains(row_source))
 }
 
-fn merged_layout(
-    file_path: &str,
-    fragment: &VerifiedFragment<'_>,
-) -> Result<Option<(Vec<CodeChunk>, bool)>> {
+type MergedLayout = (Vec<CodeChunk>, bool);
+
+fn merged_layout(file_path: &str, fragment: &VerifiedFragment<'_>) -> Result<Option<MergedLayout>> {
     // Only outer pieces consume separators. A named expression can be emitted
     // again inside an outer piece without adding any parser input bytes.
     let (mut pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
@@ -441,9 +440,80 @@ struct CoverPlan {
     groups: Vec<(usize, usize)>,
     next: Vec<Option<usize>>,
     contested: bool,
+    layouts: Vec<Option<MergedLayout>>,
 }
 
 impl CoverPlan {
+    fn prepare(
+        mut self,
+        file_path: &str,
+        rows: &[VerifiedFragment<'_>],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<Option<Self>> {
+        if !budget.witnesses.iter().any(|w| {
+            self.groups.iter().any(|&(first, last)| {
+                rows[first].chunk.start_line <= w.start_line
+                    && w.end_line <= rows[last].chunk.end_line
+            })
+        }) {
+            return Ok(None);
+        }
+        self.layouts.reserve_exact(self.groups.len());
+        for &(first, _) in &self.groups {
+            let row = &rows[first];
+            if row.line_aligned() {
+                self.layouts.push(None);
+            } else {
+                if !budget.materialize(row.source.len()) {
+                    return Ok(None);
+                }
+                let Some(layout) = merged_layout(file_path, row)? else {
+                    return Ok(None);
+                };
+                self.layouts.push(Some(layout));
+            }
+        }
+        Ok(Some(self))
+    }
+
+    fn site_end(&self, rows: &[VerifiedFragment<'_>], start: usize) -> usize {
+        let (first, last) = self.groups[start];
+        let line = rows[first].chunk.start_line;
+        if rows[last].chunk.end_line != line {
+            return start + 1;
+        }
+        start
+            + self.groups[start..]
+                .iter()
+                .take_while(|&&(first, last)| {
+                    rows[first].chunk.start_line == line && rows[last].chunk.end_line == line
+                })
+                .count()
+    }
+
+    fn same_site_row(&self, rows: &[VerifiedFragment<'_>], left: usize, right: usize) -> bool {
+        let left = &rows[self.groups[left].0];
+        let right = &rows[self.groups[right].0];
+        left.source == right.source
+            && left.chunk.kind == right.chunk.kind
+            && left.chunk.name == right.chunk.name
+    }
+
+    fn last_extra_site(&self, rows: &[VerifiedFragment<'_>]) -> Option<usize> {
+        let mut last = None;
+        let mut start = 0;
+        while start < self.groups.len() {
+            let end = self.site_end(rows, start);
+            // Three or more rows and at least two distinct labels give
+            // at least one order besides forward and reverse.
+            if end - start > 2 && !self.same_site_row(rows, start, end - 1) {
+                last = Some(start);
+            }
+            start = end;
+        }
+        last
+    }
+
     fn site_order(
         &self,
         rows: &[VerifiedFragment<'_>],
@@ -451,14 +521,9 @@ impl CoverPlan {
     ) -> Vec<usize> {
         let mut representative = site.start;
         site.map(|index| {
-            let row = &rows[self.groups[index].0];
-            let prior = &rows[self.groups[representative].0];
             // Same bytes and row identity imply the same placement rules.
             // Preserve multiplicity without permuting interchangeable labels.
-            if row.source != prior.source
-                || row.chunk.kind != prior.chunk.kind
-                || row.chunk.name != prior.chunk.name
-            {
+            if !self.same_site_row(rows, index, representative) {
                 representative = index;
             }
             representative
@@ -543,12 +608,26 @@ fn covering_groups(
         groups,
         next,
         contested,
+        layouts: Vec::new(),
     }
 }
 
+#[derive(Clone, Copy)]
+enum OrderSearch {
+    Legacy,
+    All,
+    ExtraOnly,
+}
+
 enum LayoutChoice {
-    Select { index: usize, count: usize },
-    Order(Vec<usize>),
+    Select {
+        index: usize,
+        count: usize,
+    },
+    Order {
+        indices: Vec<usize>,
+        search: OrderSearch,
+    },
 }
 
 // Backtrack only over alternatives actually encountered in a materialization.
@@ -577,20 +656,24 @@ impl LayoutChoices {
         options[index]
     }
 
-    fn choose_order(&mut self, initial: impl FnOnce() -> Vec<usize>) -> usize {
+    fn choose_order(&mut self, search: OrderSearch, initial: impl FnOnce() -> Vec<usize>) -> usize {
         let choice = self.used;
         if choice == self.path.len() {
-            self.path.push(LayoutChoice::Order(initial()));
+            let mut indices = initial();
+            if matches!(search, OrderSearch::ExtraOnly) {
+                advance_order(&mut indices);
+            }
+            self.path.push(LayoutChoice::Order { indices, search });
         }
         self.used += 1;
         choice
     }
 
-    fn ordered_index(&self, choice: usize, offset: usize) -> usize {
-        let LayoutChoice::Order(order) = &self.path[choice] else {
+    fn order(&self, choice: usize) -> &[usize] {
+        let LayoutChoice::Order { indices, .. } = &self.path[choice] else {
             unreachable!("unchanged layout prefix")
         };
-        order[offset]
+        indices
     }
 
     fn advance(&mut self) -> bool {
@@ -601,7 +684,17 @@ impl LayoutChoices {
                     *index += 1;
                     *index < *count
                 }
-                LayoutChoice::Order(order) => advance_order(order),
+                LayoutChoice::Order { indices, search } => match search {
+                    OrderSearch::Legacy if indices.first() < indices.last() => {
+                        indices.reverse();
+                        true
+                    }
+                    OrderSearch::Legacy => false,
+                    OrderSearch::All => advance_order(indices),
+                    OrderSearch::ExtraOnly => {
+                        advance_order(indices) && !indices.is_sorted_by(|left, right| left >= right)
+                    }
+                },
             };
             if advanced {
                 return true;
@@ -853,63 +946,84 @@ fn prove_covering_input(
         return Ok(());
     }
     let plan = covering_groups(rows, by_start, &order, &priority, false);
-    if !replay_cover(file_path, rows, &plan, work, budget, keys)?
-        && plan.contested
-        && !budget.exhausted
-    {
-        // Try the opposite preference, not the Cartesian product of competing
-        // edges. Neither preference can establish proof without the digest.
-        let alternate = covering_groups(rows, by_start, &order, &priority, true);
-        replay_cover(file_path, rows, &alternate, work, budget, keys)?;
+    let contested = plan.contested;
+    let plan = plan.prepare(file_path, rows, budget)?;
+    if budget.exhausted || (plan.is_none() && !contested) {
+        return Ok(());
     }
-    Ok(())
-}
-
-fn replay_cover(
-    file_path: &str,
-    rows: &[VerifiedFragment<'_>],
-    plan: &CoverPlan,
-    work: usize,
-    budget: &mut SnapshotReplay<'_>,
-    keys: &mut HashSet<String>,
-) -> Result<bool> {
-    if !budget.witnesses.iter().any(|w| {
-        plan.groups.iter().any(|&(first, last)| {
-            rows[first].chunk.start_line <= w.start_line && w.end_line <= rows[last].chunk.end_line
-        })
-    }) {
-        return Ok(false);
-    }
-    let mut layouts = Vec::with_capacity(plan.groups.len());
-    for &(first, _) in &plan.groups {
-        let row = &rows[first];
-        if row.line_aligned() {
-            layouts.push(None);
-        } else {
-            if !budget.materialize(row.source.len()) {
-                return Ok(false);
-            }
-            let Some(layout) = merged_layout(file_path, row)? else {
-                return Ok(false);
-            };
-            layouts.push(Some(layout));
-        }
-    }
-    let mut input = CoverInput::default();
-    let mut restored = String::new();
     let mut retained = HashMap::with_capacity(rows.len());
     for row in rows {
         if retained
             .insert(row.chunk.key(), row.source)
             .is_some_and(|source| source != row.source)
         {
-            return Ok(false);
+            return Ok(());
         }
     }
+    let mut replay = CoverReplay {
+        input: CoverInput::default(),
+        restored: String::new(),
+        retained,
+        work,
+    };
+
+    // Keep the entire legacy traversal (both EOLs and chain plans) ahead
+    // of permutations. Reordering choices locally would still let new
+    // orders at one site starve legacy combinations at another.
+    if let Some(plan) = &plan {
+        if replay_cover(file_path, rows, plan, &mut replay, budget, keys, None)? {
+            return Ok(());
+        }
+    }
+    let alternate = if contested && !budget.exhausted {
+        covering_groups(rows, by_start, &order, &priority, true).prepare(file_path, rows, budget)?
+    } else {
+        None
+    };
+    if let Some(plan) = &alternate {
+        if replay_cover(file_path, rows, plan, &mut replay, budget, keys, None)? {
+            return Ok(());
+        }
+    }
+    for plan in plan.iter().chain(&alternate) {
+        if budget.exhausted {
+            break;
+        }
+        if let Some(last) = plan.last_extra_site(rows) {
+            if replay_cover(file_path, rows, plan, &mut replay, budget, keys, Some(last))? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct CoverReplay<'a> {
+    input: CoverInput,
+    restored: String,
+    retained: HashMap<String, &'a str>,
+    work: usize,
+}
+
+fn replay_cover(
+    file_path: &str,
+    rows: &[VerifiedFragment<'_>],
+    plan: &CoverPlan,
+    replay: &mut CoverReplay<'_>,
+    budget: &mut SnapshotReplay<'_>,
+    keys: &mut HashSet<String>,
+    last_extra_site: Option<usize>,
+) -> Result<bool> {
+    let CoverReplay {
+        input,
+        restored,
+        retained,
+        work,
+    } = replay;
     for eol in ["\n", "\r\n"] {
         let mut choices = LayoutChoices::default();
         loop {
-            if !budget.materialize(work) {
+            if !budget.materialize(*work) {
                 return Ok(false);
             }
             input.text.clear();
@@ -917,31 +1031,41 @@ fn replay_cover(
             let mut complete = true;
             let mut site = 0..0;
             let mut site_choice = None;
+            let mut used_extra_order = false;
             for position in 0..plan.groups.len() {
                 if position == site.end {
-                    let (first, last) = plan.groups[position];
-                    let line = rows[first].chunk.start_line;
-                    let end = if rows[last].chunk.end_line == line {
-                        position
-                            + plan.groups[position..]
-                                .iter()
-                                .take_while(|&&(first, last)| {
-                                    rows[first].chunk.start_line == line
-                                        && rows[last].chunk.end_line == line
-                                })
-                                .count()
-                    } else {
-                        position + 1
-                    };
-                    site = position..end;
-                    site_choice = (site.len() > 1)
-                        .then(|| choices.choose_order(|| plan.site_order(rows, site.clone())));
+                    site = position..plan.site_end(rows, position);
+                    site_choice = (site.len() > 1).then(|| {
+                        let search = match last_extra_site {
+                            None => OrderSearch::Legacy,
+                            // Exclude the already-visited all-legacy subtree instead
+                            // of materializing it again and relying on digest dedup.
+                            Some(last) if !used_extra_order && position == last => {
+                                OrderSearch::ExtraOnly
+                            }
+                            Some(_) => OrderSearch::All,
+                        };
+                        let choice =
+                            choices.choose_order(search, || plan.site_order(rows, site.clone()));
+                        if !used_extra_order {
+                            used_extra_order = match search {
+                                OrderSearch::Legacy => false,
+                                OrderSearch::ExtraOnly => true,
+                                OrderSearch::All => {
+                                    let order = choices.order(choice);
+                                    !order.is_sorted()
+                                        && !order.is_sorted_by(|left, right| left >= right)
+                                }
+                            };
+                        }
+                        choice
+                    });
                 }
                 let index = site_choice.map_or(position, |choice| {
-                    choices.ordered_index(choice, position - site.start)
+                    choices.order(choice)[position - site.start]
                 });
                 let (first, last) = plan.groups[index];
-                let merged = &layouts[index];
+                let merged = &plan.layouts[index];
                 let row = &rows[first];
                 restored.clear();
                 let source = if let Some((pieces, merged_inline)) = merged {
@@ -949,11 +1073,11 @@ fn replay_cover(
                         row.source,
                         pieces,
                         if *merged_inline { " " } else { eol },
-                        &mut restored,
+                        restored,
                     ) {
                         return Ok(false);
                     }
-                    &restored
+                    restored.as_str()
                 } else if first != last {
                     restored.push_str(row.lines[0]);
                     let mut index = first;
@@ -969,7 +1093,7 @@ fn replay_cover(
                         index = continuation;
                         skip = OVERLAP_LINES;
                     }
-                    &restored
+                    restored.as_str()
                 } else {
                     row.source
                 };

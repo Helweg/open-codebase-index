@@ -715,7 +715,15 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
   const longest = `console.log("longest4 ${"L".repeat(170)}");`;
   // Neither catalog length order nor its reverse can recover this site.
   const permutation = `${leading}${block(4, " ", false, `${longer(4)} ${longest} ${statement(4)}`)}\n`;
+  const ascending = [["s", 90], ["l", 130], ["L", 170], ["m", 210]] as const;
+  const ascendingStatements = ascending
+    .map(([char, length], i) => `console.log("ascending${i} ${char.repeat(length)}");`);
+  // Adding permutations at the second site must not delay reverse at the first.
+  const legacyMix = `${leading}${block(6, " ", false, `${statement(6)} ${longer(6)}`)}\n\n`
+    + `${block(7, " ", false, ascendingStatements.slice(0, 3).reverse().join(" "))}\n`;
   const sources = {
+    "ascending.ts": `${leading}${block(5, " ", false, ascendingStatements.join(" "))}\n`,
+    "legacy-mix.ts": legacyMix,
     "nested.ts": `${leading}${block(0, " ", true)}\n`,
     "mixed.ts": mixed,
     "missing.ts": `0;${mixed}`,
@@ -763,6 +771,17 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
       expect(permuted.filter(({ nodeType }) => nodeType === "expression_statement")
         .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort())
         .toEqual([longer(4), longest, statement(4)].map((text) => `33-33:${hashContent(text)}`).sort());
+      expect(database.getChunksByFile("ascending.ts")
+        .map(({ nodeType, startLine, endLine, contentHash, name }) =>
+          `${nodeType}:${startLine}-${endLine}:${contentHash}:${name ?? ""}`).sort())
+        .toEqual([
+          "export_statement:20-31:187ba6d63e5459fd:replay5",
+          "export_statement:29-33:442dd0bc028a1667:replay5",
+          "expression_statement:33-33:3cdb89a972c7d874:",
+          "expression_statement:33-33:917d3cd2a6c2e86c:",
+          "expression_statement:33-33:a7e81e59ad8fd9b6:",
+          "expression_statement:33-33:d3feed0eeba74363:",
+        ]);
     } finally {
       database.close();
     }
@@ -778,14 +797,19 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
         .map(([, file, span]) => `${file}:${span}`).sort();
     };
     const expected = [
+      "ascending.ts:20-31", "ascending.ts:29-33",
+      "legacy-mix.ts:20-31", "legacy-mix.ts:29-33", "legacy-mix.ts:35-46", "legacy-mix.ts:44-48",
       "mixed.ts:20-31", "mixed.ts:29-33", "mixed.ts:35-46", "mixed.ts:44-48",
       "nested.ts:20-31", "nested.ts:29-33",
       "order.ts:20-31", "order.ts:29-33", "order.ts:35-46", "order.ts:44-48",
       "permutation.ts:20-31", "permutation.ts:29-33",
     ];
     for (const [name, input] of tools) {
-      expect((await rows(name, input)).filter((row) => row.startsWith("permutation.ts:")), name)
-        .toEqual(["permutation.ts:20-31", "permutation.ts:29-33"]);
+      const unfiltered = await rows(name, input);
+      for (const file of ["ascending.ts", "permutation.ts"]) {
+        expect(unfiltered.filter((row) => row.startsWith(`${file}:`)), name)
+          .toEqual([`${file}:20-31`, `${file}:29-33`]);
+      }
       const live = await rows(name, input, "function");
       expect(live, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
     }
@@ -794,8 +818,8 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
       const retained = await rows(name, input);
       expect(retained, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
       const before = indexer.getLogger().getLogs().length;
-      expect(await rows(name, input, "function"), name).toEqual(expected);
-      expect(indexer.getLogger().getLogs().slice(before)
+      expect.soft(await rows(name, input, "function"), name).toEqual(expected);
+      expect.soft(indexer.getLogger().getLogs().slice(before)
         .filter(({ message }) => message === "Legacy function replay budget exhausted")
         .map(({ data }) => data?.filePath), name).toEqual(["over.ts"]);
     }
