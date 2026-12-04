@@ -115,7 +115,7 @@ describe("retrieval ranking", () => {
     const query = "examples for comparable code";
     expect(rankHybridResults(query, candidates, keyword, options).map(({ id }) => id))
       .toEqual(["export", "other", "later"]);
-    expect(rankHybridFunctionResults(query, candidates, keyword, options).map(({ id }) => id))
+    expect(rankHybridFunctionResults(query, candidates, keyword, options).candidates.map(({ id }) => id))
       .toEqual(["export", "other", "later", "inner"]);
   });
 
@@ -134,7 +134,7 @@ describe("retrieval ranking", () => {
     const query = "prevent concurrent processes from changing shared state";
     const minScore = 0.6;
     const unfiltered = rankHybridResults(query, [exported, inner], [keyword], options);
-    const filtered = rankHybridFunctionResults(query, [exported, inner], [keyword], options);
+    const { candidates: filtered } = rankHybridFunctionResults(query, [exported, inner], [keyword], options);
     expect(filtered.filter(({ score }) => score >= minScore).map(({ id }) => id))
       .toEqual([...unfiltered.map(({ id }) => id), "inner"]);
     expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
@@ -160,7 +160,7 @@ describe("retrieval ranking", () => {
     const options = { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, limit: 2, hybridWeight: 0.4 } as const;
     const query = "prevent concurrent processes from changing shared state";
     const baseline = rankHybridResults(query, semantic, keyword, options);
-    const filtered = rankHybridFunctionResults(query, semantic, keyword, options);
+    const { candidates: filtered } = rankHybridFunctionResults(query, semantic, keyword, options);
     expect(filtered.filter(({ score }) => score >= 0.6).slice(0, 2).map(({ id }) => id)).toEqual(["K", "A"]);
     expect(filtered.filter(({ id }) => id !== "inner")).toEqual(baseline);
     expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);

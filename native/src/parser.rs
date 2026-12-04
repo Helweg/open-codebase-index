@@ -420,9 +420,7 @@ fn prove_merged_with_sibling(
         .iter()
         .filter(|w| {
             ordered.iter().any(|&row| {
-                !std::ptr::eq(row, first)
-                    && row.chunk.start_line <= w.start_line
-                    && row.chunk.end_line >= w.end_line
+                row.chunk.start_line <= w.start_line && row.chunk.end_line >= w.end_line
             })
         })
         .collect();
@@ -444,9 +442,9 @@ fn prove_merged_with_sibling(
         };
         layouts.push(layout);
     }
-    // Only hypothesize blank lines between non-overlapping rows and the
-    // optional final delimiter. Neither row geometry nor syntax alone can
-    // authorize those bytes: a separate indexed declaration must bind them.
+    // Only hypothesize blank lines between non-overlapping rows and the optional
+    // final delimiter. A same-snapshot symbol in any covering row must bind the
+    // entire input, and every retained row must re-emit (including the target).
     for eol in ["\n", "\r\n"] {
         let mut input = String::new();
         let mut previous_end = 1;

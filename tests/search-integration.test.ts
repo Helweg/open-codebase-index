@@ -453,6 +453,59 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     expect(filtered.at(-1)?.score).toBeCloseTo(0.983871, 5);
   });
 
+  it.each(["success", "failure"] as const)("keeps displaced hybrid credit and order on external reranker %s", async (outcome) => {
+    const query = "prevent concurrent processes from changing shared state";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/changing.ts"),
+      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+    fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
+      `function independent() { return "${query}"; }\n`);
+    let rerankRequests = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/rerank")) {
+        rerankRequests++;
+        if (outcome === "failure") return new Response("unavailable", { status: 500 });
+        const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+        // Prefer the expression over the higher-scoring unrelated hit. The
+        // provider's low numeric relevance must not replace the search score.
+        const expression = documents.findIndex((text) =>
+          text.includes("\nchunk_type: function\n") && text.includes("\nname: outer\n"));
+        return Response.json({ results: [{ index: expression, relevance_score: 0.1 }] });
+      }
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function outer")
+          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/changing.ts", "app/indexer/independent.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
+      reranker: { enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 3 },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const traces: SearchTrace[] = [];
+    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true, chunkType: "function" };
+    const filtered = await indexer.search(query, 3, { ...options, trace: (trace) => traces.push(trace) });
+    expect(rerankRequests).toBeGreaterThan(0);
+    if (outcome === "success") {
+      expect(traces[0]?.postExternalRerankCandidates[0]).toMatchObject({ name: "outer", chunkType: "function" });
+    }
+    const expression = { name: "outer", score: expect.closeTo(0.983871, 5) };
+    const independent = { name: "independent", score: 1 };
+    expect(filtered.map(({ name, score }) => ({ name, score })))
+      .toEqual(outcome === "success" ? [expression, independent] : [independent, expression]);
+    if (outcome === "failure") {
+      expect((await indexer.search(query, 1, options)).map(({ name, score }) => ({ name, score })))
+        .toEqual([independent]);
+    }
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [

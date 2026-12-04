@@ -427,12 +427,13 @@ it("authenticates late merged parser input without using the witness to classify
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-source-witness-")));
   const query = "ambiguous merged source marker";
   const leading = `${"\n".repeat(19)}interface SourceWitness { description: string; handler: () => void; }\n`;
-  const anonymous = `${leading}export default function () {\n  console.log("body");\n  return "${query}";\n}\n`;
+  const statement = '\nconsole.log("separate retained top-level statement without a declaration witness");\n';
+  const anonymous = `${leading}export default function () {\n  console.log("body");\n  return "${query}";\n}\n${statement}`;
   const sources = {
     "authenticated.ts": anonymous,
     "other-snapshot.ts": anonymous,
     "edited.ts": `0;${anonymous}`,
-    "class-only.ts": `${leading}export default class {\n  description = "body";\n  marker = "${query}";\n}\n`,
+    "class-only.ts": `${leading}export default class {\n  description = "body";\n  marker = "${query}";\n}\n${statement}`,
   };
   for (const [file, text] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), text);
   const config = parseConfig({
@@ -460,9 +461,13 @@ it("authenticates late merged parser input without using the witness to classify
       indexerCache.delete(key);
     }
 
+    fs.unlinkSync(path.join(root, "authenticated.ts"));
     // Keep the correct digest in the catalog, but never owned alongside this row.
     const database = new Database(path.join(indexPath, "codebase.db"));
     try {
+      const authenticated = database.getSymbolsByFile("authenticated.ts");
+      expect(authenticated.map(({ kind, startLine, endLine }) => [kind, startLine, endLine]))
+        .toEqual([["interface_declaration", 20, 20]]);
       const witnesses = database.getSymbolsByFile("other-snapshot.ts");
       expect(witnesses.map(({ kind }) => kind)).toEqual(["interface_declaration"]);
       const ids = witnesses.map(({ id }) => id);
@@ -486,6 +491,13 @@ it("authenticates late merged parser input without using the witness to classify
         return [...text.matchAll(/interface_declaration[^\n]*[/\\]([^/\\:]+\.ts):20-24\b/g)]
           .map(([, file]) => file).sort();
       };
+      const companion = await client!.callTool({
+        name, arguments: { ...input, ...(name === "codebase_search"
+          ? { query: "separate retained top-level statement" }
+          : { code: "separate retained top-level statement" }), limit: 20 },
+      });
+      expect(companion.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n"))
+        .toMatch(/expression_statement[^\n]*[/\\]authenticated\.ts:26-26\b/);
       expect(await mergedRows({}), name).toEqual(Object.keys(sources).sort());
       expect.soft(await mergedRows({ chunkType: "function" }), name).toEqual(["authenticated.ts"]);
     }

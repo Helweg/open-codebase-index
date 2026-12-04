@@ -6445,15 +6445,19 @@ export class Indexer {
     const rankingHybridWeight = embedding === undefined && fusionStrategy === "weighted"
       ? 1
       : effectiveHybridWeight;
-    const rank = functionWrappers ? rankHybridFunctionResults : rankHybridResults;
-    const combined = rank(query, scopedSemanticCandidates, scopedKeywordCandidates, {
+    const rankOptions = {
       fusionStrategy,
       rrfK,
       rerankTopN,
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
-    });
+    } as const;
+    const functionRanking = functionWrappers
+      ? rankHybridFunctionResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions)
+      : undefined;
+    const combined = functionRanking?.candidates ??
+      rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions);
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
       requireRegularSource: functionWrappers !== undefined,
@@ -6522,17 +6526,23 @@ export class Indexer {
       !explicitIdentifierLookup && identifierHints.length === 0 && fusionStrategy === "rrf" && rerankTopN > 0 &&
       scopedSemanticCandidates.length > 0 && scopedKeywordCandidates.length > 0 &&
       !this.config.reranker?.enabled;
+    const minScore = this.config.search.minScore;
+    const displacedScores = functionRanking?.displacedFunctionScores;
+    // A hit that clears the cutoff only on displaced hybrid credit keeps its
+    // hybrid position. A weaker identifier duplicate cannot give it tier priority.
+    const mergePrimaryLane = !balanceConceptualLanes && displacedScores
+      ? primaryLane.filter(({ id, score }) => score >= minScore || (displacedScores.get(id) ?? 0) < minScore)
+      : primaryLane;
     const tiered = balanceConceptualLanes
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
-      : mergeTieredResults(primaryLane, rescued, maxResults * 4);
-    // Identifier fusion ranks by positions, not incoming scores. Keep verified
-    // lane credit on the admitted hits without changing fusion order or cutoff.
-    // An external reranker that replaced the hybrid list owns its own scores.
-    if (functionWrappers && rerankedCombined === combined) restoreFunctionLaneScores(tiered, combined);
+      : mergeTieredResults(mergePrimaryLane, rescued, maxResults * 4);
+    // Tiered merge and identifier RRF can mask hybrid relevance. Restore only
+    // verified displaced credit after order is selected, regardless of API outcome.
+    restoreFunctionLaneScores(tiered, displacedScores);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
     let baseFiltered = tiered.filter((r) =>
-      matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot)
+      matchesSearchFilters(r, options, minScore, this.projectRoot)
     );
     if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
