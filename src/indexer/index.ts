@@ -3190,6 +3190,7 @@ export class Indexer {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
       requireRegularSource?: boolean;
+      functionOverflowStart?: number;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
@@ -3216,6 +3217,12 @@ export class Indexer {
     const markupContentCache: MarkupChunkContentCache = new Map();
     const head = candidates.slice(0, topN);
     const tail = candidates.slice(topN);
+    const overflowStart = options?.functionOverflowStart ?? topN;
+    // The capped shortlist is a prefix: overflow can only use spare slots.
+    // Keep it out of band ordering and diversity unless the provider ranks it.
+    const unrankedOverflow = overflowStart < topN
+      ? new Set(head.slice(overflowStart).map(({ id }) => id))
+      : undefined;
     const grouped = new Map<ExternalRerankBand, RankedCandidate[]>([
       ["implementation", []],
       ["documentation", []],
@@ -3245,7 +3252,9 @@ export class Indexer {
         throwIfOperationAborted(options?.signal);
         const bandCandidates = grouped.get(band) ?? [];
         if (bandCandidates.length <= 1) {
-          rerankedHead.push(...bandCandidates);
+          if (bandCandidates[0] && !unrankedOverflow?.has(bandCandidates[0].id)) {
+            rerankedHead.push(bandCandidates[0]);
+          }
           continue;
         }
 
@@ -3263,12 +3272,19 @@ export class Indexer {
           options?.setPhase,
         );
         if (rankedIds.length === 0) {
-          rerankedHead.push(...bandCandidates);
+          for (const candidate of bandCandidates) {
+            if (!unrankedOverflow?.has(candidate.id)) rerankedHead.push(candidate);
+          }
           continue;
         }
 
         const order = new Map(rankedIds.map((id, index) => [id, index]));
-        const bandReranked = [...bandCandidates].sort((a, b) => {
+        if (unrankedOverflow) {
+          for (const id of rankedIds) unrankedOverflow.delete(id);
+        }
+        const bandReranked = (unrankedOverflow
+          ? bandCandidates.filter(({ id }) => !unrankedOverflow.has(id))
+          : [...bandCandidates]).sort((a, b) => {
           const aRank = order.get(a.id) ?? Number.MAX_SAFE_INTEGER;
           const bRank = order.get(b.id) ?? Number.MAX_SAFE_INTEGER;
           if (aRank !== bRank) {
@@ -3290,6 +3306,11 @@ export class Indexer {
         bands: orderedBands,
       });
 
+      if (unrankedOverflow?.size) {
+        for (let i = overflowStart; i < topN; i++) {
+          if (unrankedOverflow.has(head[i].id)) rerankedHead.push(head[i]);
+        }
+      }
       return [...rerankedHead, ...tail];
     } catch (error) {
       if (isOperationInterruption(error)) throw error;
@@ -6461,6 +6482,7 @@ export class Indexer {
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
       requireRegularSource: functionWrappers !== undefined,
+      functionOverflowStart: functionRanking?.functionOverflowStart,
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,

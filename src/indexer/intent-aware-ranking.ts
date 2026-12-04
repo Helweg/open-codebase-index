@@ -530,7 +530,7 @@ function projectEligibleEvidence(
   entries: ScoredCandidate[],
   displaced: DisplacedEvidence,
   eligible?: ReadonlySet<string>,
-  displacedRanks?: Map<string, number>,
+  onOverflow?: (id: string, rank: number) => void,
 ): RankedCandidate[] {
   const results: RankedCandidate[] = [];
   if (displaced.length === 0) {
@@ -557,9 +557,12 @@ function projectEligibleEvidence(
     if (existing?.some((other) => areDuplicateFunctionEvidence(other, candidate))) continue;
     if (existing) existing.push(candidate);
     else byFile.set(path, [candidate]);
-    displacedRanks?.set(candidate.id, rank);
-    if (!eligible || eligible.has(slotId) || replacements.has(slotId)) overflow.push(candidate);
-    else replacements.set(slotId, candidate);
+    if (!eligible || eligible.has(slotId) || replacements.has(slotId)) {
+      onOverflow?.(candidate.id, rank);
+      overflow.push(candidate);
+    } else {
+      replacements.set(slotId, candidate);
+    }
   }
   for (const { candidate } of entries) {
     const selected = !eligible || eligible.has(candidate.id) ? candidate : replacements.get(candidate.id);
@@ -623,13 +626,11 @@ export function rankFunctionEvidenceCandidates(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options: { prioritizeSourcePaths: boolean; displacedRanks?: Map<string, number> },
+  options: Pick<IntentRankingOptions, "prioritizeSourcePaths" | "diversifyByFile"> & {
+    onOverflow?: (id: string, rank: number) => void;
+  },
 ): RankedCandidate[] {
-  const { prioritizeSourcePaths, displacedRanks } = options;
-  return rankCandidates(query, candidates, rerankTopN, {
-    prioritizeSourcePaths,
-    diversifyByFile: displacedRanks ? false : undefined,
-  }, true, displacedRanks);
+  return rankCandidates(query, candidates, rerankTopN, options, true, options.onOverflow);
 }
 
 function rankCandidates(
@@ -638,7 +639,7 @@ function rankCandidates(
   rerankTopN: number,
   options: IntentRankingOptions | undefined,
   allEligible: boolean,
-  displacedRanks?: Map<string, number>,
+  onOverflow?: (id: string, rank: number) => void,
 ): RankedCandidate[] {
   const eligible = options?.eligibleIds;
   if (rerankTopN <= 0 || candidates.length <= 1) {
@@ -669,7 +670,7 @@ function rankCandidates(
   const displaced: DisplacedEvidence | undefined = eligible || allEligible ? [] : undefined;
   const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, displaced);
   const results = (entries: ScoredCandidate[]): RankedCandidate[] =>
-    displaced ? projectEligibleEvidence(entries, displaced, eligible, displacedRanks) : entries.map(({ candidate }) => candidate);
+    displaced ? projectEligibleEvidence(entries, displaced, eligible, onOverflow) : entries.map(({ candidate }) => candidate);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");

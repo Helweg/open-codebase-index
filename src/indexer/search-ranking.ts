@@ -51,6 +51,7 @@ interface SemanticRankOptions {
 interface HybridRanking {
   candidates: RankedCandidate[];
   displacedFunctionScores?: ReadonlyMap<string, number>;
+  functionOverflowStart?: number;
 }
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
@@ -344,7 +345,11 @@ function rankHybrid(
     const laneRanks = (lane: RankedCandidate[]): Map<string, number> => {
       const displacedRanks = displacedFunctionScores && new Map<string, number>();
       const rankedLane = displacedRanks
-        ? rankFunctionEvidenceCandidates(query, lane, options.rerankTopN, { prioritizeSourcePaths, displacedRanks })
+        ? rankFunctionEvidenceCandidates(query, lane, options.rerankTopN, {
+            prioritizeSourcePaths,
+            diversifyByFile: false,
+            onOverflow: (id, rank) => displacedRanks.set(id, rank),
+          })
         : rerankResults(query, lane, options.rerankTopN, { prioritizeSourcePaths, diversifyByFile: false });
       const admissionRanks = new Map<string, number>();
       for (const { id } of rankedLane) {
@@ -363,14 +368,22 @@ function rankHybrid(
   // Retrieval has already bounded both lanes. Keep their union when changing
   // admission order so displaced lexical evidence remains available to callers.
   const pool = preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit);
+  let overflowCount = 0;
   const ranked = functionEvidence
-    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, { prioritizeSourcePaths })
+    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, {
+        prioritizeSourcePaths,
+        onOverflow: () => { overflowCount++; },
+      })
     : rerankResults(query, pool, options.rerankTopN, { prioritizeSourcePaths });
   // Restore public relevance after admission and reranking. A displaced
   // expression can clear minScore without taking an unrelated top-N slot.
   const scores = displacedFunctionScores?.size ? displacedFunctionScores : undefined;
   restoreFunctionLaneScores(ranked, scores);
-  const ranking: HybridRanking = { candidates: ranked, displacedFunctionScores: scores };
+  const ranking: HybridRanking = {
+    candidates: ranked,
+    displacedFunctionScores: scores,
+    functionOverflowStart: overflowCount > 0 ? ranked.length - overflowCount : undefined,
+  };
 
   if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
     const oldest = bucket.keys().next().value;

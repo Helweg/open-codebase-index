@@ -202,19 +202,8 @@ impl WrapperReplay<'_, '_> {
         expected: &[String],
         line_offset: u32,
         exact_input: bool,
-        snapshot_rows: &[VerifiedFragment<'_>],
     ) -> Result<bool> {
         let (emitted, proof) = parse_function_wrapper_chunks(self.file_path, source, true)?;
-        if !snapshot_rows.is_empty() {
-            let emitted_keys: HashSet<_> =
-                emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
-            if !snapshot_rows
-                .iter()
-                .all(|row| emitted_keys.contains(&row.chunk.key()))
-            {
-                return Ok(false);
-            }
-        }
         Ok(proof.wrappers.iter().any(|wrapper| {
             let rows = &emitted[wrapper.final_rows(&proof)];
             (exact_input
@@ -230,7 +219,7 @@ impl WrapperReplay<'_, '_> {
 
     fn proves(&self, source: &str, expected: &[String]) -> Result<bool> {
         let line_offset = self.first.chunk.start_line - 1;
-        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false, &[])? {
+        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false)? {
             return Ok(true);
         }
         if self.witnesses.is_empty() {
@@ -257,7 +246,7 @@ impl WrapperReplay<'_, '_> {
             for suffix in ["", separator] {
                 input.push_str(suffix);
                 if matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(&input))
-                    && self.reemits(&input, expected, 0, true, &[])?
+                    && self.reemits(&input, expected, 0, true)?
                 {
                     return Ok(true);
                 }
@@ -323,11 +312,7 @@ fn merged_layout(
     }
 }
 
-fn prove_merged_source(
-    replay: &WrapperReplay<'_, '_>,
-    expected: &[String],
-    complete_rows: Option<&[VerifiedFragment<'_>]>,
-) -> Result<bool> {
+fn prove_merged_source(replay: &WrapperReplay<'_, '_>, expected: &[String]) -> Result<bool> {
     let Some((pieces, inline)) = merged_layout(replay.file_path, replay.first)? else {
         return Ok(false);
     };
@@ -340,9 +325,6 @@ fn prove_merged_source(
         if replay.proves(&restored, expected)? {
             return Ok(true);
         }
-    }
-    if let Some(rows) = complete_rows {
-        return prove_merged_with_sibling(replay, expected, rows, (pieces, inline));
     }
     Ok(false)
 }
@@ -370,16 +352,15 @@ fn restore_merged_source(
     stored.is_empty()
 }
 
-fn prove_merged_with_sibling(
-    replay: &WrapperReplay<'_, '_>,
-    expected: &[String],
+fn prove_covering_input(
+    file_path: &str,
     rows: &[VerifiedFragment<'_>],
-    first_layout: (Vec<CodeChunk>, bool),
-) -> Result<bool> {
-    if replay.witnesses.is_empty() {
-        return Ok(false);
+    witnesses: &[crate::IndexedFunctionWitness],
+    keys: &mut HashSet<String>,
+) -> Result<()> {
+    if witnesses.is_empty() || rows.len() < 2 {
+        return Ok(());
     }
-    let first = replay.first;
     let mut ordered: Vec<_> = rows.iter().collect();
     ordered.sort_unstable_by_key(|row| {
         (
@@ -395,14 +376,12 @@ fn prove_merged_with_sibling(
             if previous.chunk.end_line >= row.chunk.start_line {
                 // A contained row is evidence, not another segment of parser
                 // input. Equal spans need byte containment to select a cover.
-                if std::ptr::eq(row, first)
-                    || !covers_retained_lines(
-                        (previous.chunk.start_line, previous.chunk.end_line),
-                        previous.source,
-                        (row.chunk.start_line, row.chunk.end_line),
-                        row.source,
-                    )
-                {
+                if !covers_retained_lines(
+                    (previous.chunk.start_line, previous.chunk.end_line),
+                    previous.source,
+                    (row.chunk.start_line, row.chunk.end_line),
+                    row.source,
+                ) {
                     invalid_overlap = true;
                 }
                 return false;
@@ -412,11 +391,10 @@ fn prove_merged_with_sibling(
         true
     });
     if invalid_overlap {
-        return Ok(false);
+        return Ok(());
     }
 
-    let witnesses: Vec<_> = replay
-        .witnesses
+    let witnesses: Vec<_> = witnesses
         .iter()
         .filter(|w| {
             ordered.iter().any(|&row| {
@@ -425,20 +403,17 @@ fn prove_merged_with_sibling(
         })
         .collect();
     if witnesses.is_empty() {
-        return Ok(false);
+        return Ok(());
     }
     let mut layouts = Vec::with_capacity(ordered.len());
-    let mut first_layout = Some(first_layout);
     for row in &ordered {
-        let layout = if std::ptr::eq(*row, first) {
-            first_layout.take()
-        } else if !row.line_aligned() {
-            let Some(layout) = merged_layout(replay.file_path, row)? else {
-                return Ok(false);
+        let layout = if row.line_aligned() {
+            None
+        } else {
+            let Some(layout) = merged_layout(file_path, row)? else {
+                return Ok(());
             };
             Some(layout)
-        } else {
-            None
         };
         layouts.push(layout);
     }
@@ -459,7 +434,7 @@ fn prove_merged_with_sibling(
                     if *inline { " " } else { eol },
                     &mut input,
                 ) {
-                    return Ok(false);
+                    return Ok(());
                 }
             } else {
                 input.push_str(row.source);
@@ -472,13 +447,30 @@ fn prove_merged_with_sibling(
             if witnesses
                 .iter()
                 .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
-                && replay.reemits(&input, expected, 0, true, rows)?
             {
-                return Ok(true);
+                let (emitted, proof) = parse_function_wrapper_chunks(file_path, &input, true)?;
+                let emitted_keys: Vec<_> =
+                    emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
+                let all_keys: HashSet<_> = emitted_keys.iter().collect();
+                if !rows.iter().all(|row| all_keys.contains(&row.chunk.key())) {
+                    continue;
+                }
+                // Contained rows corroborate the replay; only covering rows can
+                // themselves be proved, and only as an exact emitted wrapper.
+                let covers: HashSet<_> = ordered.iter().map(|row| row.chunk.key()).collect();
+                for wrapper in &proof.wrappers {
+                    let [key] = &emitted_keys[wrapper.final_rows(&proof)] else {
+                        continue;
+                    };
+                    if covers.contains(key) {
+                        keys.insert(key.clone());
+                    }
+                }
+                return Ok(());
             }
         }
     }
-    Ok(false)
+    Ok(())
 }
 
 pub(crate) fn indexed_function_wrapper_chunk_keys(
@@ -554,6 +546,7 @@ fn prove_indexed_snapshot(
             .or_default()
             .push(fragment);
     }
+    let mut needs_covering_input = false;
     'anchors: for (index, first) in fragments.iter().enumerate() {
         let chunk = first.chunk;
         let first_key = chunk.key();
@@ -565,20 +558,20 @@ fn prove_indexed_snapshot(
         {
             continue;
         }
-        if !first.line_aligned() {
-            if already_proven {
-                continue;
-            }
-            let replay = WrapperReplay {
-                file_path,
-                first,
-                merged: true,
-                has_indexed_opening,
-                witnesses,
-            };
-            let complete_rows = (fragments.len() == chunks.len()).then_some(fragments.as_slice());
-            if prove_merged_source(&replay, std::slice::from_ref(&first_key), complete_rows)? {
-                keys.insert(first_key);
+        let replay = WrapperReplay {
+            file_path,
+            first,
+            merged: !first.line_aligned(),
+            has_indexed_opening,
+            witnesses,
+        };
+        if replay.merged {
+            if !already_proven {
+                if prove_merged_source(&replay, std::slice::from_ref(&first_key))? {
+                    keys.insert(first_key);
+                } else {
+                    needs_covering_input = true;
+                }
             }
             continue;
         }
@@ -588,19 +581,13 @@ fn prove_indexed_snapshot(
         ) {
             continue;
         }
-        let replay = WrapperReplay {
-            file_path,
-            first,
-            merged: false,
-            has_indexed_opening,
-            witnesses,
-        };
         if !already_proven
             && replay.proves_windows(first.source, std::slice::from_ref(&first_key))?
         {
             keys.insert(first_key);
             continue;
         }
+        needs_covering_input |= !already_proven;
 
         // Reconstruct only contiguous original windows. A gap (including
         // an opening window skipped by the minimum size) supplies no bytes.
@@ -645,6 +632,9 @@ fn prove_indexed_snapshot(
         if replay.proves_windows(&source, &expected)? {
             keys.extend(expected);
         }
+    }
+    if needs_covering_input && fragments.len() == chunks.len() {
+        prove_covering_input(file_path, &fragments, witnesses, keys)?;
     }
     Ok(())
 }

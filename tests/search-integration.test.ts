@@ -506,6 +506,55 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     }
   });
 
+  it.each(["partial", "empty", "outside shortlist"] as const)(
+    "keeps baseline evidence when recovered overflow is unranked (%s)",
+    async (outcome) => {
+      const query = "prevent concurrent processes from changing shared state";
+      fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
+        'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+      fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
+        `function independentOne() { return "${query}"; }\n\n`
+        + 'function independentTwo() { return "other evidence about process coordination"; }\n');
+      const shortlists: string[][] = [];
+      fetchSpy.mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/rerank")) {
+          const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+          shortlists.push(documents);
+          const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
+          return Response.json({ results: outcome === "empty" ? [] : [{ index: outer }] });
+        }
+        const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+        return Response.json({ data: input.map((text) => ({
+          embedding: text === query || text.includes("export function outer")
+            ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+        })) });
+      });
+      const config = parseConfig({
+        embeddingProvider: "custom",
+        customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+        reranker: {
+          enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1",
+          topN: outcome === "outside shortlist" ? 3 : 4,
+        },
+        include: ["app/indexer/wrapper.ts", "app/indexer/independent.ts"],
+        indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+        search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 4, minScore: 0 },
+      });
+      const indexer = new Indexer(tempDir, config, "opencode");
+      _indexers.push(indexer);
+      await indexer.index();
+
+      const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
+      const baseline = await indexer.search(query, 3, options);
+      shortlists.length = 0;
+      const filtered = await indexer.search(query, 3, { ...options, chunkType: "function" });
+      expect(baseline.map(({ name }) => name).sort()).toEqual(["independentOne", "independentTwo", "outer"]);
+      expect(shortlists.flat().some((text) => text.includes("\nchunk_type: function\n")))
+        .toBe(outcome !== "outside shortlist");
+      expect(filtered).toEqual(baseline);
+    },
+  );
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [

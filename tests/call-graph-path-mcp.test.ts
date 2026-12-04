@@ -423,16 +423,20 @@ it("proves persisted structural function syntax after source drift without admit
   expect(await search("structMethod", "function")).not.toContain("worker.zig");
 });
 
-it("authenticates late merged parser input without using the witness to classify it", async () => {
+it.each(["merged", "line-aligned"] as const)("authenticates late %s parser input without using the witness to classify it", async (layout) => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-source-witness-")));
-  const query = "ambiguous merged source marker";
-  const leading = `${"\n".repeat(19)}interface SourceWitness { description: string; handler: () => void; }\n`;
+  const query = "ambiguous retained source marker";
+  const merged = layout === "merged";
+  const leading = "\n".repeat(19) + (merged
+    ? "interface SourceWitness { description: string; handler: () => void; }\n" : "");
   const statement = '\nconsole.log("separate retained top-level statement without a declaration witness");\n';
-  const anonymous = `${leading}export default function () {\n  console.log("body");\n  return "${query}";\n}\n${statement}`;
+  const source = `${leading}export ${merged ? "default function ()" : "function recovered()"} {\n  console.log("body");\n  return "${query}";\n}\n${statement}`;
+  const row = merged ? "interface_declaration" : "export_statement";
+  const lastLine = merged ? 24 : 23;
   const sources = {
-    "authenticated.ts": anonymous,
-    "other-snapshot.ts": anonymous,
-    "edited.ts": `0;${anonymous}`,
+    "authenticated.ts": source,
+    "other-snapshot.ts": source,
+    "edited.ts": `0;${source}`,
     "class-only.ts": `${leading}export default class {\n  description = "body";\n  marker = "${query}";\n}\n${statement}`,
   };
   for (const [file, text] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), text);
@@ -466,10 +470,10 @@ it("authenticates late merged parser input without using the witness to classify
     const database = new Database(path.join(indexPath, "codebase.db"));
     try {
       const authenticated = database.getSymbolsByFile("authenticated.ts");
-      expect(authenticated.map(({ kind, startLine, endLine }) => [kind, startLine, endLine]))
-        .toEqual([["interface_declaration", 20, 20]]);
+      expect(authenticated.map(({ name, startLine, endLine }) => [name, startLine, endLine]))
+        .toEqual([merged ? ["SourceWitness", 20, 20] : ["recovered", 20, 23]]);
       const witnesses = database.getSymbolsByFile("other-snapshot.ts");
-      expect(witnesses.map(({ kind }) => kind)).toEqual(["interface_declaration"]);
+      expect(witnesses.map(({ name }) => name)).toEqual([merged ? "SourceWitness" : "recovered"]);
       const ids = witnesses.map(({ id }) => id);
       database.deleteBranchSymbolsBySymbolIds(ids);
       database.addSymbolsToBranchBatch("witness-only-snapshot", ids);
@@ -477,18 +481,18 @@ it("authenticates late merged parser input without using the witness to classify
       database.close();
     }
     // Identical emitted row, different parser input due to a discarded prefix.
-    fs.writeFileSync(path.join(root, "edited.ts"), anonymous);
+    fs.writeFileSync(path.join(root, "edited.ts"), source);
 
     server = createMcpServer(root, config, host);
     client = new Client({ name: "source-witness-test", version: "1.0.0" });
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
     for (const [name, input] of [["codebase_search", { query }], ["find_similar", { code: query }]] as const) {
-      const mergedRows = async (filters: object) => {
+      const retainedRows = async (filters: object) => {
         const response = await client!.callTool({ name, arguments: { ...input, ...filters, limit: 20 } });
         const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
         expect(response.isError, text).not.toBe(true);
-        return [...text.matchAll(/interface_declaration[^\n]*[/\\]([^/\\:]+\.ts):20-24\b/g)]
+        return [...text.matchAll(new RegExp(String.raw`${row}[^\n]*[/\\]([^/\\:]+\.ts):20-${lastLine}\b`, "g"))]
           .map(([, file]) => file).sort();
       };
       const companion = await client!.callTool({
@@ -497,9 +501,9 @@ it("authenticates late merged parser input without using the witness to classify
           : { code: "separate retained top-level statement" }), limit: 20 },
       });
       expect(companion.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n"))
-        .toMatch(/expression_statement[^\n]*[/\\]authenticated\.ts:26-26\b/);
-      expect(await mergedRows({}), name).toEqual(Object.keys(sources).sort());
-      expect.soft(await mergedRows({ chunkType: "function" }), name).toEqual(["authenticated.ts"]);
+        .toMatch(new RegExp(String.raw`expression_statement[^\n]*[/\\]authenticated\.ts:${lastLine + 2}-${lastLine + 2}\b`));
+      expect(await retainedRows({}), name).toEqual(Object.keys(sources).sort());
+      expect.soft(await retainedRows({ chunkType: "function" }), name).toEqual(["authenticated.ts"]);
     }
   } finally {
     fetch.mockRestore();
