@@ -3191,6 +3191,7 @@ export class Indexer {
       hasIdentifierHints?: boolean;
       requireRegularSource?: boolean;
       functionOverflowStart?: number;
+      onUnrankedFunctionOverflow?: (start: number) => void;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
@@ -3306,10 +3307,14 @@ export class Indexer {
         bands: orderedBands,
       });
 
+      const deferredStart = rerankedHead.length + Math.max(0, overflowStart - topN);
       if (unrankedOverflow?.size) {
         for (let i = overflowStart; i < topN; i++) {
           if (unrankedOverflow.has(head[i].id)) rerankedHead.push(head[i]);
         }
+      }
+      if (options?.functionOverflowStart !== undefined && deferredStart < candidates.length) {
+        options.onUnrankedFunctionOverflow?.(deferredStart);
       }
       return [...rerankedHead, ...tail];
     } catch (error) {
@@ -6479,10 +6484,12 @@ export class Indexer {
       : undefined;
     const combined = functionRanking?.candidates ??
       rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions);
+    let unrankedFunctionOverflowStart: number | undefined;
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
       requireRegularSource: functionWrappers !== undefined,
       functionOverflowStart: functionRanking?.functionOverflowStart,
+      onUnrankedFunctionOverflow: (start) => { unrankedFunctionOverflowStart = start; },
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6555,9 +6562,16 @@ export class Indexer {
     const mergePrimaryLane = !balanceConceptualLanes && displacedScores
       ? primaryLane.filter(({ id, score }) => score >= minScore || (displacedScores.get(id) ?? 0) < minScore)
       : primaryLane;
+    // Keep the baseline tier cap. Unranked overflow competes only for
+    // vacancies after the bounded tier has passed eligibility and ordering.
+    const overflow = unrankedFunctionOverflowStart === undefined
+      ? undefined
+      : rerankedCombined.slice(unrankedFunctionOverflowStart);
+    const overflowIds = overflow && new Set(overflow.map(({ id }) => id));
+    const tieredHybrid = overflowIds ? rescued.filter(({ id }) => !overflowIds.has(id)) : rescued;
     const tiered = balanceConceptualLanes
-      ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
-      : mergeTieredResults(mergePrimaryLane, rescued, maxResults * 4);
+      ? fuseResultsRrf(primaryLane, tieredHybrid, rrfK, maxResults * 4, true)
+      : mergeTieredResults(mergePrimaryLane, tieredHybrid, maxResults * 4);
     // Tiered merge and identifier RRF can mask hybrid relevance. Restore only
     // verified displaced credit after order is selected, regardless of API outcome.
     restoreFunctionLaneScores(tiered, displacedScores);
@@ -6592,15 +6606,26 @@ export class Indexer {
 
     // Source-path preference must retain text-fallback blocks. Declaration-only
     // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const implementationOnly = communityRanked.filter((r) =>
-      isLikelyImplementationPath(r.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
-    );
-
-    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
-      ? implementationOnly
-      : communityRanked
-    ).slice(0, maxResults);
+    const isImplementationEvidence = (candidate: RankedCandidate): boolean =>
+      isLikelyImplementationPath(candidate.metadata.filePath) &&
+      (!explicitIdentifierLookup || isImplementationChunkType(candidate.metadata.chunkType));
+    const preferImplementation = sourceIntent && hasCodeHints;
+    const implementationOnly = preferImplementation ? communityRanked.filter(isImplementationEvidence) : [];
+    const filtered = (implementationOnly.length > 0 ? implementationOnly : communityRanked).slice(0, maxResults);
+    if (overflow && filtered.length < maxResults) {
+      // These rows already passed function proof during lane scoping. Do not
+      // let overflow reorder the baseline or duplicate independent tier evidence.
+      const selectedIds = new Set(filtered.map(({ id }) => id));
+      const vacancies = overflow.filter((candidate) =>
+        !selectedIds.has(candidate.id) &&
+        matchesSearchFilters(candidate, options, minScore, this.projectRoot)
+      );
+      const implementationOverflow = preferImplementation ? vacancies.filter(isImplementationEvidence) : [];
+      const eligibleOverflow = implementationOnly.length > 0 || implementationOverflow.length > 0
+        ? implementationOverflow
+        : vacancies;
+      filtered.push(...eligibleOverflow.slice(0, maxResults - filtered.length));
+    }
 
     let identifierFallback: RankedCandidate[] = [];
     if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {

@@ -131,6 +131,18 @@ impl<'a> VerifiedFragment<'a> {
         self.lines.len() == self.line_span()
     }
 
+    fn is_followed_by_window(&self, next: &Self) -> bool {
+        self.line_aligned()
+            && next.line_aligned()
+            && self.lines.len() == SPLIT_WINDOW_LINES
+            && next.chunk.start_line.checked_sub(self.chunk.start_line)
+                == Some(SPLIT_STEP_LINES as u32)
+            && self.chunk.kind == next.chunk.kind
+            && self.chunk.name == next.chunk.name
+            && (OVERLAP_LINES + 1..=SPLIT_WINDOW_LINES).contains(&next.lines.len())
+            && self.lines[SPLIT_STEP_LINES..] == next.lines[..OVERLAP_LINES]
+    }
+
     fn merged_row_excludes_continuation(&self) -> bool {
         // A merged row has at least one other constituent (one line) plus
         // the synthetic separator (one extra line). Subtract both before
@@ -374,17 +386,19 @@ fn prove_covering_input(
     ordered.retain(|&row| {
         if let Some(previous) = previous_cover {
             if previous.chunk.end_line >= row.chunk.start_line {
-                // A contained row is evidence, not another segment of parser
-                // input. Equal spans need byte containment to select a cover.
-                if !covers_retained_lines(
+                // Contained evidence does not supply additional input bytes.
+                if covers_retained_lines(
                     (previous.chunk.start_line, previous.chunk.end_line),
                     previous.source,
                     (row.chunk.start_line, row.chunk.end_line),
                     row.source,
                 ) {
-                    invalid_overlap = true;
+                    return false;
                 }
-                return false;
+                if !previous.is_followed_by_window(row) {
+                    invalid_overlap = true;
+                    return false;
+                }
             }
         }
         previous_cover = Some(row);
@@ -397,9 +411,12 @@ fn prove_covering_input(
     let witnesses: Vec<_> = witnesses
         .iter()
         .filter(|w| {
-            ordered.iter().any(|&row| {
-                row.chunk.start_line <= w.start_line && row.chunk.end_line >= w.end_line
-            })
+            ordered
+                .chunk_by(|left, right| left.chunk.end_line >= right.chunk.start_line)
+                .any(|span| {
+                    span[0].chunk.start_line <= w.start_line
+                        && span[span.len() - 1].chunk.end_line >= w.end_line
+                })
         })
         .collect();
     if witnesses.is_empty() {
@@ -417,13 +434,17 @@ fn prove_covering_input(
         };
         layouts.push(layout);
     }
-    // Only hypothesize blank lines between non-overlapping rows and the optional
-    // final delimiter. A same-snapshot symbol in any covering row must bind the
-    // entire input, and every retained row must re-emit (including the target).
+    // Only hypothesize blank separators, the original split-window line endings,
+    // and the optional final delimiter. A same-snapshot symbol in the cover must
+    // bind the entire input, and every retained row must re-emit.
     for eol in ["\n", "\r\n"] {
         let mut input = String::new();
         let mut previous_end = 1;
-        for (row, layout) in ordered.iter().zip(&layouts) {
+        for (index, (row, layout)) in ordered.iter().zip(&layouts).enumerate() {
+            let continuation = index > 0 && row.chunk.start_line <= previous_end;
+            let split_opening = ordered
+                .get(index + 1)
+                .is_some_and(|next| next.chunk.start_line <= row.chunk.end_line);
             for _ in previous_end..row.chunk.start_line {
                 input.push_str(eol);
             }
@@ -435,6 +456,16 @@ fn prove_covering_input(
                     &mut input,
                 ) {
                     return Ok(());
+                }
+            } else if continuation || split_opening {
+                // Splitter rows store LF even when the input used CRLF.
+                // The shared overlap check proved exactly which lines to skip.
+                let first = if continuation { OVERLAP_LINES } else { 0 };
+                for (line, text) in row.lines.iter().enumerate().skip(first) {
+                    if continuation || line > 0 {
+                        input.push_str(eol);
+                    }
+                    input.push_str(text);
                 }
             } else {
                 input.push_str(row.source);
@@ -455,15 +486,13 @@ fn prove_covering_input(
                 if !rows.iter().all(|row| all_keys.contains(&row.chunk.key())) {
                     continue;
                 }
-                // Contained rows corroborate the replay; only covering rows can
-                // themselves be proved, and only as an exact emitted wrapper.
+                // Contained rows corroborate the replay. Admit a wrapper only
+                // when its entire emitted window sequence belongs to the cover.
                 let covers: HashSet<_> = ordered.iter().map(|row| row.chunk.key()).collect();
                 for wrapper in &proof.wrappers {
-                    let [key] = &emitted_keys[wrapper.final_rows(&proof)] else {
-                        continue;
-                    };
-                    if covers.contains(key) {
-                        keys.insert(key.clone());
+                    let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
+                    if wrapper_keys.iter().all(|key| covers.contains(key)) {
+                        keys.extend(wrapper_keys.iter().cloned());
                     }
                 }
                 return Ok(());
@@ -599,13 +628,10 @@ fn prove_indexed_snapshot(
             let Some(options) = by_start.get(&next_line) else {
                 break;
             };
-            let mut matching = options.iter().copied().filter(|&next| {
-                let next = &fragments[next];
-                next.chunk.kind == chunk.kind
-                    && next.chunk.name == chunk.name
-                    && (OVERLAP_LINES + 1..=SPLIT_WINDOW_LINES).contains(&next.lines.len())
-                    && window.lines[SPLIT_STEP_LINES..] == next.lines[..OVERLAP_LINES]
-            });
+            let mut matching = options
+                .iter()
+                .copied()
+                .filter(|&next| window.is_followed_by_window(&fragments[next]));
             let Some(next) = matching.next() else {
                 break;
             };

@@ -10,7 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
-import { Database } from "../src/native/index.js";
+import { Database, hashContent } from "../src/native/index.js";
 import {
   configCache,
   defaultProjectRoots,
@@ -504,6 +504,80 @@ it.each(["merged", "line-aligned"] as const)("authenticates late %s parser input
         .toMatch(new RegExp(String.raw`expression_statement[^\n]*[/\\]authenticated\.ts:${lastLine + 2}-${lastLine + 2}\b`));
       expect(await retainedRows({}), name).toEqual(Object.keys(sources).sort());
       expect.soft(await retainedRows({ chunkType: "function" }), name).toEqual(["authenticated.ts"]);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it.each([
+  { start: 25, end: 40, sibling: true, eol: "\n", windows: ["25-36", "34-40"] },
+  { start: 20, end: 32, sibling: false, eol: "\n", windows: ["20-31", "29-32"] },
+  { start: 20, end: 32, sibling: false, eol: "\r\n", windows: ["20-31", "29-32"] },
+])("authenticates deleted split export windows at $start–$end in both MCP retrieval tools", async ({
+  start, end, sibling, eol, windows,
+}) => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-window-witness-")));
+  const query = "retained overlapping window marker";
+  const leading = "\n".repeat(19) + (sibling ? "export interface SourceWitness { description: string; }\n" + "\n".repeat(4) : "");
+  const lines = Array.from({ length: end - start - 1 }, (_, index) =>
+    `  console.log("${query} ${index} ${"x".repeat(184)}");`);
+  const source = `${leading}export ${sibling ? "default function ()" : "function recovered()"} {\n${lines.join("\n")}\n}\n`
+    + (sibling ? "" : `\nconsole.log("separate later statement ${"s".repeat(90)}");\n`);
+  const files = ["recovered.ts", "discarded-prefix.ts", "conflicting-overlap.ts"];
+  for (const file of files) {
+    const text = source.replaceAll("\n", eol);
+    fs.writeFileSync(path.join(root, file), file === "discarded-prefix.ts" ? `0;${text}` : text);
+  }
+  const hybridConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { minScore: 0 },
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, hybridConfig, host);
+    client = new Client({ name: "covering-window-witness-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const indexer = getIndexerForProject(root, host);
+    await indexer.index();
+    const database = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
+    try {
+      const continuation = database.getChunksByFile("conflicting-overlap.ts")
+        .find(({ startLine, endLine }) => startLine === start + 9 && endLine === end)!;
+      const sourceText = lines.slice(8).concat("}").join("\n").replace(query, "conflicting window bytes");
+      database.upsertChunk({ ...continuation, sourceText, contentHash: hashContent(sourceText) });
+    } finally {
+      database.close();
+    }
+    for (const file of files) fs.unlinkSync(path.join(root, file));
+
+    for (const [name, input] of [["codebase_search", { query }], ["find_similar", { code: query }]] as const) {
+      const rows = async (filters: object) => {
+        const response = await client!.callTool({ name, arguments: { ...input, ...filters, limit: 20 } });
+        const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(response.isError, text).not.toBe(true);
+        return [...text.matchAll(/export_statement[^\n]*[/\\]([^/\\:]+\.ts):(\d+-\d+)\b/g)]
+          .flatMap(([, file, range]) => windows.includes(range) ? [`${file}:${range}`] : []).sort();
+      };
+      expect(await rows({}), name).toEqual(files.flatMap((file) => windows.map((range) => `${file}:${range}`)).sort());
+      const companion = sibling ? "SourceWitness" : "separate later statement";
+      const response = await client!.callTool({ name, arguments: name === "codebase_search"
+        ? { query: companion, limit: 20 } : { code: companion, limit: 20 } });
+      const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+      expect(response.isError, text).not.toBe(true);
+      expect(text).toMatch(sibling
+        ? /export_statement[^\n]*[/\\]recovered\.ts:20-20\b/
+        : /expression_statement[^\n]*[/\\]recovered\.ts:34-34\b/);
+      expect.soft(await rows({ chunkType: "function" }), name)
+        .toEqual(windows.map((range) => `recovered.ts:${range}`));
     }
   } finally {
     fetch.mockRestore();
