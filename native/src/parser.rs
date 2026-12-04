@@ -443,6 +443,30 @@ struct CoverPlan {
     contested: bool,
 }
 
+impl CoverPlan {
+    fn site_order(
+        &self,
+        rows: &[VerifiedFragment<'_>],
+        site: std::ops::Range<usize>,
+    ) -> Vec<usize> {
+        let mut representative = site.start;
+        site.map(|index| {
+            let row = &rows[self.groups[index].0];
+            let prior = &rows[self.groups[representative].0];
+            // Same bytes and row identity imply the same placement rules.
+            // Preserve multiplicity without permuting interchangeable labels.
+            if row.source != prior.source
+                || row.chunk.kind != prior.chunk.kind
+                || row.chunk.name != prior.chunk.name
+            {
+                representative = index;
+            }
+            representative
+        })
+        .collect()
+    }
+}
+
 fn covering_groups(
     rows: &[VerifiedFragment<'_>],
     by_start: &HashMap<u32, Vec<usize>>,
@@ -508,17 +532,12 @@ fn covering_groups(
             rows[first].chunk.start_line,
             std::cmp::Reverse(rows[last].chunk.end_line),
             first == last,
-            if reverse {
+            if reverse && rows[first].chunk.start_line != rows[last].chunk.end_line {
                 rows.len() - 1 - priority[first]
             } else {
                 priority[first]
             },
         )
-    });
-    contested |= groups.windows(2).any(|pair| {
-        let a = rows[pair[0].0].chunk;
-        let b = rows[pair[1].0].chunk;
-        a.start_line == a.end_line && a.start_line == b.start_line && a.end_line == b.end_line
     });
     CoverPlan {
         groups,
@@ -527,11 +546,16 @@ fn covering_groups(
     }
 }
 
+enum LayoutChoice {
+    Select { index: usize, count: usize },
+    Order(Vec<usize>),
+}
+
 // Backtrack only over alternatives actually encountered in a materialization.
 // Neither the stack nor the work grows with the unvisited Cartesian product.
 #[derive(Default)]
 struct LayoutChoices {
-    path: Vec<(usize, usize)>,
+    path: Vec<LayoutChoice>,
     used: usize,
 }
 
@@ -541,24 +565,67 @@ impl LayoutChoices {
             return options[0];
         }
         if self.used == self.path.len() {
-            self.path.push((0, options.len()));
+            self.path.push(LayoutChoice::Select {
+                index: 0,
+                count: options.len(),
+            });
         }
-        let (index, _) = self.path[self.used];
+        let LayoutChoice::Select { index, .. } = self.path[self.used] else {
+            unreachable!("unchanged layout prefix")
+        };
         self.used += 1;
         options[index]
     }
 
+    fn choose_order(&mut self, initial: impl FnOnce() -> Vec<usize>) -> usize {
+        let choice = self.used;
+        if choice == self.path.len() {
+            self.path.push(LayoutChoice::Order(initial()));
+        }
+        self.used += 1;
+        choice
+    }
+
+    fn ordered_index(&self, choice: usize, offset: usize) -> usize {
+        let LayoutChoice::Order(order) = &self.path[choice] else {
+            unreachable!("unchanged layout prefix")
+        };
+        order[offset]
+    }
+
     fn advance(&mut self) -> bool {
         self.path.truncate(std::mem::take(&mut self.used));
-        while let Some((index, count)) = self.path.last_mut() {
-            *index += 1;
-            if *index < *count {
+        while let Some(choice) = self.path.last_mut() {
+            let advanced = match choice {
+                LayoutChoice::Select { index, count } => {
+                    *index += 1;
+                    *index < *count
+                }
+                LayoutChoice::Order(order) => advance_order(order),
+            };
+            if advanced {
                 return true;
             }
             self.path.pop();
         }
         false
     }
+}
+
+// The suffix after the rightmost ascent is descending. Increase the pivot
+// by the smallest possible amount, then put the suffix in ascending order.
+// Equal indices are interchangeable, so their swaps don't make new orders.
+fn advance_order(order: &mut [usize]) -> bool {
+    let Some(pivot) = order.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+        return false;
+    };
+    let successor = order
+        .iter()
+        .rposition(|&index| index > order[pivot])
+        .expect("an ascent has a successor");
+    order.swap(pivot, successor);
+    order[pivot + 1..].reverse();
+    true
 }
 
 fn matched_symbol_columns(
@@ -849,7 +916,7 @@ fn replay_cover(
             input.line_starts.clear();
             let mut complete = true;
             let mut site = 0..0;
-            let mut reverse_site = false;
+            let mut site_choice = None;
             for position in 0..plan.groups.len() {
                 if position == site.end {
                     let (first, last) = plan.groups[position];
@@ -866,16 +933,13 @@ fn replay_cover(
                     } else {
                         position + 1
                     };
-                    // Same-line rows have no catalog column order. Try both
-                    // preferences independently at each evidenced line.
                     site = position..end;
-                    reverse_site = site.len() > 1 && choices.choose(&[false, true]);
+                    site_choice = (site.len() > 1)
+                        .then(|| choices.choose_order(|| plan.site_order(rows, site.clone())));
                 }
-                let index = if reverse_site {
-                    site.end - 1 - (position - site.start)
-                } else {
-                    position
-                };
+                let index = site_choice.map_or(position, |choice| {
+                    choices.ordered_index(choice, position - site.start)
+                });
                 let (first, last) = plan.groups[index];
                 let merged = &layouts[index];
                 let row = &rows[first];

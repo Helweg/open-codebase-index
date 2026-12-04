@@ -712,11 +712,15 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
   const longer = (i: number) => `console.log("longer${i} ${"l".repeat(130)}");`;
   const mixedOrder = `${leading}${block(2, " ", false, `${longer(2)} ${statement(2)}`)}\n\n`
     + `${block(3, " ", false, `${statement(3)} ${longer(3)}`)}\n`;
+  const longest = `console.log("longest4 ${"L".repeat(170)}");`;
+  // Neither catalog length order nor its reverse can recover this site.
+  const permutation = `${leading}${block(4, " ", false, `${longer(4)} ${longest} ${statement(4)}`)}\n`;
   const sources = {
     "nested.ts": `${leading}${block(0, " ", true)}\n`,
     "mixed.ts": mixed,
     "missing.ts": `0;${mixed}`,
     "order.ts": mixedOrder,
+    "permutation.ts": permutation,
     // The first tight join is in the second half of a 2^12-layout family.
     "over.ts": leading + Array.from({ length: 12 }, (_, i) => block(i, i % 2 ? " " : "")).join("\n\n") + "\n",
   };
@@ -752,6 +756,13 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
           `33-33:${hashContent(longer(2))}`, `33-33:${hashContent(statement(2))}`,
           `48-48:${hashContent(statement(3))}`, `48-48:${hashContent(longer(3))}`,
         ].sort());
+      const permuted = database.getChunksByFile("permutation.ts");
+      expect(permuted.filter(({ nodeType }) => nodeType === "export_statement")
+        .map(({ startLine, endLine, name }) => [startLine, endLine, name]))
+        .toEqual([[20, 31, "replay4"], [29, 33, "replay4"]]);
+      expect(permuted.filter(({ nodeType }) => nodeType === "expression_statement")
+        .map(({ startLine, endLine, contentHash }) => `${startLine}-${endLine}:${contentHash}`).sort())
+        .toEqual([longer(4), longest, statement(4)].map((text) => `33-33:${hashContent(text)}`).sort());
     } finally {
       database.close();
     }
@@ -770,8 +781,11 @@ it("recovers independent legacy joins in both tools and distinguishes budget exh
       "mixed.ts:20-31", "mixed.ts:29-33", "mixed.ts:35-46", "mixed.ts:44-48",
       "nested.ts:20-31", "nested.ts:29-33",
       "order.ts:20-31", "order.ts:29-33", "order.ts:35-46", "order.ts:44-48",
+      "permutation.ts:20-31", "permutation.ts:29-33",
     ];
     for (const [name, input] of tools) {
+      expect((await rows(name, input)).filter((row) => row.startsWith("permutation.ts:")), name)
+        .toEqual(["permutation.ts:20-31", "permutation.ts:29-33"]);
       const live = await rows(name, input, "function");
       expect(live, name).toEqual(expect.arrayContaining([...expected, "missing.ts:20-31", "over.ts:20-31"]));
     }
