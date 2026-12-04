@@ -96,8 +96,13 @@ describe("retrieval ranking", () => {
   it("keeps distinct expressions in filtered hybrid evidence without moving existing rank and diversity slots", () => {
     const candidates: Candidate[] = [
       { id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer" }) },
-      { id: "inner", score: 0.9, metadata: meta({ chunkType: "function", name: "outer", startLine: 3, endLine: 3 }) },
+      { id: "inner", score: 0.9, metadata: meta({
+        chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "body",
+      }) },
       { id: "duplicate", score: 0.8, metadata: meta({ chunkType: "function", name: "outer" }) },
+      { id: "duplicate-inner", score: 0.75, metadata: meta({
+        chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "body",
+      }) },
       { id: "later", score: 0.7, metadata: meta({
         chunkType: "function_declaration", name: "later", startLine: 20, endLine: 21, hash: "later",
       }) },
@@ -134,6 +139,31 @@ describe("retrieval ranking", () => {
       .toEqual([...unfiltered.map(({ id }) => id), "inner"]);
     expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
     expect(filtered.filter(({ id }) => id !== "inner")).toEqual(unfiltered);
+  });
+
+  it("restores displaced lane credit without taking an unrelated candidate's top-N rerank slot", () => {
+    const generated = "/repo/generated/bindings.ts";
+    const semantic: Candidate[] = [
+      { id: "export", score: 1, metadata: meta({
+        filePath: generated, chunkType: "export_statement", name: "shared", hash: "wrapper",
+      }) },
+      { id: "inner", score: 0.9, metadata: meta({
+        filePath: generated, chunkType: "function", name: "shared", startLine: 3, endLine: 3, hash: "body",
+      }) },
+      { id: "A", score: 0.65, metadata: meta({
+        filePath: "/repo/src/semantic.ts", chunkType: "function_declaration",
+      }) },
+    ];
+    const keyword: Candidate[] = [{ id: "K", score: 1, metadata: meta({
+      filePath: "/repo/src/keyword.ts", chunkType: "function_declaration",
+    }) }];
+    const options = { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, limit: 2, hybridWeight: 0.4 } as const;
+    const query = "prevent concurrent processes from changing shared state";
+    const baseline = rankHybridResults(query, semantic, keyword, options);
+    const filtered = rankHybridFunctionResults(query, semantic, keyword, options);
+    expect(filtered.filter(({ score }) => score >= 0.6).slice(0, 2).map(({ id }) => id)).toEqual(["K", "A"]);
+    expect(filtered.filter(({ id }) => id !== "inner")).toEqual(baseline);
+    expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
   });
 
   it("fuses hybrid results using RRF rank ordering", () => {

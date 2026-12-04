@@ -486,16 +486,14 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
 
 function areDuplicateFunctionEvidence(a: RankedCandidate, b: RankedCandidate): boolean {
   if (a.id === b.id) return true;
-  const distinctNamedExpression = (expression: ChunkMetadata, container: ChunkMetadata) =>
-    expression.chunkType === "function" && !!expression.name && isWeakContainer(container)
-    // Keep the legacy same-span alias rule. Across ranges, the expression's
-    // own indexed row is separate evidence even when its self-binding shadows
-    // the enclosing declaration's name.
-    && (expression.startLine !== container.startLine || expression.endLine !== container.endLine
-      || expression.name !== container.name);
-  return areDuplicateFileEvidence(a, b)
-    && !distinctNamedExpression(a.metadata, b.metadata)
-    && !distinctNamedExpression(b.metadata, a.metadata);
+  if (!areDuplicateFileEvidence(a, b)) return false;
+  if (!(a.metadata.chunkType === "function" && a.metadata.name)
+    && !(b.metadata.chunkType === "function" && b.metadata.name)) return true;
+  // Containers and separate expressions can share both the display name and
+  // line range. Only matching indexed bytes at that range establish an alias.
+  return a.metadata.startLine === b.metadata.startLine
+    && a.metadata.endLine === b.metadata.endLine
+    && !!a.metadata.hash && a.metadata.hash === b.metadata.hash;
 }
 
 type DisplacedEvidence = Array<{ slotId: string; candidate: RankedCandidate; rank: number }>;

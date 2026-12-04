@@ -77,6 +77,16 @@ function wrapperKey({ chunkType, startLine, endLine, hash, name }: ChunkMetadata
   return `${chunkType}:${startLine}:${endLine}:${hash}:${name ?? ""}`;
 }
 
+function isEnclosedPythonFunction(declaration: SymbolData, symbols: readonly SymbolData[]): boolean {
+  return symbols.some((owner) =>
+    owner.id !== declaration.id
+    && (owner.kind === "class_definition" || owner.kind === "function_definition")
+    && (owner.startLine < declaration.startLine
+      || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
+    && (owner.endLine > declaration.endLine
+      || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)));
+}
+
 const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
 
 export class FunctionWrapperFilter {
@@ -108,7 +118,7 @@ export class FunctionWrapperFilter {
     return symbols;
   }
 
-  private async loadKeys(storedPath: string, useSymbolEvidence: boolean): Promise<ReadonlySet<string>> {
+  private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
         ? [{
@@ -138,15 +148,16 @@ export class FunctionWrapperFilter {
         this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
       if (rows.length === 0) return [];
       // Only a symbol owned alongside the row can authenticate parser input.
-      const witnesses = useSymbolEvidence
-        ? this.getSnapshotSymbols(storedPath, branch).flatMap((symbol) =>
-            symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language)
-              ? [{
-                  id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
-                  startLine: symbol.startLine, endLine: symbol.endLine,
-                }]
-              : [])
-        : [];
+      const symbols = this.getSnapshotSymbols(storedPath, branch);
+      const witnesses = symbols.flatMap((symbol) =>
+        ((symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language))
+          || (symbol.language === "python" && symbol.kind === "function_definition"
+            && !isEnclosedPythonFunction(symbol, symbols)))
+          ? [{
+              id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
+              startLine: symbol.startLine, endLine: symbol.endLine,
+            }]
+          : []);
       return [{ rows, witnesses }];
     });
     if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;
@@ -164,27 +175,21 @@ export class FunctionWrapperFilter {
       const declaration = symbols.find((symbol) => symbol.id === id);
       if (!declaration) continue;
       found = true;
-      if (symbols.some((owner) =>
-        owner.id !== id
-        && (owner.kind === "class_definition" || owner.kind === "function_definition")
-        && (owner.startLine < declaration.startLine
-          || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
-        && (owner.endLine > declaration.endLine
-          || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)))) return false;
+      if (isEnclosedPythonFunction(declaration, symbols)) return false;
     }
     return found;
   }
 
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
-    let filesToRead: Map<string, boolean> | undefined;
+    let filesToRead: Set<string> | undefined;
     for (const { metadata } of candidates) {
       if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
-        (filesToRead ??= new Map()).set(metadata.filePath, isJavaScriptFamily(metadata.language));
+        (filesToRead ??= new Set()).add(metadata.filePath);
       }
     }
     if (filesToRead) {
-      await Promise.all([...filesToRead].map(async ([storedPath, useSymbolEvidence]) => {
-        this.keysByFile.set(storedPath, await this.loadKeys(storedPath, useSymbolEvidence));
+      await Promise.all([...filesToRead].map(async (storedPath) => {
+        this.keysByFile.set(storedPath, await this.loadKeys(storedPath));
       }));
     }
     return candidates.filter(({ id, metadata }) => {

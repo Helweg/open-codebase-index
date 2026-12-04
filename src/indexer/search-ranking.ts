@@ -321,19 +321,26 @@ function rankHybrid(
     ? fuseResultsRrf(semanticResults, keywordResults, options.rrfK, fusionLimit)
     : fuseResultsWeighted(semanticResults, keywordResults, options.hybridWeight, fusionLimit);
   const rerankPoolLimit = Math.max(overfetchLimit, options.rerankTopN * 3, options.limit * 6);
+  const restoredLaneScores = functionEvidence && preserveLaneCoverage ? new Map<string, number>() : undefined;
   if (preserveLaneCoverage) {
     const laneRanks = (lane: RankedCandidate[]): Map<string, number> => {
-      const displacedRanks = functionEvidence ? new Map<string, number>() : undefined;
+      const displacedRanks = restoredLaneScores && new Map<string, number>();
       const rankedLane = displacedRanks
         ? rankFunctionEvidenceCandidates(query, lane, options.rerankTopN, { prioritizeSourcePaths, displacedRanks })
         : rerankResults(query, lane, options.rerankTopN, { prioritizeSourcePaths, diversifyByFile: false });
-      // Displaced functions retain their pre-dedup lane rank without shifting
-      // the existing evidence slots or assigning credit to true duplicates.
-      return new Map(rankedLane.map(({ id }, index) => [id, displacedRanks?.get(id) ?? index + 1]));
+      const admissionRanks = new Map<string, number>();
+      for (const { id } of rankedLane) {
+        const displacedRank = displacedRanks?.get(id);
+        if (displacedRank === undefined || !restoredLaneScores) {
+          admissionRanks.set(id, admissionRanks.size + 1);
+        } else {
+          const credit = (options.rrfK + 1) / (options.rrfK + displacedRank);
+          restoredLaneScores.set(id, Math.max(restoredLaneScores.get(id) ?? 0, credit));
+        }
+      }
+      return admissionRanks;
     };
-    const semanticRank = laneRanks(semanticResults);
-    const keywordRank = laneRanks(keywordResults);
-    applyRrfLaneCoverage(fused, semanticRank, keywordRank, options.rrfK);
+    applyRrfLaneCoverage(fused, laneRanks(semanticResults), laneRanks(keywordResults), options.rrfK);
   }
   // Retrieval has already bounded both lanes. Keep their union when changing
   // admission order so displaced lexical evidence remains available to callers.
@@ -341,6 +348,13 @@ function rankHybrid(
   const ranked = functionEvidence
     ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, { prioritizeSourcePaths })
     : rerankResults(query, pool, options.rerankTopN, { prioritizeSourcePaths });
+  // Restore public relevance after admission and reranking. A displaced
+  // expression can clear minScore without taking an unrelated top-N slot.
+  if (restoredLaneScores?.size) {
+    for (const candidate of ranked) {
+      candidate.score = Math.max(candidate.score, restoredLaneScores.get(candidate.id) ?? 0);
+    }
+  }
 
   if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
     const oldest = bucket.keys().next().value;

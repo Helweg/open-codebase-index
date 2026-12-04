@@ -239,6 +239,9 @@ it("proves persisted structural function syntax after source drift without admit
   const lateInterface = `${"\n".repeat(19)}interface LeadingFixture { description: string; handler: () => void; }\n`;
   const lateNamedMerged = lateInterface + 'export function indexedMergedExport() {\n'
     + '  const value = "named late merged evidence";\n  console.log(value);\n  return value;\n}\n';
+  const indexWitness = '\nfunction indexWitness() {\n'
+    + '  const run = function nestedWitness() { return "separate nested declaration in the same parser input"; };\n'
+    + '  return run();\n}\n';
   const source = {
     "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
     "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
@@ -258,10 +261,10 @@ it("proves persisted structural function syntax after source drift without admit
     "named-merged-crlf.ts": lateNamedMerged.replaceAll("\n", "\r\n"),
     "sibling-merged.ts": lateInterface + 'export default function () {\n'
       + '  const value = "sibling authenticated export evidence";\n  console.log(value);\n  return value;\n}\n'
-      + '\nfunction indexWitness() { return "separate declaration in the same parser input"; }\n',
+      + indexWitness,
     "unprovable-sibling.ts": `0;${lateInterface}` + 'export default function () {\n'
       + '  const value = "unprovable sibling evidence";\n  console.log(value);\n  return value;\n}\n'
-      + '\nfunction indexWitness() { return "separate declaration in the same parser input"; }\n',
+      + indexWitness,
     "merged-control.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
       + 'export default class { field = "merged anonymous class control"; }\n',
     "crlf-export.ts": `${thresholdLines.join("\r\n")}\r\n`,
@@ -362,6 +365,9 @@ it("proves persisted structural function syntax after source drift without admit
   }
   expect(await search("named late export evidence")).toMatch(/export_statement "indexedLateExport" in .*[/\\]unknown-prefix\.ts:20-24\b/);
   expect(await search("named late export evidence", "function")).not.toContain("unknown-prefix.ts");
+  expect(await search("separate nested declaration")).toMatch(
+    /function "nestedWitness" in .*[/\\]sibling-merged\.ts:28-28\b/,
+  );
   fs.unlinkSync(path.join(root, "sibling-merged.ts"));
   expect.soft(await search("sibling authenticated export evidence", "function")).toMatch(
     /interface_declaration[^\n]*[/\\]sibling-merged\.ts:20-25\b/,
@@ -397,6 +403,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     `    console.log("split export fixture line ${i}: ${"x".repeat(90)}");`,
   ).join("\n");
 
+  const latePythonFree = `${"\n".repeat(19)}class LeadingFreeControl:\n    description = "leading class fixture"\n`
+    + 'def after_class_undecorated():\n    body = "undecorated free function behind a Python class"\n    value = body.strip()\n    return value\n';
   const files = {
     "ordinary.ts": 'function ordinary() { return "ordinary standalone fixture"; }\n',
     "exported.ts": 'export /* declaration */ async function exported() { return "exported standalone fixture"; }\n',
@@ -419,7 +427,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       "plain-interface.ts": 'interface StandaloneControl { description: string; handler: () => void; }\n',
       "merged-lexical.ts": 'const leadingValue = "small lexical chunk that can retain its kind after merging";\nexport function afterValue() { return "merged behind a lexical declaration"; }\n',
       "merged-class.py": 'class LeadingPythonControl:\n    description = "leading class fixture"\n@trace\ndef after_class():\n    return "merged behind a Python class"\n',
-      "merged-free.py": 'class LeadingFreeControl:\n    description = "leading class fixture"\ndef after_class_undecorated():\n    return "undecorated free function behind a Python class"\n',
+      "merged-free.py": latePythonFree,
+      "detached-free.py": latePythonFree.replace(/^\n/, "pass\n"),
       "node.gd": 'extends Node\n\nfunc _ready():\n    print("GDScript lifecycle method; the script itself is a class")\n',
       // The second export fragment and the nested expression both start at 10:0.
       "split.ts": `export function split() {\n${Array.from({ length: 22 }, (_, i) =>
@@ -478,6 +487,9 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         await indexerCache.get(key)?.close();
         indexerCache.delete(key);
       }
+      // The exact row still exists on disk, but the omitted nonblank
+      // prefix has changed and cannot be recovered from indexed row bytes.
+      fs.writeFileSync(path.join(root, "detached-free.py"), latePythonFree.replace(/^\n/, "raise Exception\n"));
     }
     acceptingIndexWrites = false;
     server = createMcpServer(root, fixtureConfig, host);
@@ -512,6 +524,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         "function_definition:ordinary.py",
         "method_definition:class.ts",
         ...(!savedRoot ? [
+          "class_definition:detached-free.py",
           "class_definition:merged-class.py",
           "class_definition:merged-free.py",
           "class_definition:python-class.py",
@@ -533,6 +546,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       ].sort());
       expect(await retrieve({ fileType: "py" }), name).toEqual([
         ...(!savedRoot ? [
+          "class_definition:detached-free.py",
           "class_definition:merged-class.py",
           "class_definition:merged-free.py",
           "class_definition:python-class.py",
@@ -684,7 +698,20 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   }
 });
 
-it("keeps a separately bound same-name expression when its export ranks first in both retrieval tools", async () => {
+it.each([
+  {
+    label: "inside a multiline export", kind: "export_statement", span: "1-4", innerSpan: "2-2",
+    source: 'export function shared() {\n  const run = function shared() { return "private binding body"; };\n  return run();\n}\n',
+  },
+  {
+    label: "on the same line as the export", kind: "export_statement", span: "1-1", innerSpan: "1-1",
+    source: 'export function shared() { const run = function shared() { return "private binding body"; }; return run(); }\n',
+  },
+  {
+    label: "inside an ordinary declaration", kind: "function_declaration", span: "1-4", innerSpan: "2-2",
+    source: 'function shared() {\n  const run = function shared() { return "private binding body"; };\n  return run();\n}\n',
+  },
+])("keeps a separately bound same-name expression $label in both retrieval tools", async ({ kind, span, innerSpan, source }) => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-binding-")));
   const fixtureConfig = parseConfig({
     embeddingProvider: "custom",
@@ -693,17 +720,11 @@ it("keeps a separately bound same-name expression when its export ranks first in
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
     search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0.6, includeContext: false },
   });
-  fs.writeFileSync(path.join(root, "bindings.ts"), [
-    "export function shared() {",
-    '  const run = function shared() { return "private binding body"; };',
-    "  return run();",
-    "}",
-    "",
-  ].join("\n"));
+  fs.writeFileSync(path.join(root, "bindings.ts"), source);
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
     return Response.json({ data: input.map((text) => ({
-      embedding: text.includes("private binding body") && !text.includes("export function")
+      embedding: text.includes("private binding body") && !text.includes("return run();")
         ? [0.8, 0.6, 0, 0]
         : [1, 0, 0, 0],
     })) });
@@ -726,8 +747,8 @@ it("keeps a separately bound same-name expression when its export ranks first in
         return [...text.matchAll(/^\[\d+\] (\w+) "shared" in .*[/\\]bindings\.ts:(\d+-\d+)\b/gm)]
           .map(([, kind, span]) => `${kind}:${span}`);
       };
-      expect(await retrieve(), name).toEqual(["export_statement:1-4"]);
-      expect(await retrieve("function"), name).toEqual(["export_statement:1-4", "function:2-2"]);
+      expect(await retrieve(), name).toEqual([`${kind}:${span}`]);
+      expect(await retrieve("function"), name).toEqual([`${kind}:${span}`, `function:${innerSpan}`]);
     }
   } finally {
     fetch.mockRestore();

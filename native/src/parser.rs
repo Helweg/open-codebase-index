@@ -202,8 +202,19 @@ impl WrapperReplay<'_, '_> {
         expected: &[String],
         line_offset: u32,
         exact_input: bool,
+        snapshot_rows: &[VerifiedFragment<'_>],
     ) -> Result<bool> {
         let (emitted, proof) = parse_function_wrapper_chunks(self.file_path, source, true)?;
+        if !snapshot_rows.is_empty() {
+            let emitted_keys: HashSet<_> =
+                emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
+            if !snapshot_rows
+                .iter()
+                .all(|row| emitted_keys.contains(&row.chunk.key()))
+            {
+                return Ok(false);
+            }
+        }
         Ok(proof.wrappers.iter().any(|wrapper| {
             let rows = &emitted[wrapper.final_rows(&proof)];
             (exact_input
@@ -219,7 +230,7 @@ impl WrapperReplay<'_, '_> {
 
     fn proves(&self, source: &str, expected: &[String]) -> Result<bool> {
         let line_offset = self.first.chunk.start_line - 1;
-        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false)? {
+        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false, &[])? {
             return Ok(true);
         }
         if self.witnesses.is_empty() {
@@ -246,7 +257,7 @@ impl WrapperReplay<'_, '_> {
             for suffix in ["", separator] {
                 input.push_str(suffix);
                 if matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(&input))
-                    && self.reemits(&input, expected, 0, true)?
+                    && self.reemits(&input, expected, 0, true, &[])?
                 {
                     return Ok(true);
                 }
@@ -346,12 +357,48 @@ fn prove_merged_with_sibling(
     rows: &[VerifiedFragment<'_>],
     first_layout: (Vec<CodeChunk>, bool),
 ) -> Result<bool> {
+    if replay.witnesses.is_empty() {
+        return Ok(false);
+    }
     let first = replay.first;
+    let mut ordered: Vec<_> = rows.iter().collect();
+    ordered.sort_unstable_by_key(|row| {
+        (
+            row.chunk.start_line,
+            std::cmp::Reverse(row.chunk.end_line),
+            std::cmp::Reverse(row.source.len()),
+        )
+    });
+    let mut previous_cover: Option<&VerifiedFragment<'_>> = None;
+    let mut invalid_overlap = false;
+    ordered.retain(|&row| {
+        if let Some(previous) = previous_cover {
+            if previous.chunk.end_line >= row.chunk.start_line {
+                // A contained row is evidence, not another segment of parser
+                // input. Equal spans need byte containment to select a cover.
+                if std::ptr::eq(row, first)
+                    || row.chunk.end_line > previous.chunk.end_line
+                    || (row.chunk.start_line == previous.chunk.start_line
+                        && row.chunk.end_line == previous.chunk.end_line
+                        && !previous.source.contains(row.source))
+                {
+                    invalid_overlap = true;
+                }
+                return false;
+            }
+        }
+        previous_cover = Some(row);
+        true
+    });
+    if invalid_overlap {
+        return Ok(false);
+    }
+
     let witnesses: Vec<_> = replay
         .witnesses
         .iter()
         .filter(|w| {
-            rows.iter().any(|row| {
+            ordered.iter().any(|&row| {
                 !std::ptr::eq(row, first)
                     && row.chunk.start_line <= w.start_line
                     && row.chunk.end_line >= w.end_line
@@ -359,16 +406,6 @@ fn prove_merged_with_sibling(
         })
         .collect();
     if witnesses.is_empty() {
-        return Ok(false);
-    }
-    let mut ordered: Vec<_> = rows.iter().collect();
-    ordered.sort_unstable_by_key(|row| row.chunk.start_line);
-    // Overlapping rows, including alternative snapshots or split windows,
-    // cannot be concatenated by line bounds. They need their own replay.
-    if ordered
-        .windows(2)
-        .any(|pair| pair[0].chunk.end_line >= pair[1].chunk.start_line)
-    {
         return Ok(false);
     }
     let mut layouts = Vec::with_capacity(ordered.len());
@@ -416,7 +453,7 @@ fn prove_merged_with_sibling(
             if witnesses
                 .iter()
                 .any(|w| matches_parser_input(std::slice::from_ref(*w), &hash))
-                && replay.reemits(&input, expected, 0, true)?
+                && replay.reemits(&input, expected, 0, true, rows)?
             {
                 return Ok(true);
             }
