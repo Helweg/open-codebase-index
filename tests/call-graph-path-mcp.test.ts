@@ -514,17 +514,26 @@ it.each([
   { start: 25, end: 40, sibling: true, eol: "\n", windows: ["25-36", "34-40"] },
   { start: 20, end: 32, sibling: false, eol: "\n", windows: ["20-31", "29-32"] },
   { start: 20, end: 32, sibling: false, eol: "\r\n", windows: ["20-31", "29-32"] },
-])("authenticates deleted split export windows at $start–$end in both MCP retrieval tools", async ({
-  start, end, sibling, eol, windows,
+  { start: 20, end: 33, sibling: false, eol: "\n", windows: ["20-31", "29-33"], nested: 28 },
+  { start: 20, end: 33, sibling: false, eol: "\r\n", windows: ["20-31", "29-33"], nested: 28 },
+  { start: 25, end: 40, sibling: true, eol: "\n", windows: ["25-36", "34-40"], nested: 33 },
+  { start: 25, end: 40, sibling: true, eol: "\r\n", windows: ["25-36", "34-40"], nested: 33 },
+])("authenticates deleted split export windows at $start–$end (nested: $nested, EOL: $eol) in both MCP retrieval tools", async ({
+  start, end, sibling, eol, windows, nested,
 }) => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-window-witness-")));
   const query = "retained overlapping window marker";
   const leading = "\n".repeat(19) + (sibling ? "export interface SourceWitness { description: string; }\n" + "\n".repeat(4) : "");
   const lines = Array.from({ length: end - start - 1 }, (_, index) =>
     `  console.log("${query} ${index} ${"x".repeat(184)}");`);
+  if (nested !== undefined) {
+    lines[nested - start - 1] = "  const run = function nestedWitness() {";
+    lines[nested - start + 3] = "  };";
+  }
   const source = `${leading}export ${sibling ? "default function ()" : "function recovered()"} {\n${lines.join("\n")}\n}\n`
     + (sibling ? "" : `\nconsole.log("separate later statement ${"s".repeat(90)}");\n`);
   const files = ["recovered.ts", "discarded-prefix.ts", "conflicting-overlap.ts"];
+  if (nested !== undefined) files.push("conflicting-nested.ts");
   for (const file of files) {
     const text = source.replaceAll("\n", eol);
     fs.writeFileSync(path.join(root, file), file === "discarded-prefix.ts" ? `0;${text}` : text);
@@ -554,6 +563,13 @@ it.each([
         .find(({ startLine, endLine }) => startLine === start + 9 && endLine === end)!;
       const sourceText = lines.slice(8).concat("}").join("\n").replace(query, "conflicting window bytes");
       database.upsertChunk({ ...continuation, sourceText, contentHash: hashContent(sourceText) });
+      if (nested !== undefined) {
+        const row = database.getChunksByFile("conflicting-nested.ts")
+          .find(({ name }) => name === "nestedWitness");
+        expect(row).toMatchObject({ startLine: nested, endLine: nested + 4 });
+        const sourceText = ["function wrongWitness() {", ...lines.slice(nested - start, nested - start + 3), "  }"].join(eol);
+        database.upsertChunk({ ...row!, sourceText, contentHash: hashContent(sourceText) });
+      }
     } finally {
       database.close();
     }
@@ -575,7 +591,7 @@ it.each([
       expect(response.isError, text).not.toBe(true);
       expect(text).toMatch(sibling
         ? /export_statement[^\n]*[/\\]recovered\.ts:20-20\b/
-        : /expression_statement[^\n]*[/\\]recovered\.ts:34-34\b/);
+        : new RegExp(String.raw`expression_statement[^\n]*[/\\]recovered\.ts:${end + 2}-${end + 2}\b`));
       expect.soft(await rows({ chunkType: "function" }), name)
         .toEqual(windows.map((range) => `recovered.ts:${range}`));
     }

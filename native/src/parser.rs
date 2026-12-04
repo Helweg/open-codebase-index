@@ -367,6 +367,7 @@ fn restore_merged_source(
 fn prove_covering_input(
     file_path: &str,
     rows: &[VerifiedFragment<'_>],
+    by_start: &HashMap<u32, Vec<usize>>,
     witnesses: &[crate::IndexedFunctionWitness],
     keys: &mut HashSet<String>,
 ) -> Result<()> {
@@ -381,37 +382,57 @@ fn prove_covering_input(
             std::cmp::Reverse(row.source.len()),
         )
     });
-    let mut previous_cover: Option<&VerifiedFragment<'_>> = None;
-    let mut invalid_overlap = false;
-    ordered.retain(|&row| {
-        if let Some(previous) = previous_cover {
-            if previous.chunk.end_line >= row.chunk.start_line {
-                // Contained evidence does not supply additional input bytes.
-                if covers_retained_lines(
-                    (previous.chunk.start_line, previous.chunk.end_line),
-                    previous.source,
+    let mut cover = Vec::with_capacity(rows.len());
+    let mut remaining = ordered.as_slice();
+    while let Some((&first, rest)) = remaining.split_first() {
+        cover.push(first);
+        let mut last = first;
+        // Find continuations by stride, not by row order. A nested expression
+        // can start before the continuation and end beyond the opening window.
+        while last.lines.len() == SPLIT_WINDOW_LINES {
+            let Some(indices) = by_start.get(&(last.chunk.start_line + SPLIT_STEP_LINES as u32))
+            else {
+                break;
+            };
+            let mut matching = indices
+                .iter()
+                .map(|&index| &rows[index])
+                .filter(|next| last.is_followed_by_window(next));
+            let Some(next) = matching.next() else {
+                break;
+            };
+            if matching.next().is_some() {
+                return Ok(());
+            }
+            cover.push(next);
+            last = next;
+        }
+
+        let overlaps = rest.partition_point(|row| row.chunk.start_line <= last.chunk.end_line);
+        for row in &rest[..overlaps] {
+            let contained = if std::ptr::eq(first, last) {
+                covers_retained_lines(
+                    (first.chunk.start_line, first.chunk.end_line),
+                    first.source,
                     (row.chunk.start_line, row.chunk.end_line),
                     row.source,
-                ) {
-                    return false;
-                }
-                if !previous.is_followed_by_window(row) {
-                    invalid_overlap = true;
-                    return false;
-                }
+                )
+            } else {
+                // Chain geometry only selects which rows supply bytes; all
+                // retained keys (including these rows) must re-emit below.
+                row.chunk.end_line <= last.chunk.end_line
+            };
+            if !contained {
+                return Ok(());
             }
         }
-        previous_cover = Some(row);
-        true
-    });
-    if invalid_overlap {
-        return Ok(());
+        remaining = &rest[overlaps..];
     }
 
     let witnesses: Vec<_> = witnesses
         .iter()
         .filter(|w| {
-            ordered
+            cover
                 .chunk_by(|left, right| left.chunk.end_line >= right.chunk.start_line)
                 .any(|span| {
                     span[0].chunk.start_line <= w.start_line
@@ -422,8 +443,8 @@ fn prove_covering_input(
     if witnesses.is_empty() {
         return Ok(());
     }
-    let mut layouts = Vec::with_capacity(ordered.len());
-    for row in &ordered {
+    let mut layouts = Vec::with_capacity(cover.len());
+    for row in &cover {
         let layout = if row.line_aligned() {
             None
         } else {
@@ -440,9 +461,9 @@ fn prove_covering_input(
     for eol in ["\n", "\r\n"] {
         let mut input = String::new();
         let mut previous_end = 1;
-        for (index, (row, layout)) in ordered.iter().zip(&layouts).enumerate() {
+        for (index, (row, layout)) in cover.iter().zip(&layouts).enumerate() {
             let continuation = index > 0 && row.chunk.start_line <= previous_end;
-            let split_opening = ordered
+            let split_opening = cover
                 .get(index + 1)
                 .is_some_and(|next| next.chunk.start_line <= row.chunk.end_line);
             for _ in previous_end..row.chunk.start_line {
@@ -488,7 +509,7 @@ fn prove_covering_input(
                 }
                 // Contained rows corroborate the replay. Admit a wrapper only
                 // when its entire emitted window sequence belongs to the cover.
-                let covers: HashSet<_> = ordered.iter().map(|row| row.chunk.key()).collect();
+                let covers: HashSet<_> = cover.iter().map(|row| row.chunk.key()).collect();
                 for wrapper in &proof.wrappers {
                     let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
                     if wrapper_keys.iter().all(|key| covers.contains(key)) {
@@ -660,7 +681,7 @@ fn prove_indexed_snapshot(
         }
     }
     if needs_covering_input && fragments.len() == chunks.len() {
-        prove_covering_input(file_path, &fragments, witnesses, keys)?;
+        prove_covering_input(file_path, &fragments, &by_start, witnesses, keys)?;
     }
     Ok(())
 }

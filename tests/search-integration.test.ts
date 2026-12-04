@@ -555,7 +555,9 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     },
   );
 
-  it("fills a function vacancy with eligible unranked overflow beyond the tiered candidate cap", async () => {
+  it.each([
+    "disabled", "definition skip", "HTTP 500", "partial", "ranked",
+  ] as const)("fills a function vacancy beyond the tiered candidate cap (%s)", async (outcome) => {
     const query = "prevent concurrent processes from changing shared state";
     fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
       `export function outer() {\n  const run = function outer() { return "inline marker"; };\n  console.log("${query}");\n}\n`);
@@ -563,11 +565,16 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     for (const [index, file] of fillerPaths.entries()) {
       fs.writeFileSync(path.join(tempDir, file), `function independent${index}() { return "unrelated filler"; }\n`);
     }
+    let rerankRequested = false;
     fetchSpy.mockImplementation(async (url, init) => {
       if (String(url).endsWith("/rerank")) {
+        rerankRequested = true;
+        if (outcome === "HTTP 500") return new Response(null, { status: 500 });
         const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
         const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
-        return Response.json({ results: outer < 0 ? [] : [{ index: outer }] });
+        const expression = documents.findIndex((text) => text.includes("\nchunk_type: function\n") && text.includes("inline marker"));
+        const indices = outcome === "ranked" ? [expression, outer] : [outer];
+        return Response.json({ results: indices.filter((index) => index >= 0).map((index) => ({ index })) });
       }
       const { input } = JSON.parse(String(init?.body)) as { input: string[] };
       return Response.json({ data: input.map((text) => ({
@@ -579,7 +586,7 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
       embeddingProvider: "custom",
       customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
       reranker: {
-        enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 9,
+        enabled: outcome !== "disabled", provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 9,
       },
       include: ["app/indexer/wrapper.ts", ...fillerPaths],
       indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
@@ -590,12 +597,14 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     await indexer.index();
 
     const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
-    const results = await indexer.search(query, 2, { ...options, chunkType: "function" });
+    const results = await indexer.search(query, 2, {
+      ...options, chunkType: "function", definitionIntent: outcome === "definition skip",
+    });
+    expect(rerankRequested).toBe(outcome !== "disabled" && outcome !== "definition skip");
+    const exported = { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: 1 };
+    const expression = { name: "outer", chunkType: "function", startLine: 2, endLine: 2, score: expect.closeTo(0.8, 3) };
     expect(results.map(({ name, chunkType, startLine, endLine, score }) => ({ name, chunkType, startLine, endLine, score })))
-      .toEqual([
-        { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: 1 },
-        { name: "outer", chunkType: "function", startLine: 2, endLine: 2, score: expect.closeTo(0.8, 3) },
-      ]);
+      .toEqual(outcome === "ranked" ? [expression] : [exported, expression]);
   });
 
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {

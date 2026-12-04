@@ -3185,21 +3185,20 @@ export class Indexer {
 
   private async rerankCandidatesWithApi(
     query: string,
-    candidates: RankedCandidate[],
+    ranking: { candidates: RankedCandidate[]; functionOverflowStart?: number },
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
       requireRegularSource?: boolean;
-      functionOverflowStart?: number;
-      onUnrankedFunctionOverflow?: (start: number) => void;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
     }
-  ): Promise<RankedCandidate[]> {
+  ): Promise<{ candidates: RankedCandidate[]; functionOverflowStart?: number }> {
+    const { candidates, functionOverflowStart } = ranking;
     const reranker = this.config.reranker;
     if (!reranker || !reranker.enabled || candidates.length <= 1) {
-      return candidates;
+      return ranking;
     }
 
     const queryIntent = analyzeQueryIntent(query);
@@ -3207,18 +3206,18 @@ export class Indexer {
     const docIntent = queryIntent.primary === "docs";
 
     if (options?.definitionIntent === true) {
-      return candidates;
+      return ranking;
     }
 
     if (options?.hasIdentifierHints === true && preferSourcePaths && !docIntent) {
-      return candidates;
+      return ranking;
     }
 
     const topN = Math.min(reranker.topN, candidates.length);
     const markupContentCache: MarkupChunkContentCache = new Map();
     const head = candidates.slice(0, topN);
     const tail = candidates.slice(topN);
-    const overflowStart = options?.functionOverflowStart ?? topN;
+    const overflowStart = functionOverflowStart ?? topN;
     // The capped shortlist is a prefix: overflow can only use spare slots.
     // Keep it out of band ordering and diversity unless the provider ranks it.
     const unrankedOverflow = overflowStart < topN
@@ -3313,10 +3312,12 @@ export class Indexer {
           if (unrankedOverflow.has(head[i].id)) rerankedHead.push(head[i]);
         }
       }
-      if (options?.functionOverflowStart !== undefined && deferredStart < candidates.length) {
-        options.onUnrankedFunctionOverflow?.(deferredStart);
-      }
-      return [...rerankedHead, ...tail];
+      return {
+        candidates: [...rerankedHead, ...tail],
+        functionOverflowStart: functionOverflowStart !== undefined && deferredStart < candidates.length
+          ? deferredStart
+          : undefined,
+      };
     } catch (error) {
       if (isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
@@ -3325,7 +3326,7 @@ export class Indexer {
         model: reranker.model,
         error: getErrorMessage(error),
       });
-      return candidates;
+      return ranking;
     }
   }
 
@@ -6482,14 +6483,12 @@ export class Indexer {
     const functionRanking = functionWrappers
       ? rankHybridFunctionResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions)
       : undefined;
-    const combined = functionRanking?.candidates ??
-      rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions);
-    let unrankedFunctionOverflowStart: number | undefined;
-    const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
+    const hybridRanking = functionRanking ?? {
+      candidates: rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions),
+    };
+    const { candidates: rerankedCombined, functionOverflowStart } = await this.rerankCandidatesWithApi(query, hybridRanking, {
       definitionIntent: options?.definitionIntent === true,
       requireRegularSource: functionWrappers !== undefined,
-      functionOverflowStart: functionRanking?.functionOverflowStart,
-      onUnrankedFunctionOverflow: (start) => { unrankedFunctionOverflowStart = start; },
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6564,9 +6563,9 @@ export class Indexer {
       : primaryLane;
     // Keep the baseline tier cap. Unranked overflow competes only for
     // vacancies after the bounded tier has passed eligibility and ordering.
-    const overflow = unrankedFunctionOverflowStart === undefined
+    const overflow = functionOverflowStart === undefined
       ? undefined
-      : rerankedCombined.slice(unrankedFunctionOverflowStart);
+      : rerankedCombined.slice(functionOverflowStart);
     const overflowIds = overflow && new Set(overflow.map(({ id }) => id));
     const tieredHybrid = overflowIds ? rescued.filter(({ id }) => !overflowIds.has(id)) : rescued;
     const tiered = balanceConceptualLanes
@@ -6658,7 +6657,7 @@ export class Indexer {
       options.trace({
         semanticCandidates: this.buildCandidateSnapshotList(scopedSemanticCandidates),
         keywordCandidates: this.buildCandidateSnapshotList(scopedKeywordCandidates),
-        hybridCandidates: this.buildCandidateSnapshotList(combined),
+        hybridCandidates: this.buildCandidateSnapshotList(hybridRanking.candidates),
         postExternalRerankCandidates: this.buildCandidateSnapshotList(rerankedCombined),
         tieredCandidates: this.buildCandidateSnapshotList(tiered),
         finalCandidates: this.buildCandidateSnapshotList(finalResults),
