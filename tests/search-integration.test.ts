@@ -328,6 +328,92 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     expect.soft(await paths(2, "function")).toEqual(["b.ts", "c.ts"]);
   });
 
+  it("recovers both named expressions from one weak similarity slot without moving other hits", async () => {
+    const root = path.join(tempDir, "collision");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "pair.ts"),
+      "const first = function firstExpression() { return 1; },\n"
+      + "  second = function secondExpression() { return 2; };\n");
+    fs.writeFileSync(path.join(root, "other.ts"), "function independent() { return 3; }\n");
+    const query = "examples for comparable code";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("const first = function firstExpression") ? [1, 0, 0, 0]
+          : text.includes("function firstExpression") ? [0.8, 0.6, 0, 0]
+          : text.includes("function secondExpression") ? [0.6, 0.8, 0, 0]
+          : [0.28, 0.96, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 1 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const hits = async (limit: number, chunkType?: string) =>
+      (await indexer.findSimilar(query, limit, { filterByBranch: false, chunkType }))
+        .map(({ chunkType: kind, name }) => [kind, name]);
+    expect(await hits(4)).toEqual([["lexical_declaration", undefined], ["function_declaration", "independent"]]);
+    expect.soft(await hits(4, "function")).toEqual([
+      ["function", "firstExpression"], ["function_declaration", "independent"], ["function", "secondExpression"],
+    ]);
+    expect.soft(await hits(2, "function")).toEqual([
+      ["function", "firstExpression"], ["function_declaration", "independent"],
+    ]);
+  });
+
+  it("uses only the declaration's snapshot to distinguish short Python functions from methods", async () => {
+    const root = path.join(tempDir, "python-branches");
+    fs.mkdirSync(root);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    const file = path.join(root, "ownership.py");
+    git("init", "-b", "free");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.test");
+    fs.writeFileSync(file, "\n\ndef short_free():\n    pass\n");
+    git("add", "ownership.py");
+    git("commit", "-m", "Index a top-level function");
+    const config = parseConfig({
+      indexing: { mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      include: ["**/*.py"],
+    });
+    const writer = new Indexer(root, config);
+    try {
+      await writer.index();
+    } finally {
+      await writer.close();
+    }
+
+    git("checkout", "-b", "owned");
+    fs.writeFileSync(file, "class CoveringClass:\n    marker = 'owner range starts above the other function'\n"
+      + "    def short_method(self):\n        pass\n\n    marker2 = 'owner range ends below the other function'\n");
+    git("add", "ownership.py");
+    git("commit", "-m", "Index a separate class snapshot");
+    const reader = new Indexer(root, config);
+    _indexers.push(reader);
+    await reader.index();
+    const search = (query: string, chunkType?: string) =>
+      reader.search(query, 10, { filterByBranch: false, metadataOnly: true, chunkType });
+    expect(await search("short_free")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_free", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect.soft(await search("short_free", "function")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_free", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect(await search("short_method")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_method", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect(await search("short_method", "function")).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_method" }),
+    ]));
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [

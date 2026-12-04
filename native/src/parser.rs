@@ -113,8 +113,16 @@ impl<'a> VerifiedFragment<'a> {
         self.lines.len() == self.line_span()
     }
 
+    fn merged_row_excludes_continuation(&self) -> bool {
+        // A merged row has at least one other constituent (one line) plus
+        // the synthetic separator (one extra line). Subtract both before
+        // bounding the largest possible constituent.
+        !self.line_aligned() && self.lines.len() <= OVERLAP_LINES + 2
+    }
+
     fn has_indexed_opening(&self, siblings: &[&Self]) -> bool {
         rules_out_continuation(self.chunk.start_line, self.lines.len(), self.line_aligned())
+            || self.merged_row_excludes_continuation()
             || siblings.iter().any(|preceding| {
                 // An indexed sibling can contradict a column-zero start:
                 // its tail would be part of the window's first full line.
@@ -145,10 +153,11 @@ impl FunctionWrapper {
             ..=provenance.final_chunk_indices[self.fragments.end - 1]
     }
 
-    fn has_opening_inside_row(&self, first: &CodeChunk, line_offset: u32) -> bool {
+    fn has_opening_inside_row(&self, first: &VerifiedFragment<'_>, line_offset: u32) -> bool {
         let (start, end) = self.opening_lines;
         // A later wrapper merged into the first row needs its own opening.
-        start == first.start_line
+        start + line_offset == first.chunk.start_line
+            || first.merged_row_excludes_continuation()
             || rules_out_continuation(start + line_offset, (end - start + 1) as usize, true)
     }
 }
@@ -156,17 +165,17 @@ impl FunctionWrapper {
 fn parser_reemits_wrapper(
     file_path: &str,
     source: &str,
-    first_line: u32,
+    first: &VerifiedFragment<'_>,
     expected: &[String],
     merged: bool,
 ) -> Result<bool> {
     let (emitted, proof) = parse_function_wrapper_chunks(file_path, source, true)?;
-    let line_offset = first_line - 1;
+    let line_offset = first.chunk.start_line - 1;
     Ok(proof.wrappers.iter().any(|wrapper| {
         let rows = &emitted[wrapper.final_rows(&proof)];
         (merged || wrapper.whole_input)
             && rows.len() == expected.len()
-            && wrapper.has_opening_inside_row(&rows[0], line_offset)
+            && wrapper.has_opening_inside_row(first, line_offset)
             && rows
                 .iter()
                 .zip(expected)
@@ -216,7 +225,7 @@ fn restore_merged_source(
 pub(crate) fn indexed_function_wrapper_chunk_keys(
     file_path: &str,
     chunks: &[crate::IndexedFunctionChunk],
-    snapshots: &[Vec<u32>],
+    snapshots: &[crate::IndexedFunctionSnapshot],
     source: Option<&str>,
 ) -> Result<Vec<String>> {
     let live = source
@@ -225,10 +234,17 @@ pub(crate) fn indexed_function_wrapper_chunk_keys(
     let mut keys = HashSet::new();
     for snapshot in snapshots {
         let rows: Vec<_> = snapshot
+            .rows
             .iter()
             .filter_map(|&i| chunks.get(i as usize))
             .collect();
-        prove_indexed_snapshot(file_path, &rows, live.as_ref(), &mut keys)?;
+        prove_indexed_snapshot(
+            file_path,
+            &rows,
+            live.as_ref(),
+            snapshot.matches_live_source,
+            &mut keys,
+        )?;
     }
     Ok(keys.into_iter().collect())
 }
@@ -237,6 +253,7 @@ fn prove_indexed_snapshot(
     file_path: &str,
     chunks: &[&crate::IndexedFunctionChunk],
     live: Option<&(Vec<CodeChunk>, FunctionProvenance)>,
+    matches_live_source: bool,
     keys: &mut HashSet<String>,
 ) -> Result<()> {
     let fragments: Vec<_> = chunks
@@ -250,7 +267,14 @@ fn prove_indexed_snapshot(
         })
         .collect();
     if let Some((emitted, proof)) = live {
-        prove_live_function_rows(emitted, proof, chunks, &fragments, keys);
+        prove_live_function_rows(
+            emitted,
+            proof,
+            chunks,
+            &fragments,
+            matches_live_source,
+            keys,
+        );
     }
     let mut by_start = HashMap::<_, Vec<_>>::new();
     let mut by_end = HashMap::<_, Vec<_>>::new();
@@ -284,7 +308,7 @@ fn prove_indexed_snapshot(
                 if parser_reemits_wrapper(
                     file_path,
                     &restored,
-                    chunk.start_line,
+                    first,
                     std::slice::from_ref(&first_key),
                     true,
                 )? {
@@ -303,7 +327,7 @@ fn prove_indexed_snapshot(
             && parser_reemits_wrapper(
                 file_path,
                 first.source,
-                chunk.start_line,
+                first,
                 std::slice::from_ref(&first_key),
                 false,
             )?
@@ -353,16 +377,16 @@ fn prove_indexed_snapshot(
             expected.push(next.chunk.key());
         }
         // The splitter removes CRLF, but the decision to split used the
-        // original byte count. Either replay must emit exact indexed rows.
+        // original byte count. Expand only LF separators, preserving literal
+        // CR bytes, and accept only an exact re-emission of all indexed rows.
         let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
-            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE
-            && !source.contains('\r');
-        if parser_reemits_wrapper(file_path, &source, chunk.start_line, &expected, false)?
+            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
+        if parser_reemits_wrapper(file_path, &source, first, &expected, false)?
             || (crlf_crosses_threshold
                 && parser_reemits_wrapper(
                     file_path,
                     &source.replace('\n', "\r\n"),
-                    chunk.start_line,
+                    first,
                     &expected,
                     false,
                 )?)
@@ -378,6 +402,7 @@ fn prove_live_function_rows(
     proof: &FunctionProvenance,
     chunks: &[&crate::IndexedFunctionChunk],
     retained: &[VerifiedFragment<'_>],
+    matches_live_source: bool,
     keys: &mut HashSet<String>,
 ) {
     if proof.wrappers.is_empty() {
@@ -402,10 +427,10 @@ fn prove_live_function_rows(
         let siblings = by_end
             .get(&first.chunk.start_line)
             .map_or(&[][..], Vec::as_slice);
-        // Working bytes can prove the header, not the absence of an omitted
-        // opening in the indexed source.
-        if first.has_indexed_opening(siblings)
-            && wrapper.has_opening_inside_row(&emitted[start], 0)
+        // Without exact indexed parser input, live bytes can establish the
+        // header, but cannot supply an omitted indexed opening.
+        if (matches_live_source
+            || (first.has_indexed_opening(siblings) && wrapper.has_opening_inside_row(first, 0)))
             && matched[start..=header].iter().all(Option::is_some)
         {
             keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));

@@ -68,6 +68,7 @@ export {
 import { inferExactSymbolFromQuery } from "../tools/symbol-inference.js";
 import { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
 export { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
+import { indexedSymbolId } from "./indexed-symbol-id.js";
 import {
   buildDeterministicIdentifierPass,
   buildIdentifierDefinitionLane,
@@ -1521,14 +1522,8 @@ export class Indexer {
     return parsed.symbols
       .filter((parsedSymbol) => CALL_GRAPH_SYMBOL_CHUNK_TYPES.has(parsedSymbol.kind))
       .map((parsedSymbol) => {
-        // Keep the existing shared declaration ID format across languages.
-        // The namespace is historical; it does not select a resolver.
-        const symbolId = `sym_${hashContent(
-          `structural-js:shared:${parsed.path}:${parsedSymbol.name}:${parsedSymbol.kind}:`
-          + `${parsedSymbol.startLine}:${parsedSymbol.startCol}:${parsedSymbol.endLine}:${parsedSymbol.endCol}:${parsed.hash}`,
-        )}`;
         return {
-          id: symbolId,
+          id: indexedSymbolId(parsed.path, parsedSymbol, parsed.hash),
           filePath: parsed.path,
           name: parsedSymbol.name,
           kind: parsedSymbol.kind,
@@ -6428,8 +6423,7 @@ export class Indexer {
       ? new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
-          shouldPrefilterByBranch ? branchChunkIds : null,
-          branchSymbolIds,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
         )
       : undefined;
     let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
@@ -7533,7 +7527,7 @@ export class Indexer {
       ? new Set((await new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
-          shouldPrefilterByBranch ? branchChunkIds : null,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
         ).filter(semanticCandidates.filter(({ metadata }) => matchesChunkType(metadata, "function"))))
           .map(({ id }) => id))
       : undefined;

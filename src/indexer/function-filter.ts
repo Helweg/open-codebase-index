@@ -4,6 +4,8 @@ import type { RankedCandidate } from "./search-ranking.js";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { native } from "../native/binding.js";
+import { hashContent } from "../native/parsing.js";
+import { indexedSymbolId } from "./indexed-symbol-id.js";
 
 // A merged chunk keeps its leading kind. Only the Python and JS/TS kinds
 // that can retain a wrapper's fragments need provisional source verification.
@@ -79,21 +81,37 @@ function wrapperKey({ chunkType, startLine, endLine, hash, name }: ChunkMetadata
 const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
 
 export class FunctionWrapperFilter {
-  private branches: string[] | undefined;
+  private allBranches: string[] | undefined;
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
-  private readonly pythonSymbolsByFile = new Map<string, SymbolData[]>();
+  private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
 
   constructor(
     private readonly resolveSourcePath: (storedPath: string) => string,
     private readonly database: Database,
-    private readonly branchChunkIds: ReadonlySet<string> | null,
-    private readonly branchSymbolIds: ReadonlySet<string> | null = null,
+    private readonly branchKeys?: readonly string[],
   ) {}
+
+  private get branches(): readonly string[] {
+    return this.branchKeys ?? (this.allBranches ??= this.database.getAllBranches());
+  }
+
+  private getSnapshotSymbols(filePath: string, branch: string): SymbolData[] {
+    let snapshots = this.symbolsByFile.get(filePath);
+    if (!snapshots) {
+      snapshots = new Map();
+      this.symbolsByFile.set(filePath, snapshots);
+    }
+    let symbols = snapshots.get(branch);
+    if (!symbols) {
+      symbols = this.database.getSymbolsForFiles([filePath], branch);
+      snapshots.set(branch, symbols);
+    }
+    return symbols;
+  }
 
   private async loadKeys(storedPath: string): Promise<ReadonlySet<string>> {
     const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
       chunk.nodeType !== undefined && !chunk.documentKind
-        && (!this.branchChunkIds || this.branchChunkIds.has(chunk.chunkId))
         ? [{
             chunkId: chunk.chunkId, kind: chunk.nodeType, name: chunk.name, startLine: chunk.startLine,
             endLine: chunk.endLine, hash: chunk.contentHash, source: chunk.sourceText,
@@ -104,14 +122,21 @@ export class FunctionWrapperFilter {
     const sourcePath = this.resolveSourcePath(storedPath);
     const source = await readRegularSource(sourcePath).catch(() => undefined);
     if (source === undefined && !chunks.some((chunk) => chunk.source !== undefined)) return NO_FUNCTION_WRAPPERS;
+    const liveHash = source !== undefined && chunks.some((chunk) => chunk.kind === "export_statement")
+      ? hashContent(source)
+      : undefined;
 
-    // Both live and retained proofs require an indexed opening. Rows from
-    // different branch snapshots cannot witness one another's context.
-    this.branches ??= this.database.getAllBranches();
     const snapshots = this.branches.flatMap((branch) => {
       const rows = chunks.flatMap(({ chunkId }, index) =>
         this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
-      return rows.length > 0 ? [rows] : [];
+      if (rows.length === 0) return [];
+      // The named declaration ID binds the exact parser input, unlike a
+      // discovery hash or a matching live fragment. Use it only in the
+      // snapshot that also owns the row.
+      const matchesLiveSource = liveHash !== undefined && this.getSnapshotSymbols(storedPath, branch).some((symbol) =>
+        symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language)
+        && symbol.id === indexedSymbolId(storedPath, symbol, liveHash));
+      return [{ rows, matchesLiveSource }];
     });
     if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;
     const keys: string[] = native.getIndexedFunctionWrapperChunkKeys(sourcePath, chunks, snapshots, source);
@@ -119,22 +144,21 @@ export class FunctionWrapperFilter {
   }
 
   private isFreePythonFunction(id: string, filePath: string): boolean {
-    let symbols = this.pythonSymbolsByFile.get(filePath);
-    if (!symbols) {
-      symbols = this.database.getSymbolsByFile(filePath);
-      this.pythonSymbolsByFile.set(filePath, symbols);
+    let found = false;
+    for (const branch of this.branches) {
+      const symbols = this.getSnapshotSymbols(filePath, branch);
+      const declaration = symbols.find((symbol) => symbol.id === id);
+      if (!declaration) continue;
+      found = true;
+      if (symbols.some((owner) =>
+        owner.id !== id
+        && (owner.kind === "class_definition" || owner.kind === "function_definition")
+        && (owner.startLine < declaration.startLine
+          || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
+        && (owner.endLine > declaration.endLine
+          || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)))) return false;
     }
-
-    const declaration = symbols.find((symbol) => symbol.id === id);
-    if (!declaration) return false;
-    return !symbols.some((owner) =>
-      owner.id !== id
-      && (owner.kind === "class_definition" || owner.kind === "function_definition")
-      && (!this.branchSymbolIds || this.branchSymbolIds.has(owner.id))
-      && (owner.startLine < declaration.startLine
-        || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
-      && (owner.endLine > declaration.endLine
-        || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)));
+    return found;
   }
 
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {

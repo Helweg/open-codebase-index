@@ -224,6 +224,7 @@ it("proves persisted structural function syntax after source drift without admit
   // The LF form is exactly the unsplit byte threshold. Keep the final window
   // above the minimum retained size as well.
   thresholdLines[9] = `  // ${"y".repeat(27)}`;
+  thresholdLines[10] = "  /* literal\rCR in a block comment */";
   thresholdLines[1] = `${thresholdLines[1].slice(0, -2)}`
     + `${"x".repeat(2000 - thresholdLines.join("\n").length)}";`;
   const source = {
@@ -236,9 +237,14 @@ it("proves persisted structural function syntax after source drift without admit
       + '  return "tall unsplit export evidence";\n}\n',
     "merged-export.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
       + 'export default function () { return "merged anonymous export evidence"; }\n',
+    "late-merged-export.ts": `${"\n".repeat(9)}interface ShortLeadingFixture { description: string; handler: () => void; }\n`
+      + 'export default function () {\n  return "late merged export evidence"; }\n',
+    "named-export.ts": `${"\n".repeat(19)}export function indexedLateExport() {\n`
+      + '  const value = "named late export evidence";\n  console.log(value);\n  return value;\n}\n',
     "merged-control.ts": "interface LeadingFixture { description: string; handler: () => void; }\n"
       + 'export default class { field = "merged anonymous class control"; }\n',
     "crlf-export.ts": `${thresholdLines.join("\r\n")}\r\n`,
+    "plain-crlf-export.ts": `${thresholdLines.join("\r\n").replace("literal\rCR", "literal CR")}\r\n`,
     "siblings.ts": `export interface Shared {\n${Array.from({ length: 10 }, (_, i) =>
       `  value${i}: string;`,
     ).join("\n")}\n} export function Shared() {\n  const value = "same line sibling evidence";\n  console.log(value);\n  return value;\n}\n`,
@@ -270,7 +276,9 @@ it("proves persisted structural function syntax after source drift without admit
   fs.unlinkSync(path.join(root, "split-export.ts"));
   fs.unlinkSync(path.join(root, "siblings.ts"));
   fs.unlinkSync(path.join(root, "detached-template.ts"));
-  for (const file of ["tall-export.ts", "merged-export.ts", "merged-control.ts", "crlf-export.ts"]) {
+  for (const file of [
+    "tall-export.ts", "merged-export.ts", "late-merged-export.ts", "merged-control.ts", "crlf-export.ts", "plain-crlf-export.ts",
+  ]) {
     fs.unlinkSync(path.join(root, file));
   }
   for (const file of ["ambiguous-function.ts", "ambiguous-template.ts"]) {
@@ -302,8 +310,12 @@ it("proves persisted structural function syntax after source drift without admit
   for (const [query, expected] of [
     ["tall unsplit export evidence", /export_statement[^\n]*[/\\]tall-export\.ts:10-22\b/],
     ["merged anonymous export evidence", /interface_declaration[^\n]*[/\\]merged-export\.ts:1-2\b/],
+    ["late merged export evidence", /interface_declaration[^\n]*[/\\]late-merged-export\.ts:10-12\b/],
+    ["named late export evidence", /export_statement "indexedLateExport" in .*[/\\]named-export\.ts:20-24\b/],
     ["crlf split threshold evidence", /export_statement[^\n]*[/\\]crlf-export\.ts:1-12\b/],
     ["end of first window", /export_statement[^\n]*[/\\]crlf-export\.ts:10-13\b/],
+    ["crlf split threshold evidence", /export_statement[^\n]*[/\\]plain-crlf-export\.ts:1-12\b/],
+    ["end of first window", /export_statement[^\n]*[/\\]plain-crlf-export\.ts:10-13\b/],
   ] as const) {
     expect(await search(query)).toMatch(expected);
     expect.soft(await search(query, "function")).toMatch(expected);

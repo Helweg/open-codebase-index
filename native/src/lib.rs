@@ -89,11 +89,17 @@ pub struct IndexedFunctionChunk {
     pub source: Option<String>,
 }
 
+#[napi(object)]
+pub struct IndexedFunctionSnapshot {
+    pub rows: Vec<u32>,
+    pub matches_live_source: bool,
+}
+
 #[napi]
 pub fn get_indexed_function_wrapper_chunk_keys(
     file_path: String,
     chunks: Vec<IndexedFunctionChunk>,
-    snapshots: Vec<Vec<u32>>,
+    snapshots: Vec<IndexedFunctionSnapshot>,
     source: Option<String>,
 ) -> Result<Vec<String>> {
     parser::indexed_function_wrapper_chunk_keys(&file_path, &chunks, &snapshots, source.as_deref())

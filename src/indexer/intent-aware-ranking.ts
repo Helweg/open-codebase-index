@@ -487,7 +487,7 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
 function deduplicateEvidence(
   entries: ScoredCandidate[],
   eligible?: ReadonlySet<string>,
-  replacements?: Map<string, RankedCandidate>,
+  displaced?: Array<{ slotId: string; candidate: RankedCandidate }>,
 ): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
@@ -498,8 +498,8 @@ function deduplicateEvidence(
     if (duplicate) {
       const { candidate } = entry;
       const original = duplicate.candidate;
-      if (eligible?.has(candidate.id) && !eligible.has(original.id) && !replacements?.has(original.id)) {
-        replacements?.set(original.id, candidate);
+      if (eligible?.has(candidate.id) && !eligible.has(original.id)) {
+        displaced?.push({ slotId: original.id, candidate });
       }
       continue;
     }
@@ -508,6 +508,48 @@ function deduplicateEvidence(
     else byFile.set(filePath, [entry]);
   }
   return selected;
+}
+
+function projectEligibleEvidence(
+  entries: ScoredCandidate[],
+  eligible: ReadonlySet<string>,
+  displaced: Array<{ slotId: string; candidate: RankedCandidate }>,
+): RankedCandidate[] {
+  const results: RankedCandidate[] = [];
+  if (displaced.length === 0) {
+    for (const { candidate } of entries) {
+      if (eligible.has(candidate.id)) results.push(candidate);
+    }
+    return results;
+  }
+  const byFile = new Map<string, RankedCandidate[]>();
+  const replacements = new Map<string, RankedCandidate>();
+  const overflow: RankedCandidate[] = [];
+  for (const { candidate } of entries) {
+    if (!eligible.has(candidate.id)) continue;
+    const path = normalizePath(candidate.metadata.filePath);
+    const existing = byFile.get(path);
+    if (existing) existing.push(candidate);
+    else byFile.set(path, [candidate]);
+  }
+  for (const { slotId, candidate } of displaced) {
+    const path = normalizePath(candidate.metadata.filePath);
+    const existing = byFile.get(path);
+    // Sharing a collision with a discarded container does not make two
+    // declarations duplicates. Compare only with evidence that survives.
+    if (existing?.some((other) => areDuplicateFileEvidence(other, candidate))) continue;
+    if (existing) existing.push(candidate);
+    else byFile.set(path, [candidate]);
+    if (replacements.has(slotId)) overflow.push(candidate);
+    else replacements.set(slotId, candidate);
+  }
+  for (const { candidate } of entries) {
+    const selected = eligible.has(candidate.id) ? candidate : replacements.get(candidate.id);
+    if (selected) results.push(selected);
+  }
+  // Extra evidence fills spare capacity without moving any original slot.
+  for (const candidate of overflow) results.push(candidate);
+  return results;
 }
 
 function diversify(entries: ScoredCandidate[], preserveExactMatches: boolean): ScoredCandidate[] {
@@ -576,17 +618,10 @@ export function rankIntentAwareCandidates(
   }));
   // Keep the original ranking slots, including file diversity and exact-match
   // positions. Only an evidence collision may substitute a function into a slot.
-  const replacements = eligible ? new Map<string, RankedCandidate>() : undefined;
-  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, replacements);
-  const results = (entries: ScoredCandidate[]): RankedCandidate[] => {
-    if (!eligible) return entries.map(({ candidate }) => candidate);
-    const filtered: RankedCandidate[] = [];
-    for (const { candidate } of entries) {
-      const selected = eligible.has(candidate.id) ? candidate : replacements?.get(candidate.id);
-      if (selected) filtered.push(selected);
-    }
-    return filtered;
-  };
+  const displaced: Array<{ slotId: string; candidate: RankedCandidate }> | undefined = eligible ? [] : undefined;
+  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, displaced);
+  const results = (entries: ScoredCandidate[]): RankedCandidate[] =>
+    eligible && displaced ? projectEligibleEvidence(entries, eligible, displaced) : entries.map(({ candidate }) => candidate);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");
