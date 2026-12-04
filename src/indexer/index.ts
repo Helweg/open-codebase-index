@@ -55,6 +55,7 @@ import {
   rankHybridFunctionResults,
   rankHybridResults,
   rankSemanticOnlyResults,
+  restoreFunctionLaneScores,
   type RankedCandidate,
 } from "./search-ranking.js";
 import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
@@ -6524,6 +6525,10 @@ export class Indexer {
     const tiered = balanceConceptualLanes
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
+    // Identifier fusion ranks by positions, not incoming scores. Keep verified
+    // lane credit on the admitted hits without changing fusion order or cutoff.
+    // An external reranker that replaced the hybrid list owns its own scores.
+    if (functionWrappers && rerankedCombined === combined) restoreFunctionLaneScores(tiered, combined);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
     let baseFiltered = tiered.filter((r) =>

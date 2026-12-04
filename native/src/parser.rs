@@ -282,13 +282,32 @@ impl WrapperReplay<'_, '_> {
     }
 }
 
+fn covers_retained_lines(
+    cover: (u32, u32),
+    cover_source: &str,
+    row: (u32, u32),
+    row_source: &str,
+) -> bool {
+    cover.0 <= row.0 && row.1 <= cover.1 && (cover != row || cover_source.contains(row_source))
+}
+
 fn merged_layout(
     file_path: &str,
     fragment: &VerifiedFragment<'_>,
 ) -> Result<Option<(Vec<CodeChunk>, bool)>> {
-    // Locate synthetic separators between parser-emitted constituents, not
-    // blank lines inside declarations.
-    let (pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
+    // Only outer pieces consume separators. A named expression can be emitted
+    // again inside an outer piece without adding any parser input bytes.
+    let (mut pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
+    pieces.dedup_by(|row, cover| {
+        (cover.start_line, cover.start_col) <= (row.start_line, row.start_col)
+            && (row.end_line, row.end_col) <= (cover.end_line, cover.end_col)
+            && covers_retained_lines(
+                (cover.start_line, cover.end_line),
+                &cover.content,
+                (row.start_line, row.end_line),
+                &row.content,
+            )
+    });
     let boundaries = pieces.len().saturating_sub(1);
     if boundaries == 0 {
         return Ok(None);
@@ -377,10 +396,12 @@ fn prove_merged_with_sibling(
                 // A contained row is evidence, not another segment of parser
                 // input. Equal spans need byte containment to select a cover.
                 if std::ptr::eq(row, first)
-                    || row.chunk.end_line > previous.chunk.end_line
-                    || (row.chunk.start_line == previous.chunk.start_line
-                        && row.chunk.end_line == previous.chunk.end_line
-                        && !previous.source.contains(row.source))
+                    || !covers_retained_lines(
+                        (previous.chunk.start_line, previous.chunk.end_line),
+                        previous.source,
+                        (row.chunk.start_line, row.chunk.end_line),
+                        row.source,
+                    )
                 {
                     invalid_overlap = true;
                 }

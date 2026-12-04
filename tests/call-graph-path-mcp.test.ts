@@ -10,6 +10,7 @@ import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createMcpServer } from "../src/adapters/mcp/server.js";
 import { parseConfig } from "../src/config/schema.js";
+import { Database } from "../src/native/index.js";
 import {
   configCache,
   defaultProjectRoots,
@@ -242,6 +243,10 @@ it("proves persisted structural function syntax after source drift without admit
   const indexWitness = '\nfunction indexWitness() {\n'
     + '  const run = function nestedWitness() { return "separate nested declaration in the same parser input"; };\n'
     + '  return run();\n}\n';
+  const nestedInExport = lateInterface + 'export default function () {\n'
+    + '  const run = function nestedWitness() { return "nested inside the authenticated export"; };\n'
+    + '  console.log(run);\n  return run();\n}\n'
+    + '\nfunction indexWitness() { return "separate declaration authenticating the entire source"; }\n';
   const source = {
     "export.ts": 'export default function () { return "catalog evidence marker"; }\n',
     "control.ts": 'export default class { field = "catalog evidence marker"; }\n',
@@ -262,6 +267,9 @@ it("proves persisted structural function syntax after source drift without admit
     "sibling-merged.ts": lateInterface + 'export default function () {\n'
       + '  const value = "sibling authenticated export evidence";\n  console.log(value);\n  return value;\n}\n'
       + indexWitness,
+    "nested-in-export.ts": nestedInExport,
+    "wrong-nested-row.ts": nestedInExport,
+    "unknown-prefix-nested.ts": `0;${nestedInExport}`,
     "unprovable-sibling.ts": `0;${lateInterface}` + 'export default function () {\n'
       + '  const value = "unprovable sibling evidence";\n  console.log(value);\n  return value;\n}\n'
       + indexWitness,
@@ -286,16 +294,25 @@ it("proves persisted structural function syntax after source drift without admit
   // Swap only the parser's read, not discovery and hashing. Even a matching
   // discovery hash cannot distinguish those two stored windows after reopen.
   const readFile = fs.promises.readFile;
+  let indexPath: string;
   const read = vi.spyOn(fs.promises, "readFile").mockImplementation(async (...args) =>
     args[0] === path.join(root, "ambiguous-template.ts") ? Buffer.from(detachedTemplate) : readFile(...args));
   try {
     await getIndexerForProject(root, host).index();
+    indexPath = (await getIndexerForProject(root, host).getStatus()).indexPath;
     expect(read.mock.calls.filter(([file]) => file === path.join(root, "ambiguous-template.ts"))).toHaveLength(1);
   } finally {
     read.mockRestore();
     await writer.close();
     await indexerCache.get(key)?.close();
     indexerCache.delete(key);
+  }
+  const database = new Database(path.join(indexPath, "codebase.db"));
+  try {
+    const nested = database.getChunksByFile("wrong-nested-row.ts").find(({ nodeType }) => nodeType === "function")!;
+    database.upsertChunk({ ...nested, name: "wrongNestedWitness" });
+  } finally {
+    database.close();
   }
   fs.writeFileSync(path.join(root, "export.ts"), "export default class Stale {}\n");
   fs.unlinkSync(path.join(root, "control.ts"));
@@ -372,6 +389,18 @@ it("proves persisted structural function syntax after source drift without admit
   expect.soft(await search("sibling authenticated export evidence", "function")).toMatch(
     /interface_declaration[^\n]*[/\\]sibling-merged\.ts:20-25\b/,
   );
+  const nestedWrapper = /interface_declaration[^\n]*[/\\]nested-in-export\.ts:20-25\b/;
+  for (const file of ["nested-in-export.ts", "wrong-nested-row.ts", "unknown-prefix-nested.ts"]) {
+    fs.unlinkSync(path.join(root, file));
+  }
+  const nestedUnfiltered = await search("nested inside the authenticated export");
+  expect(nestedUnfiltered).toMatch(nestedWrapper);
+  expect(nestedUnfiltered).toMatch(/interface_declaration[^\n]*[/\\]wrong-nested-row\.ts:20-25\b/);
+  expect(nestedUnfiltered).toMatch(/interface_declaration[^\n]*[/\\]unknown-prefix-nested\.ts:20-25\b/);
+  const nestedSearch = await search("nested inside the authenticated export", "function");
+  expect.soft(nestedSearch).toMatch(nestedWrapper);
+  expect(nestedSearch).toMatch(/function "nestedWitness" in .*[/\\]nested-in-export\.ts:22-22\b/);
+  expect(nestedSearch).not.toMatch(/interface_declaration[^\n]*[/\\](?:wrong-nested-row|unknown-prefix-nested)\.ts:/);
   fs.unlinkSync(path.join(root, "unprovable-sibling.ts"));
   expect(await search("unprovable sibling evidence")).toMatch(/interface_declaration[^\n]*[/\\]unprovable-sibling\.ts:20-25\b/);
   expect(await search("unprovable sibling evidence", "function")).not.toContain("unprovable-sibling.ts");
@@ -392,6 +421,77 @@ it("proves persisted structural function syntax after source drift without admit
   expect.soft(await search("single unanchored window", "function")).not.toContain("detached-template.ts");
   expect(await search("structMethod")).toMatch(/function_declaration "structMethod" in .*[/\\]worker\.zig:/);
   expect(await search("structMethod", "function")).not.toContain("worker.zig");
+});
+
+it("authenticates late merged parser input without using the witness to classify it", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-source-witness-")));
+  const query = "ambiguous merged source marker";
+  const leading = `${"\n".repeat(19)}interface SourceWitness { description: string; handler: () => void; }\n`;
+  const anonymous = `${leading}export default function () {\n  console.log("body");\n  return "${query}";\n}\n`;
+  const sources = {
+    "authenticated.ts": anonymous,
+    "other-snapshot.ts": anonymous,
+    "edited.ts": `0;${anonymous}`,
+    "class-only.ts": `${leading}export default class {\n  description = "body";\n  marker = "${query}";\n}\n`,
+  };
+  for (const [file, text] of Object.entries(sources)) fs.writeFileSync(path.join(root, file), text);
+  const config = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { minScore: 0 },
+  });
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    const writer = createMcpServer(root, config, host);
+    const indexer = getIndexerForProject(root, host);
+    let indexPath: string;
+    try {
+      await indexer.index();
+      indexPath = (await indexer.getStatus()).indexPath;
+    } finally {
+      await writer.close();
+      await indexer.close();
+      indexerCache.delete(key);
+    }
+
+    // Keep the correct digest in the catalog, but never owned alongside this row.
+    const database = new Database(path.join(indexPath, "codebase.db"));
+    try {
+      const witnesses = database.getSymbolsByFile("other-snapshot.ts");
+      expect(witnesses.map(({ kind }) => kind)).toEqual(["interface_declaration"]);
+      const ids = witnesses.map(({ id }) => id);
+      database.deleteBranchSymbolsBySymbolIds(ids);
+      database.addSymbolsToBranchBatch("witness-only-snapshot", ids);
+    } finally {
+      database.close();
+    }
+    // Identical emitted row, different parser input due to a discarded prefix.
+    fs.writeFileSync(path.join(root, "edited.ts"), anonymous);
+
+    server = createMcpServer(root, config, host);
+    client = new Client({ name: "source-witness-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    for (const [name, input] of [["codebase_search", { query }], ["find_similar", { code: query }]] as const) {
+      const mergedRows = async (filters: object) => {
+        const response = await client!.callTool({ name, arguments: { ...input, ...filters, limit: 20 } });
+        const text = response.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(response.isError, text).not.toBe(true);
+        return [...text.matchAll(/interface_declaration[^\n]*[/\\]([^/\\:]+\.ts):20-24\b/g)]
+          .map(([, file]) => file).sort();
+      };
+      expect(await mergedRows({}), name).toEqual(Object.keys(sources).sort());
+      expect.soft(await mergedRows({ chunkType: "function" }), name).toEqual(["authenticated.ts"]);
+    }
+  } finally {
+    fetch.mockRestore();
+  }
 });
 
 it("filters both MCP retrieval tools to functions after reopening a hybrid index", async () => {

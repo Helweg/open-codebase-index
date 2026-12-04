@@ -50,6 +50,18 @@ interface SemanticRankOptions {
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
 const rankHybridResultsCache = new WeakMap<RankedCandidate[], WeakMap<RankedCandidate[], Map<string, RankedCandidate[]>>>();
+const functionLaneScores = new WeakMap<RankedCandidate[], ReadonlyMap<string, number>>();
+
+export function restoreFunctionLaneScores(results: RankedCandidate[], hybrid: RankedCandidate[]): void {
+  const scores = functionLaneScores.get(hybrid);
+  if (!scores) return;
+  for (const [index, candidate] of results.entries()) {
+    const score = scores.get(candidate.id);
+    if (score !== undefined && score > candidate.score) {
+      results[index] = { ...candidate, score };
+    }
+  }
+}
 
 export function classifyQueryIntentRaw(query: string): "source" | "doc_test" | "neutral" {
   const intent = analyzeQueryIntent(query);
@@ -351,9 +363,8 @@ function rankHybrid(
   // Restore public relevance after admission and reranking. A displaced
   // expression can clear minScore without taking an unrelated top-N slot.
   if (restoredLaneScores?.size) {
-    for (const candidate of ranked) {
-      candidate.score = Math.max(candidate.score, restoredLaneScores.get(candidate.id) ?? 0);
-    }
+    functionLaneScores.set(ranked, restoredLaneScores);
+    restoreFunctionLaneScores(ranked, ranked);
   }
 
   if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {

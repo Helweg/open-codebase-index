@@ -147,17 +147,12 @@ export class FunctionWrapperFilter {
       const rows = chunks.flatMap(({ chunkId }, index) =>
         this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
       if (rows.length === 0) return [];
-      // Only a symbol owned alongside the row can authenticate parser input.
-      const symbols = this.getSnapshotSymbols(storedPath, branch);
-      const witnesses = symbols.flatMap((symbol) =>
-        ((symbol.kind === "function_declaration" && isJavaScriptFamily(symbol.language))
-          || (symbol.language === "python" && symbol.kind === "function_definition"
-            && !isEnclosedPythonFunction(symbol, symbols)))
-          ? [{
-              id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
-              startLine: symbol.startLine, endLine: symbol.endLine,
-            }]
-          : []);
+      // All parser-derived symbol IDs bind the exact parser input, regardless
+      // of kind or ownership. Wrapper syntax, not the witness, classifies rows.
+      const witnesses = this.getSnapshotSymbols(storedPath, branch).map((symbol) => ({
+        id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
+        startLine: symbol.startLine, endLine: symbol.endLine,
+      }));
       return [{ rows, witnesses }];
     });
     if (snapshots.length === 0) return NO_FUNCTION_WRAPPERS;

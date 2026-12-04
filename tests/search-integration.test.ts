@@ -414,6 +414,45 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     ]));
   });
 
+  it("keeps the third hybrid hit's restored function credit through identifier fusion and minScore", async () => {
+    const query = "prevent concurrent processes from changing shared state";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
+      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+    fs.writeFileSync(path.join(tempDir, "app/indexer/concurrent.ts"),
+      `function concurrent() { return "${query}"; }\n`);
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function outer")
+          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/wrapper.ts", "app/indexer/concurrent.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const traces: SearchTrace[] = [];
+    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
+    const baseline = await indexer.search(query, 3, options);
+    const filtered = await indexer.search(query, 3, {
+      ...options, chunkType: "function", trace: (trace) => traces.push(trace),
+    });
+    const [trace] = traces;
+    expect(trace?.semanticCandidates[1]).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(trace?.hybridCandidates[2]).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(trace?.tieredCandidates[0]).toMatchObject({ name: "concurrent", score: 1 });
+    expect(filtered.filter((item) => item.chunkType !== "function")).toEqual(baseline);
+    expect(filtered.at(-1)).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(filtered.at(-1)?.score).toBeCloseTo(0.983871, 5);
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [
