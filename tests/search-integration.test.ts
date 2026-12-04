@@ -601,7 +601,8 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
       ...options, chunkType: "function", definitionIntent: outcome === "definition skip",
     });
     expect(rerankRequested).toBe(outcome !== "disabled" && outcome !== "definition skip");
-    const exported = { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: 1 };
+    // Native cosine similarity can round slightly below 1 for identical vectors.
+    const exported = { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: expect.closeTo(1, 6) };
     const expression = { name: "outer", chunkType: "function", startLine: 2, endLine: 2, score: expect.closeTo(0.8, 3) };
     expect(results.map(({ name, chunkType, startLine, endLine, score }) => ({ name, chunkType, startLine, endLine, score })))
       .toEqual(outcome === "ranked" ? [expression] : [exported, expression]);
