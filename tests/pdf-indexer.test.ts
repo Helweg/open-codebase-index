@@ -2,12 +2,18 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
+import { getDocument } from "pdfjs-dist/legacy/build/pdf.mjs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import { parseConfig } from "../src/config/schema.js";
 import { readFailedBatchRecords } from "../src/indexer/failed-state-persistence.js";
 import { Indexer } from "../src/indexer/index.js";
 import { buildMalformedPdfFixture, buildPdfFixture } from "./fixtures/pdf.js";
+
+vi.mock(import("pdfjs-dist/legacy/build/pdf.mjs"), async (importOriginal) => {
+  const actual = await importOriginal();
+  return { ...actual, getDocument: vi.fn(actual.getDocument) };
+});
 
 describe("PDF Indexer integration", () => {
   let tempDir: string;
@@ -113,6 +119,65 @@ describe("PDF Indexer integration", () => {
     expect(invalid.removedChunks).toBeGreaterThan(0);
     expect((await restarted.search("Second page searchable marker", 10))
       .some((item) => item.filePath.endsWith("guide.pdf"))).toBe(false);
+  });
+
+  it("retries an unchanged PDF after temporary parser failure across reopen", async () => {
+    const guidePath = path.join(tempDir, "guide.pdf");
+    const guideBytes = fs.readFileSync(guidePath);
+    const guideMtime = fs.statSync(guidePath).mtimeMs;
+    fs.writeFileSync(path.join(tempDir, "healthy.pdf"), buildPdfFixture([
+      { lines: ["Healthy control marker"] },
+    ]));
+    fs.writeFileSync(path.join(tempDir, "malformed.pdf"), buildMalformedPdfFixture());
+
+    const parser = vi.mocked(getDocument);
+    const { getDocument: actualGetDocument } = await vi.importActual<{ getDocument: typeof getDocument }>(
+      "pdfjs-dist/legacy/build/pdf.mjs",
+    );
+    let failGuideCleanup = true;
+    parser.mockClear().mockImplementation((source) => {
+      const failCleanup = failGuideCleanup && source?.data instanceof Uint8Array && guideBytes.equals(source.data);
+      const task = actualGetDocument(source);
+      if (failCleanup) {
+        failGuideCleanup = false;
+        const destroy = task.destroy.bind(task);
+        task.destroy = async () => {
+          await destroy();
+          throw new Error("Temporary PDF.js cleanup failure");
+        };
+      }
+      return task;
+    });
+
+    try {
+      const config = { indexing: { mode: "structural", autoIndex: false, watchFiles: false } };
+      const indexer = createIndexer(true, config);
+      const first = await indexer.index();
+      expect(first.parseFailures).toEqual(expect.arrayContaining([
+        expect.stringContaining("guide.pdf: [PARSER_UNAVAILABLE] The PDF parser failed to release its resources."),
+        expect.stringContaining("malformed.pdf: [INVALID_PDF]"),
+      ]));
+      expect(parser).toHaveBeenCalledTimes(3);
+      expect((await indexer.search("Second page searchable marker", 10))
+        .some((result) => result.filePath.endsWith("guide.pdf"))).toBe(false);
+      expect((await indexer.search("Healthy control marker", 10))
+        .find((result) => result.filePath.endsWith("healthy.pdf")))
+        .toMatchObject({ content: "Healthy control marker", documentLocation: { kind: "pdf", pageStart: 1, pageEnd: 1 } });
+      await indexer.close();
+
+      parser.mockReset(); // Restore real PDF.js, retaining the spy to detect unexpected retries.
+      const reopened = createIndexer(true, config);
+      const retried = await reopened.index();
+      expect(fs.readFileSync(guidePath)).toEqual(guideBytes);
+      expect(fs.statSync(guidePath).mtimeMs).toBe(guideMtime);
+      expect(parser).toHaveBeenCalledOnce();
+      expect(retried.parseFailures).toEqual([]);
+      expect((await reopened.search("Second page searchable marker", 10))
+        .find((result) => result.filePath.endsWith("guide.pdf")))
+        .toMatchObject({ content: "Second page searchable marker", documentLocation: { kind: "pdf", pageStart: 2, pageEnd: 2 } });
+    } finally {
+      parser.mockReset();
+    }
   });
 
   it("returns both physical PDF pages across a blank middle page before and after restart", async () => {
