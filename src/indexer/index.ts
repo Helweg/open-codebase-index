@@ -1,5 +1,6 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { createHash } from "node:crypto";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -641,7 +642,28 @@ interface SiblingVectorSlots {
 
 interface LegacyRegistration extends SiblingVectorSlots {
   siblingHashes: Map<string, string>;
+  retriesByPath: Map<string, PendingChunk[]>;
+  siblingSymbols: Map<string, SymbolData[]>;
+}
+
+interface SharedWriteOwnership {
+  siblingHashes: Map<string, string>;
   siblingRetries: Set<string>;
+  ownSymbols?: Map<string, SymbolData[]>;
+}
+
+async function readRegularFile(filePath: string): Promise<Buffer> {
+  const file = await fsPromises.open(filePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+  try {
+    if (!(await file.stat()).isFile()) throw new Error(`Not a regular file: ${filePath}`);
+    return await file.readFile();
+  } finally {
+    await file.close();
+  }
+}
+
+function hasSnapshotWitness(symbols: readonly SymbolData[] | undefined, filePath: string, hash: string): boolean {
+  return symbols?.some((symbol) => symbol.id === indexedSymbolId(filePath, symbol, hash)) ?? false;
 }
 
 interface RetryableFailedChunkRecord {
@@ -659,6 +681,7 @@ interface FailedChunkRecordMetadata {
 interface FailedBatchWriteState {
   writer: FailedBatchWriter<unknown>;
   recordsWritten: number;
+  siblingRetries?: ReadonlySet<string>;
 }
 
 interface FailedBatchProcessingState {
@@ -1378,7 +1401,7 @@ export class Indexer {
   private readonly queryCacheTtlMs = 5 * 60 * 1000;
   private readonly querySimilarityThreshold = 0.85;
   private indexCompatibility: IndexCompatibility | null = null;
-  private legacyRegistration: LegacyRegistration | null = null;
+  private fileHashEvidenceReadable = true;
   private activeIndexLease: IndexLockLease | null = null;
   private initializationPromise: Promise<void> | null = null;
   private initializationMode: InitializationMode = "none";
@@ -1628,7 +1651,6 @@ export class Indexer {
     this.database = null;
     this.provider = null;
     this.configuredProviderInfo = null;
-    this.legacyRegistration = null;
     this.indexCompatibility = null;
     this.initializationMode = "none";
     this.readIssues = [];
@@ -1718,16 +1740,37 @@ export class Indexer {
   }
 
   private loadFileHashCache(): void {
-    if (!existsSync(this.fileHashCachePath)) {
-      this.fileHashCache = new Map();
-      return;
-    }
-
+    this.fileHashEvidenceReadable = true;
     try {
-      const data = readFileSync(this.fileHashCachePath, "utf-8");
+      const handle = openSync(this.fileHashCachePath, fsConstants.O_RDONLY | fsConstants.O_NONBLOCK);
+      let data: string;
+      try {
+        if (!fstatSync(handle).isFile()) throw new Error("File hash cache is not a regular file");
+        data = readFileSync(handle, "utf-8");
+      } finally {
+        closeSync(handle);
+      }
       const parsed = JSON.parse(data);
       this.fileHashCache = new Map(Object.entries(parsed));
+      this.fileHashEvidenceReadable = typeof parsed === "object" && !Array.isArray(parsed);
+      for (const value of this.fileHashCache.values()) {
+        if (typeof value !== "string") {
+          this.fileHashEvidenceReadable = false;
+          break;
+        }
+      }
     } catch (error: unknown) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        // A dangling cache symlink is evidence, not an absent artifact.
+        try {
+          this.fileHashEvidenceReadable = lstatSync(this.fileHashCachePath, { throwIfNoEntry: false }) === undefined;
+        } catch {
+          this.fileHashEvidenceReadable = false;
+        }
+        this.fileHashCache = new Map();
+        return;
+      }
+      this.fileHashEvidenceReadable = false;
       const message = error instanceof Error ? error.message : String(error);
       this.logger.warn("Failed to load file hash cache, resetting cache state", {
         fileHashCachePath: this.fileHashCachePath,
@@ -2077,9 +2120,117 @@ export class Indexer {
     return { siblingVectors, incompatiblePaths };
   }
 
+  private readScopedRetryEvidence(isInScope: (filePath: string) => boolean): Map<string, PendingChunk[]> {
+    const retriesByPath = new Map<string, PendingChunk[]>();
+    for (const batch of readFailedBatchRecords(this.failedBatchesPath, { malformedLineAction: "fail" })) {
+      for (const rawChunk of batch.chunks) {
+        const filePath = getPendingChunkFilePath(rawChunk);
+        if (filePath === null || !path.isAbsolute(filePath)) throw new Error("Unattributed shared retry path");
+        if (!isInScope(filePath)) continue;
+        const chunk = normalizePendingChunk(rawChunk);
+        if (!chunk || !chunk.id || !chunk.content || hashContent(chunk.content) !== chunk.contentHash) {
+          throw new Error(`Unattributed shared retry: ${filePath}`);
+        }
+        const retries = retriesByPath.get(filePath);
+        if (retries) retries.push(chunk);
+        else retriesByPath.set(filePath, [chunk]);
+      }
+    }
+    return retriesByPath;
+  }
+
+  private readSnapshotSymbols(branchKeys: readonly string[], paths: string[]): Map<string, SymbolData[]> {
+    const byPath = new Map<string, SymbolData[]>();
+    if (paths.length === 0 || !this.database) return byPath;
+    for (const branchKey of branchKeys) {
+      for (const symbol of this.database.getSymbolsForFiles(paths, branchKey)) {
+        const symbols = byPath.get(symbol.filePath);
+        if (symbols) symbols.push(symbol);
+        else byPath.set(symbol.filePath, [symbol]);
+      }
+    }
+    return byPath;
+  }
+
+  private async readRetrySnapshot(
+    filePath: string, ownSymbols: readonly SymbolData[] | undefined, siblingSymbols: readonly SymbolData[] | undefined,
+  ): Promise<{ sibling: boolean; chunkHashes: Map<string, string> } | null> {
+    if (path.extname(filePath).toLowerCase() === ".pdf") return null;
+    try {
+      const content = (await readRegularFile(this.toMaterializedFilePath(filePath))).toString("utf8");
+      const hash = hashContent(content);
+      const sibling = hasSnapshotWitness(siblingSymbols, filePath, hash);
+      if (!sibling && !hasSnapshotWitness(ownSymbols, filePath, hash)) return null;
+      const parsed = parseFiles([{ path: filePath, content }], this.config.indexing.linesPerChunk, this.config.indexing.maxChunksPerFile)[0];
+      if (!parsed || parsed.parseFailed) return null;
+      const chunkHashes = new Map(this.indexableDocumentChunks({ ...parsed, kind: "source" }, content)
+        .map(({ id, chunk }) => [id, generateChunkHash(chunk)]));
+      return { sibling, chunkHashes };
+    } catch {
+      return null;
+    }
+  }
+
+  private async inspectSharedRetryAndHashOwnership(
+    roots: string[], options: IndexOperationOptions = {},
+  ): Promise<SharedWriteOwnership> {
+    if (!this.fileHashEvidenceReadable) throw new Error("Embedding strategy mismatch: unreadable shared file hash evidence.");
+    const database = requireLoadedCapability(this.database, "database");
+    const ownKeys = this.getBranchCatalogKeys();
+    const ownPrefix = `${this.projectIdentityHash}:`;
+    const siblingKeys = database.getAllBranches().filter((key) => !key.startsWith(ownPrefix) && !ownKeys.includes(key));
+    const scopeByPath = new Map<string, boolean>();
+    const isInScope = (filePath: string): boolean => {
+      const existing = scopeByPath.get(filePath);
+      if (existing !== undefined) return existing;
+      const scoped = this.isFileInCurrentScope(filePath, roots);
+      scopeByPath.set(filePath, scoped);
+      return scoped;
+    };
+    const hashes = [...this.fileHashCache].filter(([filePath]) => isInScope(filePath));
+    const retriesByPath = this.readScopedRetryEvidence(isInScope);
+    const paths = [...new Set([...hashes.map(([filePath]) => filePath), ...retriesByPath.keys()])];
+    const siblingSymbols = this.readSnapshotSymbols(siblingKeys, paths);
+    const ownProofPaths = new Set<string>();
+    const siblingHashes = new Map<string, string>();
+    for (const [filePath, hash] of hashes) {
+      if (hasSnapshotWitness(siblingSymbols.get(filePath), filePath, hash)) {
+        siblingHashes.set(filePath, hash);
+        ownProofPaths.add(filePath);
+      }
+    }
+    const retryIds = new Set<string>();
+    for (const [filePath, retries] of retriesByPath) {
+      if (siblingSymbols.has(filePath)) ownProofPaths.add(filePath);
+      for (const retry of retries) retryIds.add(retry.id);
+    }
+    const ownSymbols = this.readSnapshotSymbols(ownKeys, [...ownProofPaths]);
+    const siblingRetries = new Set<string>();
+    if (retryIds.size > 0) {
+      for (const branchKey of siblingKeys) {
+        for (const id of database.getBranchChunkIds(branchKey)) {
+          if (retryIds.has(id)) siblingRetries.add(id);
+        }
+      }
+    }
+    for (const [filePath, retries] of retriesByPath) {
+      throwIfOperationAborted(options.signal);
+      const symbols = siblingSymbols.get(filePath);
+      if (!symbols) continue;
+      const proof = await this.readRetrySnapshot(filePath, ownSymbols.get(filePath), symbols);
+      // On an overlapping path the retry has no owner tag. Consume it only
+      // when its exact chunk belongs to a current, exclusively own snapshot.
+      for (const retry of retries) {
+        if (!proof || proof.sibling || proof.chunkHashes.get(retry.id) !== retry.contentHash) siblingRetries.add(retry.id);
+      }
+      await options.heartbeat?.();
+    }
+    return { siblingHashes, siblingRetries, ownSymbols };
+  }
+
   private inspectLegacyRegistration(legacyVersion: string): LegacyRegistration | null {
     const { database, store } = this;
-    if (!database || !store) return null;
+    if (!database || !store || !this.fileHashEvidenceReadable) return null;
 
     const branchKeys = database.getAllBranches();
     const ownPrefix = `${this.projectIdentityHash}:`;
@@ -2103,20 +2254,9 @@ export class Indexer {
       if (isInScope(filePath)) siblingHashes.set(filePath, hash);
     }
 
-    const retriesByPath = new Map<string, PendingChunk[]>();
+    let retriesByPath: Map<string, PendingChunk[]>;
     try {
-      for (const batch of readFailedBatchRecords(this.failedBatchesPath, { malformedLineAction: "fail" })) {
-        for (const rawChunk of batch.chunks) {
-          const filePath = getPendingChunkFilePath(rawChunk);
-          if (filePath === null || !path.isAbsolute(filePath)) return null;
-          if (!isInScope(filePath)) continue;
-          const chunk = normalizePendingChunk(rawChunk);
-          if (!chunk || !chunk.id || !chunk.content || hashContent(chunk.content) !== chunk.contentHash) return null;
-          const retries = retriesByPath.get(filePath);
-          if (retries) retries.push(chunk);
-          else retriesByPath.set(filePath, [chunk]);
-        }
-      }
+      retriesByPath = this.readScopedRetryEvidence(isInScope);
     } catch (error) {
       this.logger.warn("Cannot attribute legacy failed-batch state", { error: getErrorMessage(error) });
       return null;
@@ -2129,49 +2269,18 @@ export class Indexer {
     }
 
     const snapshotPaths = [...new Set([...siblingHashes.keys(), ...retriesByPath.keys()])];
-    const siblingSymbols = new Map<string, SymbolData[]>();
+    const siblingSymbols = this.readSnapshotSymbols(branchKeys.filter((key) => /^[0-9a-f]{16}:.+$/.test(key)), snapshotPaths);
     for (const branchKey of branchKeys) {
       if (!/^[0-9a-f]{16}:.+$/.test(branchKey)) {
         if (database.getBranchFilePaths(branchKey).some(couldBeInScope)
           || database.getSymbolsForBranch(branchKey).some(({ filePath }) => couldBeInScope(filePath))) return null;
-        continue;
-      }
-      for (const symbol of database.getSymbolsForFiles(snapshotPaths, branchKey)) {
-        const symbols = siblingSymbols.get(symbol.filePath);
-        if (symbols) symbols.push(symbol);
-        else siblingSymbols.set(symbol.filePath, [symbol]);
       }
     }
 
     // Indexed symbol IDs bind the exact parser-input hash, even at a checkpoint
     // that has not yet published its final call-graph dependency snapshot.
-    const hasSnapshotWitness = (filePath: string, hash: string): boolean =>
-      siblingSymbols.get(filePath)?.some((symbol) => symbol.id === indexedSymbolId(filePath, symbol, hash)) ?? false;
     for (const [filePath, hash] of siblingHashes) {
-      if (!hasSnapshotWitness(filePath, hash)) return null;
-    }
-
-    const siblingRetries = new Set<string>();
-    for (const [filePath, retries] of retriesByPath) {
-      // Old retries have no branch or whole-file hash. Match their exact chunk
-      // to source authenticated by a sibling's snapshot, not merely its path.
-      if (path.extname(filePath).toLowerCase() === ".pdf") return null;
-      try {
-        const materializedPath = this.toMaterializedFilePath(filePath);
-        if (!statSync(materializedPath).isFile()) return null;
-        const content = readFileSync(materializedPath, "utf8");
-        if (!hasSnapshotWitness(filePath, hashContent(content))) return null;
-        const parsed = parseFiles([{ path: filePath, content }], this.config.indexing.linesPerChunk, this.config.indexing.maxChunksPerFile)[0];
-        if (!parsed || parsed.parseFailed) return null;
-        const chunkHashes = new Map(this.indexableDocumentChunks({ ...parsed, kind: "source" }, content)
-          .map(({ id, chunk }) => [id, generateChunkHash(chunk)]));
-        for (const retry of retries) {
-          if (chunkHashes.get(retry.id) !== retry.contentHash) return null;
-          siblingRetries.add(retry.id);
-        }
-      } catch {
-        return null;
-      }
+      if (!hasSnapshotWitness(siblingSymbols.get(filePath), filePath, hash)) return null;
     }
 
     for (const filePath of database.getUnbranchedFilePaths()) {
@@ -2187,17 +2296,16 @@ export class Indexer {
 
     const slots = this.inspectSiblingVectorSlots(database, branchKeys, vectorPaths, legacyVersion);
     if (slots.siblingVectors.size !== vectorPaths.size) return null;
-    return { siblingHashes, siblingRetries, ...slots };
+    return { siblingHashes, retriesByPath, siblingSymbols, ...slots };
   }
 
   private getMismatchedSharedEmbeddingStrategy(): string | null {
-    if (this.config.scope !== "global" || this.hasProjectForceReembedPending()) return null;
+    if (this.config.scope !== "global") return null;
     const version = this.database?.getMetadata("index.embeddingStrategyVersion") ?? null;
     return version === EMBEDDING_STRATEGY_VERSION ? null : version;
   }
 
-  private loadStoredEmbeddingStrategyVersion(): string | null {
-    this.legacyRegistration = null;
+  private loadStoredEmbeddingStrategyVersion(registrationAdmitted?: boolean): string | null {
     if (!this.database) {
       return null;
     }
@@ -2217,8 +2325,10 @@ export class Indexer {
 
     const legacySharedVersion = this.getMismatchedSharedEmbeddingStrategy();
     if (!legacySharedVersion) return null;
-    this.legacyRegistration = this.inspectLegacyRegistration(legacySharedVersion);
-    return this.legacyRegistration ? null : legacySharedVersion;
+    // Cold compatibility never opens retry source files. A writer may admit
+    // a pending-retry registration only after proving the exact chunks.
+    const admitted = registrationAdmitted ?? (this.inspectLegacyRegistration(legacySharedVersion)?.retriesByPath.size === 0);
+    return admitted ? null : legacySharedVersion;
   }
 
   private getBranchCatalogKeys(): string[] {
@@ -2666,10 +2776,11 @@ export class Indexer {
     }
   }
 
-  private createFailedBatchWriteState(): FailedBatchWriteState {
+  private createFailedBatchWriteState(siblingRetries?: ReadonlySet<string>): FailedBatchWriteState {
     return {
       writer: createFailedBatchWriter<unknown>(this.failedBatchesPath),
       recordsWritten: 0,
+      siblingRetries,
     };
   }
 
@@ -2697,6 +2808,7 @@ export class Indexer {
         const chunks = records[i].chunks.filter((rawChunk) => {
           const chunkId = getPendingChunkId(rawChunk);
           if (chunkId !== null) {
+            if (state.siblingRetries?.has(chunkId)) return true;
             if (resolvedChunkIds.has(chunkId)) return false;
             if (seenChunkIds.has(chunkId)) return false;
             seenChunkIds.add(chunkId);
@@ -2779,7 +2891,7 @@ export class Indexer {
         }
       }
       this.finalizeFailedBatchWriteState(failedProcessing.state, resolvedRetryChunkIds);
-      failedProcessing.state = this.createFailedBatchWriteState();
+      failedProcessing.state = this.createFailedBatchWriteState(failedProcessing.state.siblingRetries);
       failedProcessing.discardedExistingRecords = false;
       // Preserve the committed records (including out-of-scope projects'
       // failed batches) so finalization never deletes them.
@@ -2839,7 +2951,7 @@ export class Indexer {
     shouldProcess: (filePath: string | null) => boolean,
     siblingRetries?: ReadonlySet<string>,
   ): FailedBatchProcessingState {
-    const state = this.createFailedBatchWriteState();
+    const state = this.createFailedBatchWriteState(siblingRetries);
     const latestById = new Map<string, FailedChunkRecordMetadata>();
     let discardedExistingRecords = false;
 
@@ -4276,10 +4388,11 @@ export class Indexer {
     this.readerArtifactFingerprint = mode === "reader" ? this.captureReaderArtifactFingerprint() : null;
   }
 
-  private async maybeRunAutoGc(): Promise<void> {
+  private async maybeRunAutoGc(allowMixedStrategy = false): Promise<void> {
     if (!this.database) return;
     if (this.config.scope === "global"
-      && (this.legacyRegistration || this.indexCompatibility?.code === IncompatibilityCode.EMBEDDING_STRATEGY_MISMATCH)) return;
+      && ((!allowMixedStrategy && this.getMismatchedSharedEmbeddingStrategy() !== null)
+        || this.indexCompatibility?.code === IncompatibilityCode.EMBEDDING_STRATEGY_MISMATCH)) return;
 
     const lastGcTimestamp = this.database.getMetadata("lastGcTimestamp");
     const now = Date.now();
@@ -4556,7 +4669,7 @@ export class Indexer {
       || this.fileHashCache.size > 0;
   }
 
-  private loadIndexMetadata(): IndexMetadata | null {
+  private loadIndexMetadata(registrationAdmitted?: boolean): IndexMetadata | null {
     if (!this.database) return null;
 
     const version = this.database.getMetadata("index.version");
@@ -4568,7 +4681,7 @@ export class Indexer {
       embeddingProvider: this.database.getMetadata("index.embeddingProvider") ?? "",
       embeddingModel: this.database.getMetadata("index.embeddingModel") ?? "",
       embeddingDimensions: parseInt(this.database.getMetadata("index.embeddingDimensions") ?? "0", 10),
-      embeddingStrategyVersion: this.loadStoredEmbeddingStrategyVersion() ?? EMBEDDING_STRATEGY_VERSION,
+      embeddingStrategyVersion: this.loadStoredEmbeddingStrategyVersion(registrationAdmitted) ?? EMBEDDING_STRATEGY_VERSION,
       createdAt: this.database.getMetadata("index.createdAt") ?? "",
       updatedAt: this.database.getMetadata("index.updatedAt") ?? "",
     };
@@ -4640,8 +4753,8 @@ export class Indexer {
     );
   }
 
-  private validateIndexCompatibility(provider: ConfiguredProviderInfo): IndexCompatibility {
-    const storedMetadata = this.loadIndexMetadata();
+  private validateIndexCompatibility(provider: ConfiguredProviderInfo, registrationAdmitted?: boolean): IndexCompatibility {
+    const storedMetadata = this.loadIndexMetadata(registrationAdmitted);
 
     const storedPathStorageVersion = this.database?.getMetadata("index.pathStorageVersion")
       ?? GLOBAL_PATH_STORAGE_VERSION;
@@ -4651,6 +4764,15 @@ export class Indexer {
         compatible: false,
         code: IncompatibilityCode.PATH_STORAGE_MISMATCH,
         reason: `Path storage format mismatch: index uses v${storedPathStorageVersion} checkout-absolute paths, but this project requires portable v${expectedPathStorageVersion} paths. Run index_codebase with force=true to rebuild the shared project index once.`,
+        storedMetadata: storedMetadata ?? undefined,
+      };
+    }
+
+    if (!this.fileHashEvidenceReadable && this.getMismatchedSharedEmbeddingStrategy() !== null) {
+      return {
+        compatible: false,
+        code: IncompatibilityCode.EMBEDDING_STRATEGY_MISMATCH,
+        reason: "Embedding strategy mismatch: unreadable shared file hash evidence.",
         storedMetadata: storedMetadata ?? undefined,
       };
     }
@@ -5082,10 +5204,37 @@ export class Indexer {
       || previousBranchChunkIds.length > 0
       || database.getAllBranches().length > 0;
     const forceScopedReembed = !isStructural && scopedRoots !== null && database.getMetadata(this.getProjectForceReembedMetadataKey()) === "true";
-    const legacyRegistration = isStructural ? null : this.legacyRegistration;
+    let legacyRegistration: LegacyRegistration | null = null;
+    let sharedOwnership: SharedWriteOwnership | undefined;
     const mixedStrategyVersion = isStructural ? null : this.getMismatchedSharedEmbeddingStrategy();
     const preserveExistingCache = mixedStrategyVersion !== null;
     const failedForcedChunkIds = new Set<string>();
+    if (mixedStrategyVersion && scopedRoots) {
+      if (!forceScopedReembed && !database.getMetadata(this.getProjectEmbeddingStrategyMetadataKey())) {
+        legacyRegistration = this.inspectLegacyRegistration(mixedStrategyVersion);
+        const siblingRetries = new Set<string>();
+        if (legacyRegistration) {
+          for (const [filePath, retries] of legacyRegistration.retriesByPath) {
+            const proof = await this.readRetrySnapshot(filePath, undefined, legacyRegistration.siblingSymbols.get(filePath));
+            if (!proof || retries.some((retry) => proof.chunkHashes.get(retry.id) !== retry.contentHash)) {
+              legacyRegistration = null;
+              break;
+            }
+            for (const retry of retries) siblingRetries.add(retry.id);
+            await heartbeat?.();
+            throwIfOperationAborted(signal);
+          }
+        }
+        this.indexCompatibility = this.validateIndexCompatibility(
+          requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"), legacyRegistration !== null,
+        );
+        if (legacyRegistration) sharedOwnership = { siblingHashes: legacyRegistration.siblingHashes, siblingRetries };
+      } else {
+        sharedOwnership = await this.inspectSharedRetryAndHashOwnership(scopedRoots, { signal, heartbeat });
+      }
+    }
+    const siblingHashes = sharedOwnership?.siblingHashes;
+    const siblingRetries = sharedOwnership?.siblingRetries;
 
     if (!isStructural && !this.indexCompatibility?.compatible) {
       throw new Error(
@@ -5120,7 +5269,7 @@ export class Indexer {
       totalChunks: 0,
     });
 
-    this.loadFileHashCache();
+    if (!mixedStrategyVersion) this.loadFileHashCache();
     const rebuildStructuralKeyword = isStructural && this.structuralKeywordRebuildRequired;
     let keywordTokenizerUpgradeChunks: Set<string> | undefined;
     if (!invertedIndex.hasCurrentTokenizer()) {
@@ -5256,7 +5405,10 @@ export class Indexer {
       };
       allFileDescriptors.set(storedPath, descriptor);
 
-      const cachedHashMatches = this.fileHashCache.get(storedPath) === currentHash;
+      const cachedHashMatches = siblingHashes?.has(storedPath)
+        ? siblingHashes.get(storedPath) !== currentHash
+          && hasSnapshotWitness(sharedOwnership?.ownSymbols?.get(storedPath), storedPath, currentHash)
+        : this.fileHashCache.get(storedPath) === currentHash;
       if (!cachedHashMatches) graphRefresh.recordSourceChange(storedPath);
       const needsCallGraphRefresh = cachedHashMatches && graphRefresh.cachedSourceNeedsRefresh(storedPath, hasPhpOrCFamilyChunks);
       const requiresSwiftParserUpgrade =
@@ -5312,20 +5464,14 @@ export class Indexer {
       siblingSlots = this.inspectSiblingVectorSlots(database, database.getAllBranches(), vectorPaths, mixedStrategyVersion);
     }
 
-    // Prove all potentially colliding IDs before a checkpoint can write. Use
-    // the same prepared bytes for indexing so a later edit cannot invalidate
-    // the preflight. Files at a sibling path can still index different IDs.
-    const preflight = siblingSlots?.incompatiblePaths.size ? new Map<string, {
-      prepared: PreparedDocument;
-      descriptor: ChangedFileDescriptor;
-      sourceContent: string;
-      chunksWithIds: Array<{ id: string; chunk: CodeChunk }>;
-    }>() : null;
-    if (preflight && siblingSlots) {
+    // Preflight every potential collision before any checkpoint or GC. Keep
+    // only byte identities and revalidate the buffers we actually parse later.
+    const preflightHashes = siblingSlots?.incompatiblePaths.size ? new Map<string, string>() : null;
+    if (preflightHashes && siblingSlots) {
       for (const descriptor of changedFileDescriptors) {
         if (!siblingSlots.incompatiblePaths.has(descriptor.storedPath)) continue;
         const { storedPath, materializedPath } = descriptor;
-        const bytes = await fsPromises.readFile(materializedPath);
+        const bytes = await readRegularFile(materializedPath);
         const prepared = await prepareDocument(
           storedPath, bytes, this.config.indexing.linesPerChunk, signal, this.config.indexing.maxChunksPerFile, true,
         );
@@ -5337,11 +5483,13 @@ export class Indexer {
         if (chunksWithIds.some(({ id }) => siblingSlots.siblingVectors.get(id) === false)) {
           throw new Error(`Embedding strategy mismatch: ${storedPath} shares an incompatible vector slot with another project. Use a project-scoped index.`);
         }
-        preflight.set(storedPath, { prepared, descriptor, sourceContent, chunksWithIds });
+        preflightHashes.set(storedPath, createHash("sha256").update(bytes).digest("hex"));
         await heartbeat?.();
         throwIfOperationAborted(signal);
       }
     }
+    const runDeferredGc = mixedStrategyVersion !== null && !legacyRegistration && !siblingRetries?.size
+      && this.config.indexing.autoGc;
 
     let processedCacheEntries = 0;
     for (const storedPath of allFileDescriptors.keys()) {
@@ -5428,7 +5576,7 @@ export class Indexer {
       && !this.isStoredPathExcluded(filePath)
       && currentFileHashes.has(filePath)
       && unchangedFilePaths.has(filePath);
-    const failedProcessing = this.prepareFailedBatchProcessing(scopedRoots, shouldRetryFailedPath, legacyRegistration?.siblingRetries);
+    const failedProcessing = this.prepareFailedBatchProcessing(scopedRoots, shouldRetryFailedPath, siblingRetries);
     const maxChunkTokens = isStructural ? Number.MAX_SAFE_INTEGER : getSafeEmbeddingChunkTokenLimit(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
     const providerRateLimits = isStructural
       ? { concurrency: 1, intervalMs: 0, minRetryMs: 0, maxRetryMs: 0 }
@@ -5562,12 +5710,17 @@ export class Indexer {
         const parseStartTime = performance.now();
         graphRefresh.beginParseBatch(descriptorBatch);
         const loadedEntries = await Promise.all(descriptorBatch.map(async (descriptor) => {
-          if (preflight?.has(descriptor.storedPath)) return null;
+          const preflightHash = preflightHashes?.get(descriptor.storedPath);
           try {
-            const bytes = await fsPromises.readFile(descriptor.materializedPath);
+            const bytes = preflightHash === undefined
+              ? await fsPromises.readFile(descriptor.materializedPath)
+              : await readRegularFile(descriptor.materializedPath);
+            if (preflightHash !== undefined && createHash("sha256").update(bytes).digest("hex") !== preflightHash) {
+              throw new Error(`Source changed after shared vector preflight: ${descriptor.storedPath}`);
+            }
             return { descriptor, bytes };
           } catch (error) {
-            if (isOperationInterruption(error)) throw error;
+            if (preflightHash !== undefined || isOperationInterruption(error)) throw error;
             currentFileHashes.delete(descriptor.storedPath);
             stats.parseFailures.push(`${descriptor.storedPath}: ${getErrorMessage(error)}`);
             return null;
@@ -5583,7 +5736,7 @@ export class Indexer {
           true,
         );
         const preparedByPath = new Map(preparedSources.map((prepared) => [prepared.path, prepared]));
-        const preparedEntries = (await Promise.all(readableEntries.map(async ({ descriptor, bytes }) => {
+        const parsedFiles = (await Promise.all(readableEntries.map(async ({ descriptor, bytes }) => {
           try {
             const prepared = path.extname(descriptor.storedPath).toLowerCase() === ".pdf"
               ? await prepareDocument(
@@ -5595,7 +5748,7 @@ export class Indexer {
               )
               : preparedByPath.get(descriptor.storedPath);
             if (!prepared) return null;
-            return { prepared, descriptor, sourceContent: prepared.kind === "source" ? Buffer.from(bytes).toString("utf-8") : "" };
+            return { prepared, descriptor, sourceContent: prepared.kind === "source" ? bytes.toString("utf8") : "" };
           } catch (error) {
             if (isOperationInterruption(error)) throw error;
             if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
@@ -5610,14 +5763,6 @@ export class Indexer {
           }
         }))).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
         throwIfOperationAborted(signal);
-        let parsedFiles = preparedEntries;
-        if (preflight?.size) {
-          const preparedByDescriptor = new Map(preparedEntries.map((entry) => [entry.descriptor, entry]));
-          parsedFiles = descriptorBatch.flatMap((descriptor) => {
-            const entry = preflight.get(descriptor.storedPath) ?? preparedByDescriptor.get(descriptor);
-            return entry ? [entry] : [];
-          });
-        }
         const parseMs = performance.now() - parseStartTime;
         this.logger.recordFilesParsed(parsedFiles.length);
         this.logger.recordParseDuration(parseMs);
@@ -5646,9 +5791,7 @@ export class Indexer {
               : parsed.path);
           }
 
-          const chunksWithIds = preflight?.get(descriptor.storedPath)?.chunksWithIds
-            ?? this.indexableDocumentChunks(parsed, sourceContent);
-          preflight?.delete(descriptor.storedPath);
+          const chunksWithIds = this.indexableDocumentChunks(parsed, sourceContent);
 
           for (const { id, chunk } of chunksWithIds) {
             if (siblingSlots?.siblingVectors.get(id) === true) {
@@ -5867,7 +6010,7 @@ export class Indexer {
             forceReembed: forceScopedReembed,
             reuseCachedEmbeddings: !preserveExistingCache,
             preserveExistingCache,
-            siblingRetries: legacyRegistration?.siblingRetries,
+            siblingRetries,
             incrementRepeatedFailures: true,
             signal,
             setPhase,
@@ -5912,7 +6055,7 @@ export class Indexer {
             committedFilePaths,
             scopedRoots,
             requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"),
-            legacyRegistration?.siblingHashes,
+            siblingHashes,
           );
         }
       }
@@ -6007,7 +6150,7 @@ export class Indexer {
             committedFilePaths,
             scopedRoots,
             requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"),
-            legacyRegistration?.siblingHashes,
+            siblingHashes,
           );
         }
       }
@@ -6115,11 +6258,12 @@ export class Indexer {
         if (structuralGeneration) this.publishStructuralKeywordGeneration(invertedIndex, structuralGeneration);
         this.finalizeFailedBatchWriteState(failedProcessing.state, resolvedRetryChunkIds);
         if (scopedRoots) {
-          this.replaceScopedFileHashCache(currentFileHashes, scopedRoots, legacyRegistration?.siblingHashes);
+          this.replaceScopedFileHashCache(currentFileHashes, scopedRoots, siblingHashes);
         } else {
           this.fileHashCache = currentFileHashes;
           this.saveFileHashCache();
         }
+        if (runDeferredGc) await this.maybeRunAutoGc(true);
         stats.durationMs = Date.now() - startTime;
         onProgress?.({
           phase: "complete",
@@ -6164,13 +6308,13 @@ export class Indexer {
       if (structuralGeneration) this.publishStructuralKeywordGeneration(invertedIndex, structuralGeneration);
       this.finalizeFailedBatchWriteState(failedProcessing.state, resolvedRetryChunkIds);
       if (scopedRoots) {
-        this.replaceScopedFileHashCache(currentFileHashes, scopedRoots, legacyRegistration?.siblingHashes);
+        this.replaceScopedFileHashCache(currentFileHashes, scopedRoots, siblingHashes);
       } else {
         this.fileHashCache = currentFileHashes;
         this.saveFileHashCache();
       }
 
-      if (this.config.indexing.autoGc && stats.removedChunks > 0 && !legacyRegistration) {
+      if (this.config.indexing.autoGc && stats.removedChunks > 0 && !legacyRegistration && !siblingRetries?.size) {
         const gcReset = await this.maybeRunOrphanGc();
         if (gcReset) {
           stats.durationMs = Date.now() - startTime;
@@ -6202,6 +6346,7 @@ export class Indexer {
       if (isStructural) this.saveIndexMetadata(null);
       else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
       this.indexCompatibility = { compatible: true };
+      if (runDeferredGc) await this.maybeRunAutoGc(true);
 
       this.logger.recordIndexingEnd();
       this.logger.info("Indexing complete", {
@@ -7537,10 +7682,15 @@ export class Indexer {
     const roots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const shouldProcessFailedPath = (filePath: string | null): boolean =>
       filePath === null || !this.isStoredPathExcluded(filePath);
-    const failedProcessing = this.prepareFailedBatchProcessing(roots, shouldProcessFailedPath, this.legacyRegistration?.siblingRetries);
+    const mixedStrategyVersion = this.getMismatchedSharedEmbeddingStrategy();
+    const siblingRetries = roots && mixedStrategyVersion
+      ? (await this.inspectSharedRetryAndHashOwnership(roots)).siblingRetries
+      : undefined;
+    const failedProcessing = this.prepareFailedBatchProcessing(roots, shouldProcessFailedPath, siblingRetries);
 
     if (failedProcessing.latestById.size === 0) {
-      this.finalizeFailedBatchWriteState(failedProcessing.state);
+      if (siblingRetries?.size && !failedProcessing.discardedExistingRecords) failedProcessing.state.writer.cleanup();
+      else this.finalizeFailedBatchWriteState(failedProcessing.state);
       return { succeeded: 0, failed: 0, remaining: 0 };
     }
 
@@ -7580,7 +7730,7 @@ export class Indexer {
           attemptCounts,
           forceReembed: false,
           reuseCachedEmbeddings: false,
-          preserveExistingCache: this.getMismatchedSharedEmbeddingStrategy() !== null,
+          preserveExistingCache: mixedStrategyVersion !== null,
           incrementRepeatedFailures: false,
           forceSingleItemBatches: true,
           onSucceeded: (succeededChunks) => {
