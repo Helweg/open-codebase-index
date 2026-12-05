@@ -484,93 +484,22 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
   return nested && (sameNamedSymbol || eitherWeakContainer);
 }
 
-function areDuplicateFunctionEvidence(a: RankedCandidate, b: RankedCandidate): boolean {
-  if (a.id === b.id) return true;
-  if (!areDuplicateFileEvidence(a, b)) return false;
-  if (!(a.metadata.chunkType === "function" && a.metadata.name)
-    && !(b.metadata.chunkType === "function" && b.metadata.name)) return true;
-  // Containers and separate expressions can share both the display name and
-  // line range. Only matching indexed bytes at that range establish an alias.
-  return a.metadata.startLine === b.metadata.startLine
-    && a.metadata.endLine === b.metadata.endLine
-    && !!a.metadata.hash && a.metadata.hash === b.metadata.hash;
-}
-
-type DisplacedEvidence = Array<{ slotId: string; candidate: RankedCandidate; rank: number }>;
-
 function deduplicateEvidence(
   entries: ScoredCandidate[],
-  eligible?: ReadonlySet<string>,
-  displaced?: DisplacedEvidence,
+  keepDistinctFunction?: (a: RankedCandidate, b: RankedCandidate) => boolean,
 ): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
-  for (let index = 0; index < entries.length; index += 1) {
-    const entry = entries[index];
+  for (const entry of entries) {
     const filePath = normalizePath(entry.candidate.metadata.filePath);
     const existing = byFile.get(filePath);
-    const duplicate = existing?.find((other) => areDuplicateFileEvidence(other.candidate, entry.candidate));
-    if (duplicate) {
-      const { candidate } = entry;
-      const original = duplicate.candidate;
-      if (displaced && (!eligible || eligible.has(candidate.id))
-        && ((eligible && !eligible.has(original.id)) || !areDuplicateFunctionEvidence(original, candidate))) {
-        displaced.push({ slotId: original.id, candidate, rank: index + 1 });
-      }
-      continue;
-    }
+    if (existing?.some(({ candidate }) => areDuplicateFileEvidence(candidate, entry.candidate)
+      && !keepDistinctFunction?.(candidate, entry.candidate))) continue;
     selected.push(entry);
     if (existing) existing.push(entry);
     else byFile.set(filePath, [entry]);
   }
   return selected;
-}
-
-function projectEligibleEvidence(
-  entries: ScoredCandidate[],
-  displaced: DisplacedEvidence,
-  eligible?: ReadonlySet<string>,
-  onOverflow?: (id: string, rank: number) => void,
-): RankedCandidate[] {
-  const results: RankedCandidate[] = [];
-  if (displaced.length === 0) {
-    for (const { candidate } of entries) {
-      if (!eligible || eligible.has(candidate.id)) results.push(candidate);
-    }
-    return results;
-  }
-  const byFile = new Map<string, RankedCandidate[]>();
-  const replacements = new Map<string, RankedCandidate>();
-  const overflow: RankedCandidate[] = [];
-  for (const { candidate } of entries) {
-    if (eligible && !eligible.has(candidate.id)) continue;
-    const path = normalizePath(candidate.metadata.filePath);
-    const existing = byFile.get(path);
-    if (existing) existing.push(candidate);
-    else byFile.set(path, [candidate]);
-  }
-  for (const { slotId, candidate, rank } of displaced) {
-    const path = normalizePath(candidate.metadata.filePath);
-    const existing = byFile.get(path);
-    // Compare with surviving evidence, not the broad container collision
-    // that assigned the original ranking slot.
-    if (existing?.some((other) => areDuplicateFunctionEvidence(other, candidate))) continue;
-    if (existing) existing.push(candidate);
-    else byFile.set(path, [candidate]);
-    if (!eligible || eligible.has(slotId) || replacements.has(slotId)) {
-      onOverflow?.(candidate.id, rank);
-      overflow.push(candidate);
-    } else {
-      replacements.set(slotId, candidate);
-    }
-  }
-  for (const { candidate } of entries) {
-    const selected = !eligible || eligible.has(candidate.id) ? candidate : replacements.get(candidate.id);
-    if (selected) results.push(selected);
-  }
-  // Extra evidence fills spare capacity without moving any original slot.
-  for (const candidate of overflow) results.push(candidate);
-  return results;
 }
 
 function diversify(entries: ScoredCandidate[], preserveExactMatches: boolean): ScoredCandidate[] {
@@ -610,7 +539,7 @@ function diversify(entries: ScoredCandidate[], preserveExactMatches: boolean): S
 interface IntentRankingOptions {
   prioritizeSourcePaths?: boolean;
   diversifyByFile?: boolean;
-  eligibleIds?: ReadonlySet<string>;
+  keepDistinctFunction?: (a: RankedCandidate, b: RankedCandidate) => boolean;
 }
 
 export function rankIntentAwareCandidates(
@@ -619,32 +548,7 @@ export function rankIntentAwareCandidates(
   rerankTopN: number,
   options?: IntentRankingOptions,
 ): RankedCandidate[] {
-  return rankCandidates(query, candidates, rerankTopN, options, false);
-}
-
-export function rankFunctionEvidenceCandidates(
-  query: string,
-  candidates: RankedCandidate[],
-  rerankTopN: number,
-  options: Pick<IntentRankingOptions, "prioritizeSourcePaths" | "diversifyByFile"> & {
-    onOverflow?: (id: string, rank: number) => void;
-  },
-): RankedCandidate[] {
-  return rankCandidates(query, candidates, rerankTopN, options, true, options.onOverflow);
-}
-
-function rankCandidates(
-  query: string,
-  candidates: RankedCandidate[],
-  rerankTopN: number,
-  options: IntentRankingOptions | undefined,
-  allEligible: boolean,
-  onOverflow?: (id: string, rank: number) => void,
-): RankedCandidate[] {
-  const eligible = options?.eligibleIds;
-  if (rerankTopN <= 0 || candidates.length <= 1) {
-    return eligible ? candidates.filter(({ id }) => eligible.has(id)) : candidates;
-  }
+  if (rerankTopN <= 0 || candidates.length <= 1) return candidates;
   const intent = analyzeQueryIntent(query);
   if (options?.prioritizeSourcePaths !== undefined && options.prioritizeSourcePaths !== intent.preferSourcePaths) {
     intent.preferSourcePaths = options.prioritizeSourcePaths;
@@ -665,20 +569,15 @@ function rankCandidates(
     originalIndex: topN + index,
     nameMatch: nameMatchStrength(candidate.metadata.name, intent.identifierHints),
   }));
-  // Keep the original ranking slots, including file diversity and exact-match
-  // positions. Only an evidence collision may substitute a function into a slot.
-  const displaced: DisplacedEvidence | undefined = eligible || allEligible ? [] : undefined;
-  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], eligible, displaced);
-  const results = (entries: ScoredCandidate[]): RankedCandidate[] =>
-    displaced ? projectEligibleEvidence(entries, displaced, eligible, onOverflow) : entries.map(({ candidate }) => candidate);
+  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], options?.keepDistinctFunction);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");
   if (!shouldDiversify || options?.diversifyByFile === false) {
-    return results(deduplicated);
+    return deduplicated.map((entry) => entry.candidate);
   }
   if (intent.primary !== "conceptual") {
-    return results(diversify(deduplicated, preserveExactMatches));
+    return diversify(deduplicated, preserveExactMatches).map((entry) => entry.candidate);
   }
   // Diversity is a tie-breaker among comparably relevant head candidates, not
   // permission for weak files (including the overfetch tail) to evict evidence.
@@ -690,5 +589,5 @@ function rankCandidates(
   }
   const head = deduplicated.filter((entry) => headIds.has(entry.candidate.id));
   const tail = deduplicated.filter((entry) => !headIds.has(entry.candidate.id));
-  return results([...diversify(head, preserveExactMatches), ...tail]);
+  return [...diversify(head, preserveExactMatches), ...tail].map((entry) => entry.candidate);
 }

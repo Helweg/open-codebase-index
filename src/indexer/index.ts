@@ -52,10 +52,8 @@ import {
   classifyQueryIntentRaw,
   diversifyCandidatesByFile,
   fuseResultsRrf,
-  rankHybridFunctionResults,
   rankHybridResults,
   rankSemanticOnlyResults,
-  restoreFunctionLaneScores,
   type RankedCandidate,
 } from "./search-ranking.js";
 import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
@@ -3192,7 +3190,7 @@ export class Indexer {
 
   private async rerankCandidatesWithApi(
     query: string,
-    ranking: { candidates: RankedCandidate[]; functionOverflowStart?: number },
+    candidates: RankedCandidate[],
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
@@ -3201,11 +3199,10 @@ export class Indexer {
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
     }
-  ): Promise<{ candidates: RankedCandidate[]; functionOverflowStart?: number }> {
-    const { candidates, functionOverflowStart } = ranking;
+  ): Promise<RankedCandidate[]> {
     const reranker = this.config.reranker;
     if (!reranker || !reranker.enabled || candidates.length <= 1) {
-      return ranking;
+      return candidates;
     }
 
     const queryIntent = analyzeQueryIntent(query);
@@ -3213,23 +3210,17 @@ export class Indexer {
     const docIntent = queryIntent.primary === "docs";
 
     if (options?.definitionIntent === true) {
-      return ranking;
+      return candidates;
     }
 
     if (options?.hasIdentifierHints === true && preferSourcePaths && !docIntent) {
-      return ranking;
+      return candidates;
     }
 
     const topN = Math.min(reranker.topN, candidates.length);
     const markupContentCache: MarkupChunkContentCache = new Map();
     const head = candidates.slice(0, topN);
     const tail = candidates.slice(topN);
-    const overflowStart = functionOverflowStart ?? topN;
-    // The capped shortlist is a prefix: overflow can only use spare slots.
-    // Keep it out of band ordering and diversity unless the provider ranks it.
-    const unrankedOverflow = overflowStart < topN
-      ? new Set(head.slice(overflowStart).map(({ id }) => id))
-      : undefined;
     const grouped = new Map<ExternalRerankBand, RankedCandidate[]>([
       ["implementation", []],
       ["documentation", []],
@@ -3259,9 +3250,7 @@ export class Indexer {
         throwIfOperationAborted(options?.signal);
         const bandCandidates = grouped.get(band) ?? [];
         if (bandCandidates.length <= 1) {
-          if (bandCandidates[0] && !unrankedOverflow?.has(bandCandidates[0].id)) {
-            rerankedHead.push(bandCandidates[0]);
-          }
+          rerankedHead.push(...bandCandidates);
           continue;
         }
 
@@ -3279,19 +3268,12 @@ export class Indexer {
           options?.setPhase,
         );
         if (rankedIds.length === 0) {
-          for (const candidate of bandCandidates) {
-            if (!unrankedOverflow?.has(candidate.id)) rerankedHead.push(candidate);
-          }
+          rerankedHead.push(...bandCandidates);
           continue;
         }
 
         const order = new Map(rankedIds.map((id, index) => [id, index]));
-        if (unrankedOverflow) {
-          for (const id of rankedIds) unrankedOverflow.delete(id);
-        }
-        const bandReranked = (unrankedOverflow
-          ? bandCandidates.filter(({ id }) => !unrankedOverflow.has(id))
-          : [...bandCandidates]).sort((a, b) => {
+        const bandReranked = [...bandCandidates].sort((a, b) => {
           const aRank = order.get(a.id) ?? Number.MAX_SAFE_INTEGER;
           const bRank = order.get(b.id) ?? Number.MAX_SAFE_INTEGER;
           if (aRank !== bRank) {
@@ -3313,18 +3295,7 @@ export class Indexer {
         bands: orderedBands,
       });
 
-      const deferredStart = rerankedHead.length + Math.max(0, overflowStart - topN);
-      if (unrankedOverflow?.size) {
-        for (let i = overflowStart; i < topN; i++) {
-          if (unrankedOverflow.has(head[i].id)) rerankedHead.push(head[i]);
-        }
-      }
-      return {
-        candidates: [...rerankedHead, ...tail],
-        functionOverflowStart: functionOverflowStart !== undefined && deferredStart < candidates.length
-          ? deferredStart
-          : undefined,
-      };
+      return [...rerankedHead, ...tail];
     } catch (error) {
       if (isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
@@ -3333,7 +3304,7 @@ export class Indexer {
         model: reranker.model,
         error: getErrorMessage(error),
       });
-      return ranking;
+      return candidates;
     }
   }
 
@@ -6480,21 +6451,16 @@ export class Indexer {
     const rankingHybridWeight = embedding === undefined && fusionStrategy === "weighted"
       ? 1
       : effectiveHybridWeight;
-    const rankOptions = {
+    const combined = rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, {
       fusionStrategy,
       rrfK,
       rerankTopN,
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
-    } as const;
-    const functionRanking = functionWrappers
-      ? rankHybridFunctionResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions)
-      : undefined;
-    const hybridRanking = functionRanking ?? {
-      candidates: rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions),
-    };
-    const { candidates: rerankedCombined, functionOverflowStart } = await this.rerankCandidatesWithApi(query, hybridRanking, {
+      keepDistinctFunction: functionWrappers?.distinctFunctionDedup,
+    });
+    const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
       requireRegularSource: functionWrappers !== undefined,
       hasIdentifierHints: identifierHints.length > 0,
@@ -6563,25 +6529,9 @@ export class Indexer {
       scopedSemanticCandidates.length > 0 && scopedKeywordCandidates.length > 0 &&
       !this.config.reranker?.enabled;
     const minScore = this.config.search.minScore;
-    const displacedScores = functionRanking?.displacedFunctionScores;
-    // A hit that clears the cutoff only on displaced hybrid credit keeps its
-    // hybrid position. A weaker identifier duplicate cannot give it tier priority.
-    const mergePrimaryLane = !balanceConceptualLanes && displacedScores
-      ? primaryLane.filter(({ id, score }) => score >= minScore || (displacedScores.get(id) ?? 0) < minScore)
-      : primaryLane;
-    // Keep the baseline tier cap. Unranked overflow competes only for
-    // vacancies after the bounded tier has passed eligibility and ordering.
-    const overflow = functionOverflowStart === undefined
-      ? undefined
-      : rerankedCombined.slice(functionOverflowStart);
-    const overflowIds = overflow && new Set(overflow.map(({ id }) => id));
-    const tieredHybrid = overflowIds ? rescued.filter(({ id }) => !overflowIds.has(id)) : rescued;
     const tiered = balanceConceptualLanes
-      ? fuseResultsRrf(primaryLane, tieredHybrid, rrfK, maxResults * 4, true)
-      : mergeTieredResults(mergePrimaryLane, tieredHybrid, maxResults * 4);
-    // Tiered merge and identifier RRF can mask hybrid relevance. Restore only
-    // verified displaced credit after order is selected, regardless of API outcome.
-    restoreFunctionLaneScores(tiered, displacedScores);
+      ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
+      : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
     let baseFiltered = tiered.filter((r) =>
@@ -6613,26 +6563,14 @@ export class Indexer {
 
     // Source-path preference must retain text-fallback blocks. Declaration-only
     // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const isImplementationEvidence = (candidate: RankedCandidate): boolean =>
-      isLikelyImplementationPath(candidate.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(candidate.metadata.chunkType));
-    const preferImplementation = sourceIntent && hasCodeHints;
-    const implementationOnly = preferImplementation ? communityRanked.filter(isImplementationEvidence) : [];
-    const filtered = (implementationOnly.length > 0 ? implementationOnly : communityRanked).slice(0, maxResults);
-    if (overflow && filtered.length < maxResults) {
-      // These rows already passed function proof during lane scoping. Do not
-      // let overflow reorder the baseline or duplicate independent tier evidence.
-      const selectedIds = new Set(filtered.map(({ id }) => id));
-      const vacancies = overflow.filter((candidate) =>
-        !selectedIds.has(candidate.id) &&
-        matchesSearchFilters(candidate, options, minScore, this.projectRoot)
-      );
-      const implementationOverflow = preferImplementation ? vacancies.filter(isImplementationEvidence) : [];
-      const eligibleOverflow = implementationOnly.length > 0 || implementationOverflow.length > 0
-        ? implementationOverflow
-        : vacancies;
-      filtered.push(...eligibleOverflow.slice(0, maxResults - filtered.length));
-    }
+    const implementationOnly = communityRanked.filter((r) =>
+      isLikelyImplementationPath(r.metadata.filePath) &&
+      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
+    );
+    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
+      ? implementationOnly
+      : communityRanked
+    ).slice(0, maxResults);
 
     let identifierFallback: RankedCandidate[] = [];
     if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
@@ -6665,7 +6603,7 @@ export class Indexer {
       options.trace({
         semanticCandidates: this.buildCandidateSnapshotList(scopedSemanticCandidates),
         keywordCandidates: this.buildCandidateSnapshotList(scopedKeywordCandidates),
-        hybridCandidates: this.buildCandidateSnapshotList(hybridRanking.candidates),
+        hybridCandidates: this.buildCandidateSnapshotList(combined),
         postExternalRerankCandidates: this.buildCandidateSnapshotList(rerankedCombined),
         tieredCandidates: this.buildCandidateSnapshotList(tiered),
         finalCandidates: this.buildCandidateSnapshotList(finalResults),
@@ -7594,24 +7532,29 @@ export class Indexer {
       return matchesHardSearchFilters(r, options, this.projectRoot);
     };
 
-    // Keep every ranking slot, but only candidates that can survive the
-    // final filter may spend the shared source proof budget.
-    const eligible = functionOnly
-      ? new Set((await new FunctionWrapperFilter(
+    const functionWrappers = functionOnly
+      ? new FunctionWrapperFilter(
           (filePath) => this.toMaterializedFilePath(filePath),
           database,
           shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
           this.logger,
-        ).filter(semanticCandidates.filter(isAllowedCandidate)))
-          .map(({ id }) => id))
+        )
       : undefined;
+    // Load proof before dedup only for candidates that could pass the final
+    // filter. Similarity still ranks the original pool, including ineligible rows.
+    const eligible = functionWrappers && new Set(
+      (await functionWrappers.filter(semanticCandidates.filter(isAllowedCandidate))).map(({ id }) => id),
+    );
+    const keepDistinctFunction = functionWrappers?.distinctFunctionDedup;
     const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
       rerankTopN: this.config.search.rerankTopN,
       limit,
       prioritizeSourcePaths: false,
-      eligibleIds: eligible,
+      keepDistinctFunction: eligible && keepDistinctFunction
+        ? (a, b) => eligible.has(a.id) && eligible.has(b.id) && keepDistinctFunction(a, b)
+        : undefined,
     });
-    const filtered = ranked.filter(isAllowedCandidate).slice(0, limit);
+    const filtered = ranked.filter(eligible ? ({ id }) => eligible.has(id) : isAllowedCandidate).slice(0, limit);
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {

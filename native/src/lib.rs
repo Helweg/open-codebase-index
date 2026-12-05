@@ -114,6 +114,7 @@ pub struct IndexedFunctionReplayInput {
 #[napi(object)]
 pub struct IndexedFunctionProof {
     pub keys: Vec<String>,
+    pub distinct_expressions: Vec<String>,
     pub replay_budget_exhausted: bool,
 }
 

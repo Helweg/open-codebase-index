@@ -36,10 +36,11 @@ pub fn parse_file_internal(
 type ChunkStart = (u32, u32);
 
 struct FunctionWrapper {
-    header_last_fragment: usize,
+    header_last_fragment: Option<usize>,
     fragments: std::ops::Range<usize>,
     opening_lines: (u32, u32),
     whole_input: bool,
+    nested_expressions: std::ops::Range<usize>,
 }
 
 #[derive(Default)]
@@ -189,11 +190,52 @@ impl FunctionWrapper {
     }
 
     fn has_opening_inside_row(&self, first: &VerifiedFragment<'_>, line_offset: u32) -> bool {
+        if self.header_last_fragment.is_none() {
+            return false;
+        }
         let (start, end) = self.opening_lines;
         // A later wrapper merged into the first row needs its own opening.
         start + line_offset == first.chunk.start_line
             || first.merged_row_excludes_continuation()
             || rules_out_continuation(start + line_offset, (end - start + 1) as usize, true)
+    }
+}
+
+fn distinct_expression_key(
+    export: &crate::IndexedFunctionChunk,
+    expression: &crate::IndexedFunctionChunk,
+) -> String {
+    format!("{}\0{}", export.key(), expression.key())
+}
+
+fn same_span_named_expression(
+    export: &crate::IndexedFunctionChunk,
+    expression: &crate::IndexedFunctionChunk,
+) -> bool {
+    expression.kind == "function"
+        && export.name.is_some()
+        && export.name == expression.name
+        && export.start_line == expression.start_line
+        && export.end_line == expression.end_line
+        && export.hash != expression.hash
+}
+
+fn prove_distinct_expressions<'a>(
+    wrapper: &FunctionWrapper,
+    proof: &FunctionProvenance,
+    export: &crate::IndexedFunctionChunk,
+    row_at: impl Fn(usize) -> Option<&'a crate::IndexedFunctionChunk>,
+    distinct: &mut HashSet<String>,
+) {
+    if export.kind != "export_statement" || export.name.is_none() {
+        return;
+    }
+    for fragment in wrapper.nested_expressions.clone() {
+        if let Some(expression) = row_at(proof.final_chunk_indices[fragment]) {
+            if same_span_named_expression(export, expression) {
+                distinct.insert(distinct_expression_key(export, expression));
+            }
+        }
     }
 }
 
@@ -327,6 +369,7 @@ impl Default for FunctionReplay {
 #[derive(Default)]
 struct FileReplayProof {
     keys: RefCell<HashSet<String>>,
+    distinct_expressions: RefCell<HashSet<String>>,
     exhausted: Cell<bool>,
 }
 
@@ -1430,6 +1473,7 @@ impl SnapshotInput {
             matches_live_source,
             &mut budget,
             &proof.keys,
+            &proof.distinct_expressions,
         )
         .await?;
         if budget.exhausted {
@@ -1593,6 +1637,7 @@ impl FunctionReplay {
             }
             results.push(crate::IndexedFunctionProof {
                 keys: proof.keys.take().into_iter().collect(),
+                distinct_expressions: proof.distinct_expressions.take().into_iter().collect(),
                 replay_budget_exhausted: proof.exhausted.get(),
             });
         }
@@ -1631,7 +1676,18 @@ async fn prove_indexed_snapshot(
     matches_live_source: bool,
     budget: &mut SnapshotReplay<'_>,
     keys: &RefCell<HashSet<String>>,
+    distinct_expressions: &RefCell<HashSet<String>>,
 ) -> Result<()> {
+    let prove_retained_distinct = !matches_live_source
+        && matches!(
+            Language::from_extension(
+                Path::new(file_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+            ),
+            Language::TypeScript | Language::TypeScriptTsx
+        );
     let mut fragments: Vec<_> = chunks
         .iter()
         .filter_map(|chunk| VerifiedFragment::from_indexed_text(chunk))
@@ -1645,6 +1701,7 @@ async fn prove_indexed_snapshot(
             &fragments,
             matches_live_source,
             &mut keys.borrow_mut(),
+            &mut distinct_expressions.borrow_mut(),
         );
     }
     fragments.sort_unstable_by(|a, b| {
@@ -1725,6 +1782,46 @@ async fn prove_indexed_snapshot(
         ) {
             continue;
         }
+        if prove_retained_distinct
+            && has_indexed_opening
+            && chunk.kind == "export_statement"
+            && chunk.name.is_some()
+        {
+            // A complete, independently hash-verified export can also prove
+            // a distinct nested expression without live source. Never infer
+            // the relationship from two different hashes alone.
+            if let Some(same_end) = by_end.get(&chunk.end_line) {
+                if same_end
+                    .iter()
+                    .any(|row| same_span_named_expression(chunk, row.chunk))
+                    && budget.charge([1, first.source.len(), 0]).await
+                {
+                    let (emitted, proof) =
+                        parse_function_wrapper_chunks(file_path, first.source, true)?;
+                    let offset = chunk.start_line - 1;
+                    for wrapper in &proof.wrappers {
+                        let rows = wrapper.final_rows(&proof);
+                        if rows.start() == rows.end()
+                            && emitted_row_key(&emitted[*rows.start()], offset) == first_key
+                        {
+                            prove_distinct_expressions(
+                                wrapper,
+                                &proof,
+                                chunk,
+                                |index| {
+                                    let key = emitted_row_key(&emitted[index], offset);
+                                    same_end
+                                        .iter()
+                                        .find(|row| row.chunk.key() == key)
+                                        .map(|row| row.chunk)
+                                },
+                                &mut distinct_expressions.borrow_mut(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
         if !already_proven
             && replay
                 .proves_windows(first.source, std::slice::from_ref(&first_key), budget)
@@ -1794,6 +1891,7 @@ fn prove_live_function_rows(
     retained: &[VerifiedFragment<'_>],
     matches_live_source: bool,
     keys: &mut HashSet<String>,
+    distinct_expressions: &mut HashSet<String>,
 ) {
     if proof.wrappers.is_empty() {
         return;
@@ -1810,7 +1908,15 @@ fn prove_live_function_rows(
     for wrapper in &proof.wrappers {
         let span = wrapper.final_rows(proof);
         let start = *span.start();
-        let header = proof.final_chunk_indices[wrapper.header_last_fragment];
+        let Some(header) = wrapper.header_last_fragment else {
+            // No surviving opening: trust only an authenticated original
+            // parser input and re-emit the exact indexed continuation rows.
+            if matches_live_source {
+                keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));
+            }
+            continue;
+        };
+        let header = proof.final_chunk_indices[header];
         let Some(first) = &matched[start] else {
             continue;
         };
@@ -1824,6 +1930,13 @@ fn prove_live_function_rows(
             && matched[start..=header].iter().all(Option::is_some)
         {
             keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));
+            prove_distinct_expressions(
+                wrapper,
+                proof,
+                first.chunk,
+                |index| matched[index].as_ref().map(|row| row.chunk),
+                distinct_expressions,
+            );
         }
     }
 }
@@ -2334,6 +2447,7 @@ fn extract_semantic_nodes(
     loop {
         let node = cursor.node();
         let node_type = node.kind();
+        let mut enclosing_export = None;
 
         let is_semantic =
             is_semantic_node(node_type, language) || is_kotlin_property_parameter(node, language);
@@ -2429,23 +2543,50 @@ fn extract_semantic_nodes(
                 // splitting, then match the syntax-bearing prefix after merging.
                 if let Some(wrappers) = function_wrappers.as_deref_mut() {
                     if let Some(header_end) = function_wrapper_header_end(node, language) {
-                        // Check the original fragments before merging can blur
-                        // their source bounds or hide a gap in a split header.
+                        // Track whether retained bytes cover the original opening.
+                        // An authenticated original parse can prove rows even
+                        // when splitting dropped that opening completely.
                         let mut covered = (start_line, start_col);
-                        for (offset, fragment) in chunks[first..].iter().enumerate() {
-                            if (fragment.start_line, fragment.start_col) > covered {
-                                break;
+                        let header_last_fragment = chunks[first..]
+                            .iter()
+                            .enumerate()
+                            .take_while(|(_, fragment)| {
+                                if (fragment.start_line, fragment.start_col) > covered {
+                                    return false;
+                                }
+                                covered = (fragment.end_line, fragment.end_col);
+                                true
+                            })
+                            .find(|(_, fragment)| {
+                                (fragment.end_line, fragment.end_col) >= header_end
+                            })
+                            .map(|(offset, _)| first + offset);
+                        if first < chunks.len()
+                            && (header_last_fragment.is_some()
+                                || (node_type == "export_statement" && !node.has_error()))
+                        {
+                            let end = chunks.len();
+                            if matches!(language, Language::TypeScript | Language::TypeScriptTsx)
+                                && !node.has_error()
+                                && node
+                                    .child_by_field_name("declaration")
+                                    .is_some_and(|child| {
+                                        matches!(
+                                            child.kind(),
+                                            "function_declaration"
+                                                | "generator_function_declaration"
+                                        )
+                                    })
+                            {
+                                enclosing_export = Some((wrappers.len(), end));
                             }
-                            covered = (fragment.end_line, fragment.end_col);
-                            if covered >= header_end {
-                                wrappers.push(FunctionWrapper {
-                                    header_last_fragment: first + offset,
-                                    fragments: first..chunks.len(),
-                                    opening_lines: (start_line, chunks[first].end_line),
-                                    whole_input: start_byte == 0 && end_byte == source.len(),
-                                });
-                                break;
-                            }
+                            wrappers.push(FunctionWrapper {
+                                header_last_fragment,
+                                fragments: first..end,
+                                opening_lines: (start_line, chunks[first].end_line),
+                                whole_input: start_byte == 0 && end_byte == source.len(),
+                                nested_expressions: end..end,
+                            });
                         }
                     }
                 }
@@ -2489,6 +2630,10 @@ fn extract_semantic_nodes(
                 function_wrappers.as_deref_mut(),
             );
             cursor.goto_parent();
+        }
+        if let Some((index, start)) = enclosing_export {
+            function_wrappers.as_deref_mut().expect("recorded wrapper")[index].nested_expressions =
+                start..chunks.len();
         }
 
         if !cursor.goto_next_sibling() {

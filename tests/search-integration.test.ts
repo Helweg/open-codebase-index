@@ -328,7 +328,7 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     expect.soft(await paths(2, "function")).toEqual(["b.ts", "c.ts"]);
   });
 
-  it("recovers both named expressions from one weak similarity slot without moving other hits", async () => {
+  it("does not bypass similarity dedup for a lexical container masking expressions", async () => {
     const root = path.join(tempDir, "collision");
     fs.mkdirSync(root);
     fs.writeFileSync(path.join(root, "pair.ts"),
@@ -360,12 +360,8 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
       (await indexer.findSimilar(query, limit, { filterByBranch: false, chunkType }))
         .map(({ chunkType: kind, name }) => [kind, name]);
     expect(await hits(4)).toEqual([["lexical_declaration", undefined], ["function_declaration", "independent"]]);
-    expect.soft(await hits(4, "function")).toEqual([
-      ["function", "firstExpression"], ["function_declaration", "independent"], ["function", "secondExpression"],
-    ]);
-    expect.soft(await hits(2, "function")).toEqual([
-      ["function", "firstExpression"], ["function_declaration", "independent"],
-    ]);
+    expect(await hits(4, "function")).toEqual([["function_declaration", "independent"]]);
+    expect(await hits(2, "function")).toEqual([["function_declaration", "independent"]]);
   });
 
   it("uses only the declaration's snapshot to distinguish short Python functions from methods", async () => {
@@ -414,104 +410,12 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     ]));
   });
 
-  it("keeps the third hybrid hit's restored function credit through identifier fusion and minScore", async () => {
-    const query = "prevent concurrent processes from changing shared state";
-    fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
-      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
-    fs.writeFileSync(path.join(tempDir, "app/indexer/concurrent.ts"),
-      `function concurrent() { return "${query}"; }\n`);
-    fetchSpy.mockImplementation(async (_url, init) => {
-      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-      return Response.json({ data: input.map((text) => ({
-        embedding: text === query || text.includes("export function outer")
-          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
-      })) });
-    });
-    const config = parseConfig({
-      embeddingProvider: "custom",
-      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-      include: ["app/indexer/wrapper.ts", "app/indexer/concurrent.ts"],
-      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
-      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
-    });
-    const indexer = new Indexer(tempDir, config, "opencode");
-    _indexers.push(indexer);
-    await indexer.index();
-
-    const traces: SearchTrace[] = [];
-    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
-    const baseline = await indexer.search(query, 3, options);
-    const filtered = await indexer.search(query, 3, {
-      ...options, chunkType: "function", trace: (trace) => traces.push(trace),
-    });
-    const [trace] = traces;
-    expect(trace?.semanticCandidates[1]).toMatchObject({ name: "outer", chunkType: "function" });
-    expect(trace?.hybridCandidates[2]).toMatchObject({ name: "outer", chunkType: "function" });
-    expect(trace?.tieredCandidates[0]).toMatchObject({ name: "concurrent", score: 1 });
-    expect(filtered.filter((item) => item.chunkType !== "function")).toEqual(baseline);
-    expect(filtered.at(-1)).toMatchObject({ name: "outer", chunkType: "function" });
-    expect(filtered.at(-1)?.score).toBeCloseTo(0.983871, 5);
-  });
-
-  it.each(["success", "failure"] as const)("keeps displaced hybrid credit and order on external reranker %s", async (outcome) => {
-    const query = "prevent concurrent processes from changing shared state";
-    fs.writeFileSync(path.join(tempDir, "app/indexer/changing.ts"),
-      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
-    fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
-      `function independent() { return "${query}"; }\n`);
-    let rerankRequests = 0;
-    fetchSpy.mockImplementation(async (url, init) => {
-      if (String(url).endsWith("/rerank")) {
-        rerankRequests++;
-        if (outcome === "failure") return new Response("unavailable", { status: 500 });
-        const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
-        // Prefer the expression over the higher-scoring unrelated hit. The
-        // provider's low numeric relevance must not replace the search score.
-        const expression = documents.findIndex((text) =>
-          text.includes("\nchunk_type: function\n") && text.includes("\nname: outer\n"));
-        return Response.json({ results: [{ index: expression, relevance_score: 0.1 }] });
-      }
-      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-      return Response.json({ data: input.map((text) => ({
-        embedding: text === query || text.includes("export function outer")
-          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
-      })) });
-    });
-    const config = parseConfig({
-      embeddingProvider: "custom",
-      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-      include: ["app/indexer/changing.ts", "app/indexer/independent.ts"],
-      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
-      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
-      reranker: { enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 3 },
-    });
-    const indexer = new Indexer(tempDir, config, "opencode");
-    _indexers.push(indexer);
-    await indexer.index();
-
-    const traces: SearchTrace[] = [];
-    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true, chunkType: "function" };
-    const filtered = await indexer.search(query, 3, { ...options, trace: (trace) => traces.push(trace) });
-    expect(rerankRequests).toBeGreaterThan(0);
-    if (outcome === "success") {
-      expect(traces[0]?.postExternalRerankCandidates[0]).toMatchObject({ name: "outer", chunkType: "function" });
-    }
-    const expression = { name: "outer", score: expect.closeTo(0.983871, 5) };
-    const independent = { name: "independent", score: 1 };
-    expect(filtered.map(({ name, score }) => ({ name, score })))
-      .toEqual(outcome === "success" ? [expression, independent] : [independent, expression]);
-    if (outcome === "failure") {
-      expect((await indexer.search(query, 1, options)).map(({ name, score }) => ({ name, score })))
-        .toEqual([independent]);
-    }
-  });
-
-  it.each(["partial", "empty", "outside shortlist"] as const)(
-    "keeps baseline evidence when recovered overflow is unranked (%s)",
-    async (outcome) => {
+  it.each(["weighted", "rrf", "reranker success", "reranker failure"] as const)(
+    "keeps baseline search scores, ordering and truncation (%s)",
+    async (mode) => {
       const query = "prevent concurrent processes from changing shared state";
       fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
-        'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+        `export function outer() {\n  const run = function outer() { return "inline marker"; };\n  console.log("${query}");\n}\n`);
       fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
         `function independentOne() { return "${query}"; }\n\n`
         + 'function independentTwo() { return "other evidence about process coordination"; }\n');
@@ -520,93 +424,45 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
         if (String(url).endsWith("/rerank")) {
           const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
           shortlists.push(documents);
-          const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
-          return Response.json({ results: outcome === "empty" ? [] : [{ index: outer }] });
+          if (mode === "reranker failure") return new Response(null, { status: 500 });
+          return Response.json({ results: [...documents.keys()].reverse().map((index) => ({ index, relevance_score: 0.1 })) });
         }
         const { input } = JSON.parse(String(init?.body)) as { input: string[] };
         return Response.json({ data: input.map((text) => ({
-          embedding: text === query || text.includes("export function outer")
-            ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+          embedding: text === query || text.includes("export function outer") ? [1, 0, 0, 0]
+            : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0.6, 0.8, 0, 0],
         })) });
       });
       const config = parseConfig({
         embeddingProvider: "custom",
         customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-        reranker: {
-          enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1",
-          topN: outcome === "outside shortlist" ? 3 : 4,
-        },
         include: ["app/indexer/wrapper.ts", "app/indexer/independent.ts"],
         indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
-        search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 4, minScore: 0 },
+        search: { fusionStrategy: mode === "weighted" ? "weighted" : "rrf", hybridWeight: 0, rrfK: 60, rerankTopN: 4, minScore: 0 },
+        reranker: {
+          enabled: mode.startsWith("reranker"), provider: "custom", model: "fixture",
+          baseUrl: "https://rerank.example/v1", topN: 4,
+        },
       });
       const indexer = new Indexer(tempDir, config, "opencode");
       _indexers.push(indexer);
       await indexer.index();
 
       const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
-      const baseline = await indexer.search(query, 3, options);
-      shortlists.length = 0;
-      const filtered = await indexer.search(query, 3, { ...options, chunkType: "function" });
-      expect(baseline.map(({ name }) => name).sort()).toEqual(["independentOne", "independentTwo", "outer"]);
-      expect(shortlists.flat().some((text) => text.includes("\nchunk_type: function\n")))
-        .toBe(outcome !== "outside shortlist");
-      expect(filtered).toEqual(baseline);
+      for (const limit of [3, 2]) {
+        shortlists.length = 0;
+        const baseline = await indexer.search(query, limit, options);
+        const baselineShortlists = shortlists.splice(0);
+        if (limit === 3) {
+          expect(baseline.map(({ name }) => name).sort()).toEqual(["independentOne", "independentTwo", "outer"]);
+        }
+        expect(baseline).toHaveLength(limit);
+        if (mode.startsWith("reranker")) expect(baselineShortlists[0]).toHaveLength(3);
+        expect(await indexer.search(query, limit, { ...options, chunkType: "function" })).toEqual(baseline);
+        expect(shortlists).toEqual(baselineShortlists);
+      }
     },
   );
-
-  it.each([
-    "disabled", "definition skip", "HTTP 500", "partial", "ranked",
-  ] as const)("fills a function vacancy beyond the tiered candidate cap (%s)", async (outcome) => {
-    const query = "prevent concurrent processes from changing shared state";
-    fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
-      `export function outer() {\n  const run = function outer() { return "inline marker"; };\n  console.log("${query}");\n}\n`);
-    const fillerPaths = Array.from({ length: 7 }, (_, index) => `app/indexer/aux${index}.ts`);
-    for (const [index, file] of fillerPaths.entries()) {
-      fs.writeFileSync(path.join(tempDir, file), `function independent${index}() { return "unrelated filler"; }\n`);
-    }
-    let rerankRequested = false;
-    fetchSpy.mockImplementation(async (url, init) => {
-      if (String(url).endsWith("/rerank")) {
-        rerankRequested = true;
-        if (outcome === "HTTP 500") return new Response(null, { status: 500 });
-        const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
-        const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
-        const expression = documents.findIndex((text) => text.includes("\nchunk_type: function\n") && text.includes("inline marker"));
-        const indices = outcome === "ranked" ? [expression, outer] : [outer];
-        return Response.json({ results: indices.filter((index) => index >= 0).map((index) => ({ index })) });
-      }
-      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
-      return Response.json({ data: input.map((text) => ({
-        embedding: text === query || text.includes("export function outer")
-          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
-      })) });
-    });
-    const config = parseConfig({
-      embeddingProvider: "custom",
-      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-      reranker: {
-        enabled: outcome !== "disabled", provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 9,
-      },
-      include: ["app/indexer/wrapper.ts", ...fillerPaths],
-      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
-      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 9, minScore: 0.75 },
-    });
-    const indexer = new Indexer(tempDir, config, "opencode");
-    _indexers.push(indexer);
-    await indexer.index();
-
-    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
-    const results = await indexer.search(query, 2, {
-      ...options, chunkType: "function", definitionIntent: outcome === "definition skip",
-    });
-    expect(rerankRequested).toBe(outcome !== "disabled" && outcome !== "definition skip");
-    // Native cosine similarity can round slightly below 1 for identical vectors.
-    const exported = { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: expect.closeTo(1, 6) };
-    const expression = { name: "outer", chunkType: "function", startLine: 2, endLine: 2, score: expect.closeTo(0.8, 3) };
-    expect(results.map(({ name, chunkType, startLine, endLine, score }) => ({ name, chunkType, startLine, endLine, score })))
-      .toEqual(outcome === "ranked" ? [expression] : [exported, expression]);
-  });
 
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";

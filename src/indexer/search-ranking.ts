@@ -1,7 +1,9 @@
 import type { ChunkMetadata } from "../native/index.js";
-import { analyzeQueryIntent, rankFunctionEvidenceCandidates, rankIntentAwareCandidates } from "./intent-aware-ranking.js";
+import { analyzeQueryIntent, rankIntentAwareCandidates } from "./intent-aware-ranking.js";
 
 export type RankedCandidate = { id: string; score: number; metadata: ChunkMetadata };
+
+type KeepDistinctFunction = (a: RankedCandidate, b: RankedCandidate) => boolean;
 
 export function applyCommunityBoost(
   candidates: RankedCandidate[],
@@ -45,30 +47,11 @@ interface SemanticRankOptions {
   rerankTopN: number;
   limit: number;
   prioritizeSourcePaths?: boolean;
-  eligibleIds?: ReadonlySet<string>;
-}
-
-interface HybridRanking {
-  candidates: RankedCandidate[];
-  displacedFunctionScores?: ReadonlyMap<string, number>;
-  functionOverflowStart?: number;
+  keepDistinctFunction?: KeepDistinctFunction;
 }
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
-const rankHybridResultsCache = new WeakMap<RankedCandidate[], WeakMap<RankedCandidate[], Map<string, HybridRanking>>>();
-
-export function restoreFunctionLaneScores(
-  results: RankedCandidate[],
-  scores: ReadonlyMap<string, number> | undefined,
-): void {
-  if (!scores) return;
-  for (const [index, candidate] of results.entries()) {
-    const score = scores.get(candidate.id);
-    if (score !== undefined && score > candidate.score) {
-      results[index] = { ...candidate, score };
-    }
-  }
-}
+const rankHybridResultsCache = new WeakMap<RankedCandidate[], WeakMap<RankedCandidate[], Map<string, RankedCandidate[]>>>();
 
 export function classifyQueryIntentRaw(query: string): "source" | "doc_test" | "neutral" {
   const intent = analyzeQueryIntent(query);
@@ -187,7 +170,7 @@ export function rerankResults(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean }
+  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; keepDistinctFunction?: KeepDistinctFunction }
 ): RankedCandidate[] {
   return rankIntentAwareCandidates(query, candidates, rerankTopN, options);
 }
@@ -279,44 +262,25 @@ export function rankHybridResults(
   query: string,
   semanticResults: RankedCandidate[],
   keywordResults: RankedCandidate[],
-  options: HybridRankOptions & { prioritizeSourcePaths?: boolean }
+  options: HybridRankOptions & { prioritizeSourcePaths?: boolean; keepDistinctFunction?: KeepDistinctFunction }
 ): RankedCandidate[] {
-  return rankHybrid(query, semanticResults, keywordResults, options, false).candidates;
-}
-
-export function rankHybridFunctionResults(
-  query: string,
-  semanticResults: RankedCandidate[],
-  keywordResults: RankedCandidate[],
-  options: HybridRankOptions & { prioritizeSourcePaths?: boolean }
-): HybridRanking {
-  return rankHybrid(query, semanticResults, keywordResults, options, true);
-}
-
-function rankHybrid(
-  query: string,
-  semanticResults: RankedCandidate[],
-  keywordResults: RankedCandidate[],
-  options: HybridRankOptions & { prioritizeSourcePaths?: boolean },
-  functionEvidence: boolean,
-): HybridRanking {
   const prioritizeSourcePaths = options.prioritizeSourcePaths ?? classifyQueryIntentRaw(query) === "source";
-  const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}|${functionEvidence ? 1 : 0}`;
-
-  let byKeyword = rankHybridResultsCache.get(semanticResults);
-  if (!byKeyword) {
-    byKeyword = new WeakMap<RankedCandidate[], Map<string, HybridRanking>>();
-    rankHybridResultsCache.set(semanticResults, byKeyword);
-  }
-
-  let bucket = byKeyword.get(keywordResults);
-  if (!bucket) {
-    bucket = new Map<string, HybridRanking>();
-    byKeyword.set(keywordResults, bucket);
-  } else {
-    const cached = bucket.get(cacheKey);
-    if (cached) {
-      return cached;
+  const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}`;
+  let bucket: Map<string, RankedCandidate[]> | undefined;
+  // An authenticated pair is request-local and is not part of the cache key.
+  if (!options.keepDistinctFunction) {
+    let byKeyword = rankHybridResultsCache.get(semanticResults);
+    if (!byKeyword) {
+      byKeyword = new WeakMap();
+      rankHybridResultsCache.set(semanticResults, byKeyword);
+    }
+    bucket = byKeyword.get(keywordResults);
+    if (!bucket) {
+      bucket = new Map();
+      byKeyword.set(keywordResults, bucket);
+    } else {
+      const cached = bucket.get(cacheKey);
+      if (cached) return cached;
     }
   }
 
@@ -340,60 +304,36 @@ function rankHybrid(
     ? fuseResultsRrf(semanticResults, keywordResults, options.rrfK, fusionLimit)
     : fuseResultsWeighted(semanticResults, keywordResults, options.hybridWeight, fusionLimit);
   const rerankPoolLimit = Math.max(overfetchLimit, options.rerankTopN * 3, options.limit * 6);
-  const displacedFunctionScores = functionEvidence && preserveLaneCoverage ? new Map<string, number>() : undefined;
   if (preserveLaneCoverage) {
-    const laneRanks = (lane: RankedCandidate[]): Map<string, number> => {
-      const displacedRanks = displacedFunctionScores && new Map<string, number>();
-      const rankedLane = displacedRanks
-        ? rankFunctionEvidenceCandidates(query, lane, options.rerankTopN, {
-            prioritizeSourcePaths,
-            diversifyByFile: false,
-            onOverflow: (id, rank) => displacedRanks.set(id, rank),
-          })
-        : rerankResults(query, lane, options.rerankTopN, { prioritizeSourcePaths, diversifyByFile: false });
-      const admissionRanks = new Map<string, number>();
-      for (const { id } of rankedLane) {
-        const displacedRank = displacedRanks?.get(id);
-        if (displacedRank === undefined || !displacedFunctionScores) {
-          admissionRanks.set(id, admissionRanks.size + 1);
-        } else {
-          const credit = (options.rrfK + 1) / (options.rrfK + displacedRank);
-          displacedFunctionScores.set(id, Math.max(displacedFunctionScores.get(id) ?? 0, credit));
-        }
-      }
-      return admissionRanks;
-    };
-    applyRrfLaneCoverage(fused, laneRanks(semanticResults), laneRanks(keywordResults), options.rrfK);
+    // Keep original lane positions and credit, even when final dedup can
+    // retain a proven pair of distinct functions.
+    const semanticLane = rerankResults(query, semanticResults, options.rerankTopN, {
+      prioritizeSourcePaths,
+      diversifyByFile: false,
+    });
+    const keywordLane = rerankResults(query, keywordResults, options.rerankTopN, {
+      prioritizeSourcePaths,
+      diversifyByFile: false,
+    });
+    const semanticRank = new Map(semanticLane.map((candidate, index) => [candidate.id, index + 1]));
+    const keywordRank = new Map(keywordLane.map((candidate, index) => [candidate.id, index + 1]));
+    applyRrfLaneCoverage(fused, semanticRank, keywordRank, options.rrfK);
   }
   // Retrieval has already bounded both lanes. Keep their union when changing
   // admission order so displaced lexical evidence remains available to callers.
-  const pool = preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit);
-  let overflowCount = 0;
-  const ranked = functionEvidence
-    ? rankFunctionEvidenceCandidates(query, pool, options.rerankTopN, {
-        prioritizeSourcePaths,
-        onOverflow: () => { overflowCount++; },
-      })
-    : rerankResults(query, pool, options.rerankTopN, { prioritizeSourcePaths });
-  // Restore public relevance after admission and reranking. A displaced
-  // expression can clear minScore without taking an unrelated top-N slot.
-  const scores = displacedFunctionScores?.size ? displacedFunctionScores : undefined;
-  restoreFunctionLaneScores(ranked, scores);
-  const ranking: HybridRanking = {
-    candidates: ranked,
-    displacedFunctionScores: scores,
-    functionOverflowStart: overflowCount > 0 ? ranked.length - overflowCount : undefined,
-  };
+  const ranked = rerankResults(query, preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit), options.rerankTopN, {
+    prioritizeSourcePaths,
+    keepDistinctFunction: options.keepDistinctFunction,
+  });
 
-  if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
-    const oldest = bucket.keys().next().value;
-    if (oldest !== undefined) {
-      bucket.delete(oldest);
+  if (bucket) {
+    if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
+      const oldest = bucket.keys().next().value;
+      if (oldest !== undefined) bucket.delete(oldest);
     }
+    bucket.set(cacheKey, ranked);
   }
-  bucket.set(cacheKey, ranking);
-
-  return ranking;
+  return ranked;
 }
 
 export function rankSemanticOnlyResults(
@@ -403,8 +343,8 @@ export function rankSemanticOnlyResults(
 ): RankedCandidate[] {
   const overfetchLimit = Math.max(options.limit * 4, options.limit);
   const bounded = semanticResults.slice(0, overfetchLimit);
-  return rankIntentAwareCandidates(query, bounded, options.rerankTopN, {
+  return rerankResults(query, bounded, options.rerankTopN, {
     prioritizeSourcePaths: options.prioritizeSourcePaths ?? false,
-    eligibleIds: options.eligibleIds,
+    keepDistinctFunction: options.keepDistinctFunction,
   });
 }

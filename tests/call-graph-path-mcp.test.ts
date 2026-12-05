@@ -1221,9 +1221,9 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
   const query = "retrieve implementation fixtures namedExpression";
   const methodQuery = "python_method_only";
   const code = "return fixture namedExpression";
-  const assignmentCode = "compare assignment shape";
+  const nestedQuery = "nestedExpression";
   const multipartQuery = "truncated provider evidence";
-  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [assignmentCode, splitName, multipartQuery] : [])];
+  const queryInputs = [query, methodQuery, code, "short_free", ...(!savedRoot ? [nestedQuery, splitName, multipartQuery] : [])];
   let acceptingIndexWrites = !savedRoot;
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
@@ -1232,7 +1232,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
       expect(queryInputs).toContain(input[0]);
     }
     return Response.json({ data: input.map((text) => {
-      if (text === assignmentCode) return { embedding: [0, 1, 0, 0] };
+      if (text === nestedQuery) return { embedding: [0, 1, 0, 0] };
       if (text.includes("const expr = function namedExpression()")) return { embedding: [0.6, 0.8, 0, 0] };
       if (text.startsWith("function nestedExpression()")) return { embedding: [0, 1, 0, 0] };
       return { embedding: [1, 0, 0, 0] };
@@ -1355,14 +1355,6 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           const shortFreeFunction = /function_definition "short_free" in /;
           expect(await retrieveText(pythonFunctions, freeFunction)).toMatch(shortFreeFunction);
           expect.soft(await retrieveText({ ...pythonFunctions, ...functionFilter }, freeFunction)).toMatch(shortFreeFunction);
-        } else {
-          // Prefer the lexical container on purpose; filtering must expose the
-          // same-span named expression without changing either raw kind.
-          const assignment = { code: assignmentCode };
-          const unfiltered = await retrieve({}, assignment);
-          const filtered = await retrieve(functionFilter, assignment);
-          expect(unfiltered.filter((hit) => hit.endsWith(":expression.ts"))).toEqual(["lexical_declaration:expression.ts"]);
-          expect(filtered.filter((hit) => hit.endsWith(":expression.ts"))).toEqual(["function:expression.ts"]);
         }
 
         const splitClass = path.join(root, "split-class.ts");
@@ -1381,9 +1373,9 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         expect(await retrieveText({}, byExportName), `${name}: indexed same-start continuation`).toMatch(continuation);
         const proved = await retrieveText(functionFilter, byExportName);
         expect.soft(proved, `${name}: proven same-start continuation`).toMatch(continuation);
-        expect.soft(proved, `${name}: distinct expression within an eligible export`).toMatch(
-          /function "nestedExpression" in .*[/\\]split\.ts:10-10\b/,
-        );
+        const byExpressionName = name === "codebase_search" ? { query: nestedQuery } : { code: nestedQuery };
+        expect.soft(await retrieveText(functionFilter, byExpressionName), `${name}: independently ranked expression`)
+          .toMatch(/function "nestedExpression" in .*[/\\]split\.ts:10-10\b/);
         try {
           // Keep the colliding continuation and nested expression unchanged,
           // but remove the function header from the current source.
@@ -1392,7 +1384,8 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
             .replace(/\n}\n$/, "\n}}\n"));
           const text = await retrieveText(functionFilter, byExportName);
           expect.soft(text, `${name}: stale same-start export header`).not.toMatch(/export_statement [^\n]*[/\\]split\.ts:/);
-          expect.soft(text, `${name}: unaffected nested expression`).toMatch(/function "nestedExpression" in .*[/\\]split\.ts:/);
+          expect.soft(await retrieveText(functionFilter, byExpressionName), `${name}: unaffected nested expression`)
+            .toMatch(/function "nestedExpression" in .*[/\\]split\.ts:/);
         } finally {
           fs.writeFileSync(split, files["split.ts"]!);
         }
@@ -1467,33 +1460,46 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
 
 it.each([
   {
-    label: "inside a multiline export", kind: "export_statement", span: "1-4", innerSpan: "2-2",
+    label: "different line ranges in an export", kind: "export_statement", span: "1-4",
     source: 'export function shared() {\n  const run = function shared() { return "private binding body"; };\n  return run();\n}\n',
   },
   {
-    label: "on the same line as the export", kind: "export_statement", span: "1-1", innerSpan: "1-1",
+    label: "distinct bindings on the same line", kind: "export_statement", span: "1-1", keepExpression: true,
     source: 'export function shared() { const run = function shared() { return "private binding body"; }; return run(); }\n',
   },
   {
-    label: "inside an ordinary declaration", kind: "function_declaration", span: "1-4", innerSpan: "2-2",
+    label: "inside an ordinary declaration", kind: "function_declaration", span: "1-4",
     source: 'function shared() {\n  const run = function shared() { return "private binding body"; };\n  return run();\n}\n',
   },
-])("keeps a separately bound same-name expression $label in both retrieval tools", async ({ kind, span, innerSpan, source }) => {
+  {
+    label: "an export and its own function expression", kind: "function", span: "1-1",
+    source: 'export default (function shared() { return "private binding body"; });\n',
+  },
+])("deduplicates only actual collisions for $label in both retrieval tools", async ({ kind, span, keepExpression, source }) => {
   const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-function-binding-")));
   const fixtureConfig = parseConfig({
     embeddingProvider: "custom",
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
     include: ["**/*.ts"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
-    search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0.6, includeContext: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0.55, includeContext: false },
   });
   fs.writeFileSync(path.join(root, "bindings.ts"), source);
+  fs.writeFileSync(path.join(root, "first.ts"), "function firstNeighbor() { return 'first unrelated match'; }\n");
+  fs.writeFileSync(path.join(root, "second.ts"), "function secondNeighbor() { return 'second unrelated match'; }\n");
+  if (kind === "function") {
+    const parsed = parseFile("bindings.ts", source);
+    expect(parsed.map(({ chunkType }) => chunkType)).toEqual(["export_statement", "function"]);
+  }
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
     return Response.json({ data: input.map((text) => ({
-      embedding: text.includes("private binding body") && !text.includes("return run();")
-        ? [0.8, 0.6, 0, 0]
-        : [1, 0, 0, 0],
+      embedding: text.includes("firstNeighbor") ? [0.96, 0.28, 0, 0]
+        : text.includes("secondNeighbor") ? [0.6, 0.8, 0, 0]
+        : text.includes("private binding body") && !text.includes("return run();")
+          ? (kind === "function" && text.includes("export default") ? [0.8, 0.6, 0, 0]
+            : kind === "function" ? [1, 0, 0, 0] : [0.8, 0.6, 0, 0])
+          : [1, 0, 0, 0],
     })) });
   });
   try {
@@ -1507,15 +1513,95 @@ it.each([
       ["codebase_search", { query: "compare independent behavior" }],
       ["find_similar", { code: "compare independent behavior" }],
     ] as const) {
+      const retrieve = async (chunkType?: "function", limit = 10) => {
+        const result = await client!.callTool({ name, arguments: { ...input, chunkType, limit } });
+        const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
+        expect(result.isError, text).not.toBe(true);
+        return [...text.matchAll(/^\[\d+\] (\w+) "(\w+)" in .*[/\\](?:bindings|first|second)\.ts:(\d+-\d+)\b[^\n]*\((?:score|similarity): ([\d.%]+)\)/gm)]
+          .map(([, kind, symbol, span, score]) => ({ kind, symbol, span, score }));
+      };
+      const baseline = await retrieve();
+      expect(baseline, name).toEqual([
+        { kind, symbol: "shared", span, score: name === "codebase_search" ? "1.00" : "100.0%" },
+        { kind: "function_declaration", symbol: "firstNeighbor", span: "1-1", score: name === "codebase_search" ? "0.96" : "96.0%" },
+        { kind: "function_declaration", symbol: "secondNeighbor", span: "1-1", score: name === "codebase_search" ? "0.60" : "60.0%" },
+      ]);
+      const expected = keepExpression ? [
+        ...baseline.slice(0, 2),
+        { kind: "function", symbol: "shared", span, score: name === "codebase_search" ? "0.80" : "80.0%" },
+        baseline[2],
+      ] : baseline;
+      expect.soft(await retrieve("function"), name).toEqual(expected);
+      expect.soft(await retrieve("function", 2), name).toEqual(expected.slice(0, 2));
+      if (keepExpression) {
+        const bindings = path.join(root, "bindings.ts");
+        fs.unlinkSync(bindings);
+        try {
+          expect.soft(await retrieve("function"), `${name}: verified retained export and nested expression`)
+            .toEqual(expected);
+        } finally {
+          fs.writeFileSync(bindings, source);
+        }
+      }
+    }
+  } finally {
+    fetch.mockRestore();
+  }
+});
+
+it("recognizes an indexed split export with a dropped opening window only from original syntax", async () => {
+  const root = fs.realpathSync(rawRoot = fs.mkdtempSync(path.join(os.tmpdir(), "ocbi-mcp-dropped-opener-")));
+  const file = path.join(root, "dropped.ts");
+  const query = "dropped opener evidence";
+  const body = Array.from({ length: 10 }, (_, line) =>
+    `  console.log("${query} ${line} ${"x".repeat(220)}");`).join("\n");
+  const source = `export function f() {\n${"\n".repeat(11)}${body}\n}\n`;
+  fs.writeFileSync(file, source);
+  const fixtureConfig = parseConfig({
+    embeddingProvider: "custom",
+    customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+    include: ["**/*.ts"],
+    indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: 0.6, includeContext: false },
+  });
+  let writing = true;
+  const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+    const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+    if (!writing) expect(input).toEqual([query]);
+    return Response.json({ data: input.map(() => ({ embedding: [1, 0, 0, 0] })) });
+  });
+  try {
+    key = getIndexerCacheKey(root, host);
+    server = createMcpServer(root, fixtureConfig, host);
+    await getIndexerForProject(root, host).index();
+    writing = false;
+    client = new Client({ name: "dropped-opener-test", version: "1.0.0" });
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+    const continuation = /export_statement "f" in .*[/\\]dropped\.ts:10-21\b/;
+    const opening = /export_statement "f" in .*[/\\]dropped\.ts:1-12\b/;
+    for (const [name, input] of [
+      ["codebase_search", { query }], ["find_similar", { code: query }],
+    ] as const) {
       const retrieve = async (chunkType?: "function") => {
         const result = await client!.callTool({ name, arguments: { ...input, chunkType, limit: 10 } });
         const text = result.content.flatMap((item) => item.type === "text" ? [item.text] : []).join("\n");
         expect(result.isError, text).not.toBe(true);
-        return [...text.matchAll(/^\[\d+\] (\w+) "shared" in .*[/\\]bindings\.ts:(\d+-\d+)\b/gm)]
-          .map(([, kind, span]) => `${kind}:${span}`);
+        return text;
       };
-      expect(await retrieve(), name).toEqual([`${kind}:${span}`]);
-      expect(await retrieve("function"), name).toEqual([`${kind}:${span}`, `function:${innerSpan}`]);
+      fs.writeFileSync(file, source);
+      const unfiltered = await retrieve();
+      expect(unfiltered, name).toMatch(continuation);
+      expect(unfiltered, name).not.toMatch(opening);
+      expect.soft(await retrieve("function"), name).toMatch(continuation);
+      fs.writeFileSync(file, source.replace("export function f() {", "export class f { static {").replace(/\n}\n$/, "\n}}\n"));
+      expect(await retrieve(), `${name}: changed source still has indexed row`).toMatch(continuation);
+      expect.soft(await retrieve("function"), `${name}: changed opener`).not.toMatch(continuation);
+      fs.writeFileSync(file, source.replace("export function f() {", "export function f(x) {"));
+      expect.soft(await retrieve("function"), `${name}: unauthenticated function opener`).not.toMatch(continuation);
+      fs.unlinkSync(file);
+      expect(await retrieve(), `${name}: missing source still has indexed row`).toMatch(continuation);
+      expect.soft(await retrieve("function"), `${name}: missing opener`).not.toMatch(continuation);
     }
   } finally {
     fetch.mockRestore();

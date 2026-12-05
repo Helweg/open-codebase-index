@@ -108,6 +108,7 @@ async function loadSource(sourcePath: string): Promise<LoadedSource> {
 export class FunctionWrapperFilter {
   private allBranches: string[] | undefined;
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
+  private readonly distinctByFile = new Map<string, ReadonlySet<string>>();
   private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
   private readonly replay = new native.IndexedFunctionReplay();
 
@@ -199,6 +200,24 @@ export class FunctionWrapperFilter {
     return found;
   }
 
+  get distinctFunctionDedup(): ((a: RankedCandidate, b: RankedCandidate) => boolean) | undefined {
+    return this.distinctByFile.size > 0 ? this.keepDistinctFunction : undefined;
+  }
+
+  private readonly keepDistinctFunction = (a: RankedCandidate, b: RankedCandidate): boolean => {
+    const firstKind: string = a.metadata.chunkType;
+    const firstIsExport = firstKind === "export_statement";
+    const exported = firstIsExport ? a : b;
+    const expression = firstIsExport ? b : a;
+    const outer = exported.metadata;
+    const inner = expression.metadata;
+    const outerKind: string = outer.chunkType;
+    return exported.id !== expression.id
+      && outerKind === "export_statement" && inner.chunkType === "function"
+      && outer.filePath === inner.filePath && outer.hash !== inner.hash
+      && this.distinctByFile.get(outer.filePath)?.has(`${wrapperKey(outer)}\0${wrapperKey(inner)}`) === true;
+  };
+
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
     const [filtered] = await this.filterLanes(candidates);
     return filtered;
@@ -228,7 +247,7 @@ export class FunctionWrapperFilter {
             this.keysByFile.set(storedPath, NO_FUNCTION_WRAPPERS);
           }
         }
-        const proofs: Array<{ keys: string[]; replayBudgetExhausted: boolean }> =
+        const proofs: Array<{ keys: string[]; distinctExpressions: string[]; replayBudgetExhausted: boolean }> =
           this.replay.finish((file: number, snapshotIndex: number) => {
             const { storedPath, mayUseEmbedding } = queued[file];
             const chunks = this.loadProofChunks(storedPath, mayUseEmbedding);
@@ -236,9 +255,10 @@ export class FunctionWrapperFilter {
             return snapshot.rows.length === 0 ? null
               : { filePath: this.resolveSourcePath(storedPath), chunks, snapshot };
           });
-        for (const [index, { keys, replayBudgetExhausted }] of proofs.entries()) {
+        for (const [index, { keys, distinctExpressions, replayBudgetExhausted }] of proofs.entries()) {
           const { storedPath } = queued[index];
           this.keysByFile.set(storedPath, new Set(keys));
+          if (distinctExpressions.length > 0) this.distinctByFile.set(storedPath, new Set(distinctExpressions));
           if (replayBudgetExhausted) {
             this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath: storedPath });
           }
