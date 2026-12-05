@@ -15,6 +15,7 @@ type Scope = "project" | "global";
 type Mode = "hybrid" | "structural";
 
 const MODEL = "metadata-fixture-model";
+const NEXT_MODEL = "metadata-fixture-next-model";
 const ABORT_MESSAGE = "metadata-fixture-blocked-model-write";
 const CREATED = "2026-01-01T00:00:00.000Z";
 const UPDATED = "2026-01-02T00:00:00.000Z";
@@ -26,6 +27,7 @@ describe("persisted index metadata", () => {
   let indexPath: string;
   let projectHash: string;
   let embeddingInputs: string[];
+  let embeddingModels: string[];
   let failEmbeddings: boolean;
 
   function writeSource(symbol: string): void {
@@ -40,11 +42,13 @@ describe("persisted index metadata", () => {
     projectHash = hashContent(project).slice(0, 16);
     writeSource("originalMetadataSymbol");
     embeddingInputs = [];
+    embeddingModels = [];
     failEmbeddings = false;
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date(CREATED));
     vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
-      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      const { input, model } = JSON.parse(String(init?.body)) as { input: string[]; model: string };
+      embeddingModels.push(model);
       embeddingInputs.push(...input);
       if (failEmbeddings) {
         return Response.json({ error: "metadata-fixture embedding failure" }, { status: 500 });
@@ -62,25 +66,28 @@ describe("persisted index metadata", () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  async function index(
-    mode: Mode,
-    scope: Scope,
-    onProgress?: ProgressCallback,
-  ): Promise<IndexStats> {
+  function createIndexer(mode: Mode, scope: Scope, model = MODEL, projectRoot = project): Indexer {
     const config = parseConfig({
       scope,
       embeddingProvider: "custom",
-      customProvider: { baseUrl: "http://localhost:11434/v1", model: MODEL, dimensions: 8 },
+      customProvider: { baseUrl: "http://localhost:11434/v1", model, dimensions: 8 },
       indexing: { mode, watchFiles: false, requireProjectMarker: false, autoGc: false, retries: 0 },
       include: ["**/*.ts"],
       exclude: [],
     });
-    const indexer = new Indexer(project, config, "jcode", { indexPath, checkpointIntervalChunks: 2000 });
+    return new Indexer(projectRoot, config, "jcode", { indexPath, checkpointIntervalChunks: 2000 });
+  }
+
+  async function usingIndexer<T>(indexer: Indexer, use: (indexer: Indexer) => Promise<T>): Promise<T> {
     try {
-      return await indexer.index(onProgress);
+      return await use(indexer);
     } finally {
       await indexer.close();
     }
+  }
+
+  function index(mode: Mode, scope: Scope, onProgress?: ProgressCallback): Promise<IndexStats> {
+    return usingIndexer(createIndexer(mode, scope), (indexer) => indexer.index(onProgress));
   }
 
   function withDatabase<T>(mode: Mode, readOnly: boolean, use: (db: DatabaseSync) => T): T {
@@ -184,6 +191,96 @@ describe("persisted index metadata", () => {
     vi.setSystemTime(new Date(RECREATED));
     expect((await index("hybrid", "project")).totalChunks).toBe(0);
     expectTimestamps("hybrid", RECREATED, RECREATED);
+  });
+
+  it.each(["project", "global"] as const)("adopts a same-provider model in an empty %s index", async (scope) => {
+    fs.unlinkSync(path.join(project, "source.ts"));
+    expect(await index("hybrid", scope)).toMatchObject({ totalFiles: 0, indexedChunks: 0 });
+    expect(embeddingModels).toEqual([]);
+    expect(readMetadata("hybrid")).toMatchObject({ "index.embeddingModel": MODEL });
+
+    writeSource("newModelSymbol");
+    await usingIndexer(createIndexer("hybrid", scope, NEXT_MODEL), async (indexer) => {
+      expect(await indexer.index()).toMatchObject({ indexedChunks: 1, failedChunks: 0 });
+    });
+    expect(embeddingInputs).toEqual([expect.stringContaining("newModelSymbol")]);
+    expect(embeddingModels).toEqual([NEXT_MODEL]);
+
+    await usingIndexer(createIndexer("hybrid", scope, NEXT_MODEL), async (indexer) => {
+      expect(await indexer.getStatus()).toMatchObject({
+        indexed: true,
+        compatibility: { compatible: true, storedMetadata: { embeddingModel: NEXT_MODEL } },
+      });
+      expect(await indexer.search("newModelSymbol")).toEqual(expect.arrayContaining([
+        expect.objectContaining({ filePath: path.join(project, "source.ts") }),
+      ]));
+    });
+  });
+
+  it.each(["project", "shared", "shared catalog only"] as const)(
+    "rejects a same-provider model change with existing %s evidence",
+    async (storage) => {
+      const scope = storage === "project" ? "project" : "global";
+      const sibling = path.join(path.dirname(project), "sibling");
+      expect(await index("hybrid", scope)).toMatchObject({ indexedChunks: 1 });
+      if (scope === "global") {
+        fs.mkdirSync(sibling);
+        fs.writeFileSync(path.join(sibling, "sibling.ts"), "export function siblingSymbol() {}");
+      }
+
+      if (storage === "shared catalog only") {
+        // Retain the real sibling symbol catalog, with no vectors, hashes, or cached embeddings.
+        for (const artifact of ["vectors", "vectors.meta.json", "file-hashes.json", "inverted-index.json"]) {
+          fs.rmSync(path.join(indexPath, artifact), { force: true });
+        }
+        withDatabase("hybrid", false, (db) => {
+          db.exec("DELETE FROM embeddings; DELETE FROM branch_chunks; DELETE FROM chunks;");
+        });
+      }
+      embeddingModels.length = 0;
+      const attemptRoot = scope === "global" ? sibling : project;
+      await usingIndexer(createIndexer("hybrid", scope, NEXT_MODEL, attemptRoot), async (indexer) => {
+        const status = await indexer.getStatus();
+        if (scope === "global") expect(status.branchReadiness?.activeCatalogChunkCount).toBe(0);
+        if (storage === "shared catalog only") expect(status.vectorCount).toBe(0);
+        await expect(indexer.index()).rejects.toThrow("Model mismatch");
+      });
+      expect(embeddingModels).toEqual([]);
+
+      await usingIndexer(createIndexer("hybrid", scope), async (indexer) => {
+        expect(await indexer.getStatus()).toMatchObject({
+          compatibility: { compatible: true, storedMetadata: { embeddingModel: MODEL } },
+        });
+        if (storage === "shared catalog only") {
+          expect(await indexer.getSymbolsForBranch()).toEqual(expect.arrayContaining([
+            expect.objectContaining({ name: "originalMetadataSymbol" }),
+          ]));
+        } else {
+          expect(await indexer.search("originalMetadataSymbol")).toEqual(expect.arrayContaining([
+            expect.objectContaining({ filePath: path.join(project, "source.ts") }),
+          ]));
+        }
+      });
+    },
+  );
+
+  it.each([
+    ["namespaced file proof", "file-hashes.1234567890abcdef.json", '{"older-branch.ts":"prior-hash"}'],
+    ["unreadable file proof", "file-hashes.json", "{truncated"],
+    ["unreadable keyword snapshot", "inverted-index.json", "{truncated"],
+  ])("rejects a same-provider model change with a %s even without a catalog", async (_, name, data) => {
+    fs.unlinkSync(path.join(project, "source.ts"));
+    expect(await index("hybrid", "project")).toMatchObject({ totalFiles: 0, indexedChunks: 0 });
+    const proofPath = path.join(indexPath, name);
+    fs.writeFileSync(proofPath, data);
+    writeSource("blockedModelSymbol");
+
+    await usingIndexer(createIndexer("hybrid", "project", NEXT_MODEL), async (indexer) => {
+      await expect(indexer.index()).rejects.toThrow("Model mismatch");
+    });
+    expect(embeddingModels).toEqual([]);
+    expect(fs.readFileSync(proofPath, "utf8")).toBe(data);
+    expect(readMetadata("hybrid")).toMatchObject({ "index.embeddingModel": MODEL });
   });
 
   function globalMigrationKeys() {
