@@ -83,6 +83,11 @@ export class Database {
     return this.inner.getEmbedding(contentHash) ?? null;
   }
 
+  getEmbeddingTextsForFile(filePath: string): Record<string, string | undefined> {
+    this.throwIfClosed();
+    return this.inner.getEmbeddingTextsForFile(filePath);
+  }
+
   upsertEmbedding(
     contentHash: string,
     embedding: Buffer,

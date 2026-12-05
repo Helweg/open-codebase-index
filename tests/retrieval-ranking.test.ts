@@ -20,6 +20,7 @@ import {
 } from "../src/indexer/index.js";
 import { parseConfig } from "../src/config/schema.js";
 import { analyzeQueryIntent } from "../src/indexer/intent-aware-ranking.js";
+import { rankHybridFunctionResults } from "../src/indexer/search-ranking.js";
 import { OperationCancelledError } from "../src/utils/operation-control.js";
 
 type Candidate = { id: string; score: number; metadata: ChunkMetadata };
@@ -90,6 +91,79 @@ describe("retrieval ranking", () => {
     ];
     const ranked = rankSemanticOnlyResults("page marker", candidates, { rerankTopN: 10, limit: 10 });
     expect(ranked.map((candidate) => candidate.id)).toEqual(expectedIds);
+  });
+
+  it("keeps distinct expressions in filtered hybrid evidence without moving existing rank and diversity slots", () => {
+    const candidates: Candidate[] = [
+      { id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer" }) },
+      { id: "inner", score: 0.9, metadata: meta({
+        chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "body",
+      }) },
+      { id: "duplicate", score: 0.8, metadata: meta({ chunkType: "function", name: "outer" }) },
+      { id: "duplicate-inner", score: 0.75, metadata: meta({
+        chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "body",
+      }) },
+      { id: "later", score: 0.7, metadata: meta({
+        chunkType: "function_declaration", name: "later", startLine: 20, endLine: 21, hash: "later",
+      }) },
+      { id: "other", score: 0.6, metadata: meta({
+        chunkType: "function_declaration", name: "other", filePath: "/repo/src/other.ts",
+      }) },
+    ];
+    const options = { fusionStrategy: "weighted", hybridWeight: 0, rrfK: 60, rerankTopN: 1, limit: 5 } as const;
+    const keyword: Candidate[] = [];
+    const query = "examples for comparable code";
+    expect(rankHybridResults(query, candidates, keyword, options).map(({ id }) => id))
+      .toEqual(["export", "other", "later"]);
+    expect(rankHybridFunctionResults(query, candidates, keyword, options).candidates.map(({ id }) => id))
+      .toEqual(["export", "other", "later", "inner"]);
+  });
+
+  it("keeps an independently eligible function's conceptual RRF lane credit above the search cutoff", () => {
+    const exported: Candidate = {
+      id: "export", score: 1, metadata: meta({ chunkType: "export_statement", name: "outer", hash: "wrapper" }),
+    };
+    const inner: Candidate = {
+      id: "inner", score: 0.9,
+      metadata: meta({ chunkType: "function", name: "outer", startLine: 3, endLine: 3, hash: "expression" }),
+    };
+    const keyword: Candidate = {
+      id: "keyword", score: 1, metadata: meta({ chunkType: "function_declaration", filePath: "/repo/src/other.ts" }),
+    };
+    const options = { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 1, limit: 5, hybridWeight: 0.4 } as const;
+    const query = "prevent concurrent processes from changing shared state";
+    const minScore = 0.6;
+    const unfiltered = rankHybridResults(query, [exported, inner], [keyword], options);
+    const { candidates: filtered } = rankHybridFunctionResults(query, [exported, inner], [keyword], options);
+    expect(filtered.filter(({ score }) => score >= minScore).map(({ id }) => id))
+      .toEqual([...unfiltered.map(({ id }) => id), "inner"]);
+    expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
+    expect(filtered.filter(({ id }) => id !== "inner")).toEqual(unfiltered);
+  });
+
+  it("restores displaced lane credit without taking an unrelated candidate's top-N rerank slot", () => {
+    const generated = "/repo/generated/bindings.ts";
+    const semantic: Candidate[] = [
+      { id: "export", score: 1, metadata: meta({
+        filePath: generated, chunkType: "export_statement", name: "shared", hash: "wrapper",
+      }) },
+      { id: "inner", score: 0.9, metadata: meta({
+        filePath: generated, chunkType: "function", name: "shared", startLine: 3, endLine: 3, hash: "body",
+      }) },
+      { id: "A", score: 0.65, metadata: meta({
+        filePath: "/repo/src/semantic.ts", chunkType: "function_declaration",
+      }) },
+    ];
+    const keyword: Candidate[] = [{ id: "K", score: 1, metadata: meta({
+      filePath: "/repo/src/keyword.ts", chunkType: "function_declaration",
+    }) }];
+    const options = { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, limit: 2, hybridWeight: 0.4 } as const;
+    const query = "prevent concurrent processes from changing shared state";
+    const baseline = rankHybridResults(query, semantic, keyword, options);
+    const { candidates: filtered } = rankHybridFunctionResults(query, semantic, keyword, options);
+    expect(filtered.filter(({ score }) => score >= 0.6).slice(0, 2).map(({ id }) => id)).toEqual(["K", "A"]);
+    expect(filtered.filter(({ id }) => id !== "inner")).toEqual(baseline);
+    expect(filtered.find(({ id }) => id === "inner")?.score).toBeCloseTo(0.983871);
   });
 
   it("fuses hybrid results using RRF rank ordering", () => {
@@ -881,9 +955,7 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: thirdPath, name: "thirdThing", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(query: string, items: Candidate[]): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("find third thing", candidates);
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"]("find third thing", { candidates });
 
     expect(reranked.map((candidate) => candidate.id)).toEqual(["third", "first", "second"]);
     expect(rerankBody?.documents?.[0]).toContain("snippet:");
@@ -930,9 +1002,7 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: thirdPath, name: "thirdThing", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(query: string, items: Candidate[]): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("find third thing", candidates);
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"]("find third thing", { candidates });
 
     expect(reranked.map((candidate) => candidate.id)).toEqual(["first", "second", "third"]);
     globalThis.fetch = fetchSpy;
@@ -981,13 +1051,9 @@ describe("retrieval ranking", () => {
 
     try {
       const controller = new AbortController();
-      const reranking = (indexer as unknown as {
-        rerankCandidatesWithApi(
-          query: string,
-          items: Candidate[],
-          options?: { signal?: AbortSignal },
-        ): Promise<Candidate[]>;
-      }).rerankCandidatesWithApi("find first thing", candidates, { signal: controller.signal });
+      const reranking = indexer["rerankCandidatesWithApi"]("find first thing", { candidates }, {
+        signal: controller.signal,
+      });
       await requestStarted;
       controller.abort();
 
@@ -1039,15 +1105,9 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: "/repo/README.md", name: "docs", chunkType: "other", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("where is rankHybridResults implementation", candidates, {
-      hasIdentifierHints: true,
-    });
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"](
+      "where is rankHybridResults implementation", { candidates }, { hasIdentifierHints: true },
+    );
 
     expect(rerankCalled).toBe(false);
     expect(reranked.map((candidate) => candidate.id)).toEqual(["first", "second", "third"]);
@@ -1096,20 +1156,9 @@ describe("retrieval ranking", () => {
     ];
     const setPhase = vi.fn(async () => undefined);
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: {
-          definitionIntent?: boolean;
-          hasIdentifierHints?: boolean;
-          setPhase?: (phase: string) => void | Promise<void>;
-        }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("rankHybridResults documentation guide", candidates, {
-      hasIdentifierHints: true,
-      setPhase,
-    });
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"](
+      "rankHybridResults documentation guide", { candidates }, { hasIdentifierHints: true, setPhase },
+    );
 
     expect(rerankCalled).toBe(true);
     expect(reranked.map((candidate) => candidate.id)).toEqual(["docs-guide", "docs-readme", "impl"]);
@@ -1162,13 +1211,7 @@ describe("retrieval ranking", () => {
       { id: "fileB", score: 0.93, metadata: meta({ filePath: fileB, name: "loadSession", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("auth flow", candidates);
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"]("auth flow", { candidates });
 
     expect(reranked.map((candidate) => candidate.id).slice(0, 2)).toEqual(["fileA-1", "fileB"]);
     globalThis.fetch = fetchSpy;
@@ -1214,13 +1257,7 @@ describe("retrieval ranking", () => {
       { id: "different-symbol", score: 0.93, metadata: meta({ filePath: authFile, name: "refreshAuth", chunkType: "function", startLine: 4, endLine: 6 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("auth flow", candidates);
+    const { candidates: reranked } = await indexer["rerankCandidatesWithApi"]("auth flow", { candidates });
 
     expect(reranked.map((candidate) => candidate.id).slice(0, 2)).toEqual(["same-symbol-1", "different-symbol"]);
     globalThis.fetch = fetchSpy;

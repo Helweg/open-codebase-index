@@ -249,6 +249,365 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     );
   });
 
+  it.each([
+    { firstKind: "function", firstSource: "function firstCandidate() { return 1; }\n",
+      functionHits: ["first.ts", "second.ts", "third.ts"] },
+    { firstKind: "class", firstSource: "class firstCandidate { readonly control = 'original first vector hit'; }\n",
+      functionHits: ["second.ts", "third.ts"] },
+  ])("keeps a first-ranked $firstKind in its similarity rerank slot", async ({ firstSource, functionHits }) => {
+    const root = path.join(tempDir, "similarity");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "first.ts"), firstSource);
+    fs.writeFileSync(path.join(root, "second.ts"), "const b=function secondCandidate(){};\n");
+    fs.writeFileSync(path.join(root, "third.ts"), "const c=function exactThirdCandidate(){};\n");
+    // Docs intent boosts a name match only inside the rerank window; unlike
+    // identifier-only queries, it does not promote exact matches from the tail.
+    const query = "examples for exactThirdCandidate";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("firstCandidate") ? [1, 0, 0, 0]
+          : text.includes("secondCandidate") ? [0.8, 0.6, 0, 0]
+          : [0.6, 0.8, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 2 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const paths = async (options: { excludeFile?: string; chunkType?: string }) =>
+      (await indexer.findSimilar(query, 3, { filterByBranch: false, ...options }))
+        .map((result) => path.basename(result.filePath));
+    expect(await paths({})).toEqual(["first.ts", "second.ts", "third.ts"]);
+    expect(await paths({ chunkType: "function" })).toEqual(functionHits);
+    const excludeFirst = { excludeFile: path.join(root, "first.ts") };
+    expect(await paths(excludeFirst)).toEqual(["second.ts", "third.ts"]);
+    expect(await paths({ ...excludeFirst, chunkType: "function" })).toEqual(["second.ts", "third.ts"]);
+  });
+
+  it("preserves similarity file-diversity slots when filtering disjoint function evidence", async () => {
+    const root = path.join(tempDir, "diversity");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "a.ts"),
+      "class FirstClass { readonly control = 'original first vector hit'; }\n\nfunction laterA() { return 1; }\n");
+    fs.writeFileSync(path.join(root, "b.ts"), "function firstB() { return 2; }\n");
+    fs.writeFileSync(path.join(root, "c.ts"), "function firstC() { return 3; }\n");
+    const query = "examples for diversity";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("FirstClass") ? [1, 0, 0, 0]
+          : text.includes("firstB") ? [0.8, 0.6, 0, 0]
+          : text.includes("laterA") ? [0.6, 0.8, 0, 0]
+          : [0.28, 0.96, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 1 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const paths = async (limit: number, chunkType?: string) =>
+      (await indexer.findSimilar(query, limit, { filterByBranch: false, chunkType }))
+        .map((result) => path.basename(result.filePath));
+    expect(await paths(4)).toEqual(["a.ts", "b.ts", "c.ts", "a.ts"]);
+    expect.soft(await paths(4, "function")).toEqual(["b.ts", "c.ts", "a.ts"]);
+    expect.soft(await paths(2, "function")).toEqual(["b.ts", "c.ts"]);
+  });
+
+  it("recovers both named expressions from one weak similarity slot without moving other hits", async () => {
+    const root = path.join(tempDir, "collision");
+    fs.mkdirSync(root);
+    fs.writeFileSync(path.join(root, "pair.ts"),
+      "const first = function firstExpression() { return 1; },\n"
+      + "  second = function secondExpression() { return 2; };\n");
+    fs.writeFileSync(path.join(root, "other.ts"), "function independent() { return 3; }\n");
+    const query = "examples for comparable code";
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("const first = function firstExpression") ? [1, 0, 0, 0]
+          : text.includes("function firstExpression") ? [0.8, 0.6, 0, 0]
+          : text.includes("function secondExpression") ? [0.6, 0.8, 0, 0]
+          : [0.28, 0.96, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["**/*.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { minScore: 0, rerankTopN: 1 },
+    });
+    const indexer = new Indexer(root, config);
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const hits = async (limit: number, chunkType?: string) =>
+      (await indexer.findSimilar(query, limit, { filterByBranch: false, chunkType }))
+        .map(({ chunkType: kind, name }) => [kind, name]);
+    expect(await hits(4)).toEqual([["lexical_declaration", undefined], ["function_declaration", "independent"]]);
+    expect.soft(await hits(4, "function")).toEqual([
+      ["function", "firstExpression"], ["function_declaration", "independent"], ["function", "secondExpression"],
+    ]);
+    expect.soft(await hits(2, "function")).toEqual([
+      ["function", "firstExpression"], ["function_declaration", "independent"],
+    ]);
+  });
+
+  it("uses only the declaration's snapshot to distinguish short Python functions from methods", async () => {
+    const root = path.join(tempDir, "python-branches");
+    fs.mkdirSync(root);
+    const git = (...args: string[]) => execFileSync("git", args, { cwd: root, stdio: "pipe" });
+    const file = path.join(root, "ownership.py");
+    git("init", "-b", "free");
+    git("config", "user.name", "Fixture");
+    git("config", "user.email", "fixture@example.test");
+    fs.writeFileSync(file, "\n\ndef short_free():\n    pass\n");
+    git("add", "ownership.py");
+    git("commit", "-m", "Index a top-level function");
+    const config = parseConfig({
+      indexing: { mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      include: ["**/*.py"],
+    });
+    const writer = new Indexer(root, config);
+    try {
+      await writer.index();
+    } finally {
+      await writer.close();
+    }
+
+    git("checkout", "-b", "owned");
+    fs.writeFileSync(file, "class CoveringClass:\n    marker = 'owner range starts above the other function'\n"
+      + "    def short_method(self):\n        pass\n\n    marker2 = 'owner range ends below the other function'\n");
+    git("add", "ownership.py");
+    git("commit", "-m", "Index a separate class snapshot");
+    const reader = new Indexer(root, config);
+    _indexers.push(reader);
+    await reader.index();
+    const search = (query: string, chunkType?: string) =>
+      reader.search(query, 10, { filterByBranch: false, metadataOnly: true, chunkType });
+    expect(await search("short_free")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_free", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect.soft(await search("short_free", "function")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_free", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect(await search("short_method")).toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_method", chunkType: "function_definition", startLine: 3 }),
+    ]));
+    expect(await search("short_method", "function")).not.toEqual(expect.arrayContaining([
+      expect.objectContaining({ name: "short_method" }),
+    ]));
+  });
+
+  it("keeps the third hybrid hit's restored function credit through identifier fusion and minScore", async () => {
+    const query = "prevent concurrent processes from changing shared state";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
+      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+    fs.writeFileSync(path.join(tempDir, "app/indexer/concurrent.ts"),
+      `function concurrent() { return "${query}"; }\n`);
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function outer")
+          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/wrapper.ts", "app/indexer/concurrent.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const traces: SearchTrace[] = [];
+    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
+    const baseline = await indexer.search(query, 3, options);
+    const filtered = await indexer.search(query, 3, {
+      ...options, chunkType: "function", trace: (trace) => traces.push(trace),
+    });
+    const [trace] = traces;
+    expect(trace?.semanticCandidates[1]).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(trace?.hybridCandidates[2]).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(trace?.tieredCandidates[0]).toMatchObject({ name: "concurrent", score: 1 });
+    expect(filtered.filter((item) => item.chunkType !== "function")).toEqual(baseline);
+    expect(filtered.at(-1)).toMatchObject({ name: "outer", chunkType: "function" });
+    expect(filtered.at(-1)?.score).toBeCloseTo(0.983871, 5);
+  });
+
+  it.each(["success", "failure"] as const)("keeps displaced hybrid credit and order on external reranker %s", async (outcome) => {
+    const query = "prevent concurrent processes from changing shared state";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/changing.ts"),
+      'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+    fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
+      `function independent() { return "${query}"; }\n`);
+    let rerankRequests = 0;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/rerank")) {
+        rerankRequests++;
+        if (outcome === "failure") return new Response("unavailable", { status: 500 });
+        const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+        // Prefer the expression over the higher-scoring unrelated hit. The
+        // provider's low numeric relevance must not replace the search score.
+        const expression = documents.findIndex((text) =>
+          text.includes("\nchunk_type: function\n") && text.includes("\nname: outer\n"));
+        return Response.json({ results: [{ index: expression, relevance_score: 0.1 }] });
+      }
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function outer")
+          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/changing.ts", "app/indexer/independent.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 3, minScore: 0.98 },
+      reranker: { enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 3 },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const traces: SearchTrace[] = [];
+    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true, chunkType: "function" };
+    const filtered = await indexer.search(query, 3, { ...options, trace: (trace) => traces.push(trace) });
+    expect(rerankRequests).toBeGreaterThan(0);
+    if (outcome === "success") {
+      expect(traces[0]?.postExternalRerankCandidates[0]).toMatchObject({ name: "outer", chunkType: "function" });
+    }
+    const expression = { name: "outer", score: expect.closeTo(0.983871, 5) };
+    const independent = { name: "independent", score: 1 };
+    expect(filtered.map(({ name, score }) => ({ name, score })))
+      .toEqual(outcome === "success" ? [expression, independent] : [independent, expression]);
+    if (outcome === "failure") {
+      expect((await indexer.search(query, 1, options)).map(({ name, score }) => ({ name, score })))
+        .toEqual([independent]);
+    }
+  });
+
+  it.each(["partial", "empty", "outside shortlist"] as const)(
+    "keeps baseline evidence when recovered overflow is unranked (%s)",
+    async (outcome) => {
+      const query = "prevent concurrent processes from changing shared state";
+      fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
+        'export function outer() {\n  const run = function outer() { return "inline marker"; };\n  return run();\n}\n');
+      fs.writeFileSync(path.join(tempDir, "app/indexer/independent.ts"),
+        `function independentOne() { return "${query}"; }\n\n`
+        + 'function independentTwo() { return "other evidence about process coordination"; }\n');
+      const shortlists: string[][] = [];
+      fetchSpy.mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/rerank")) {
+          const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+          shortlists.push(documents);
+          const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
+          return Response.json({ results: outcome === "empty" ? [] : [{ index: outer }] });
+        }
+        const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+        return Response.json({ data: input.map((text) => ({
+          embedding: text === query || text.includes("export function outer")
+            ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+        })) });
+      });
+      const config = parseConfig({
+        embeddingProvider: "custom",
+        customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+        reranker: {
+          enabled: true, provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1",
+          topN: outcome === "outside shortlist" ? 3 : 4,
+        },
+        include: ["app/indexer/wrapper.ts", "app/indexer/independent.ts"],
+        indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+        search: { fusionStrategy: "rrf", rrfK: 60, rerankTopN: 4, minScore: 0 },
+      });
+      const indexer = new Indexer(tempDir, config, "opencode");
+      _indexers.push(indexer);
+      await indexer.index();
+
+      const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
+      const baseline = await indexer.search(query, 3, options);
+      shortlists.length = 0;
+      const filtered = await indexer.search(query, 3, { ...options, chunkType: "function" });
+      expect(baseline.map(({ name }) => name).sort()).toEqual(["independentOne", "independentTwo", "outer"]);
+      expect(shortlists.flat().some((text) => text.includes("\nchunk_type: function\n")))
+        .toBe(outcome !== "outside shortlist");
+      expect(filtered).toEqual(baseline);
+    },
+  );
+
+  it.each([
+    "disabled", "definition skip", "HTTP 500", "partial", "ranked",
+  ] as const)("fills a function vacancy beyond the tiered candidate cap (%s)", async (outcome) => {
+    const query = "prevent concurrent processes from changing shared state";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/wrapper.ts"),
+      `export function outer() {\n  const run = function outer() { return "inline marker"; };\n  console.log("${query}");\n}\n`);
+    const fillerPaths = Array.from({ length: 7 }, (_, index) => `app/indexer/aux${index}.ts`);
+    for (const [index, file] of fillerPaths.entries()) {
+      fs.writeFileSync(path.join(tempDir, file), `function independent${index}() { return "unrelated filler"; }\n`);
+    }
+    let rerankRequested = false;
+    fetchSpy.mockImplementation(async (url, init) => {
+      if (String(url).endsWith("/rerank")) {
+        rerankRequested = true;
+        if (outcome === "HTTP 500") return new Response(null, { status: 500 });
+        const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+        const outer = documents.findIndex((text) => text.includes("\nchunk_type: export_statement\n"));
+        const expression = documents.findIndex((text) => text.includes("\nchunk_type: function\n") && text.includes("inline marker"));
+        const indices = outcome === "ranked" ? [expression, outer] : [outer];
+        return Response.json({ results: indices.filter((index) => index >= 0).map((index) => ({ index })) });
+      }
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function outer")
+          ? [1, 0, 0, 0] : text.includes("inline marker") ? [0.8, 0.6, 0, 0] : [0, 1, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      reranker: {
+        enabled: outcome !== "disabled", provider: "custom", model: "fixture", baseUrl: "https://rerank.example/v1", topN: 9,
+      },
+      include: ["app/indexer/wrapper.ts", ...fillerPaths],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 9, minScore: 0.75 },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const options = { filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: true };
+    const results = await indexer.search(query, 2, {
+      ...options, chunkType: "function", definitionIntent: outcome === "definition skip",
+    });
+    expect(rerankRequested).toBe(outcome !== "disabled" && outcome !== "definition skip");
+    // Native cosine similarity can round slightly below 1 for identical vectors.
+    const exported = { name: "outer", chunkType: "export_statement", startLine: 1, endLine: 4, score: expect.closeTo(1, 6) };
+    const expression = { name: "outer", chunkType: "function", startLine: 2, endLine: 2, score: expect.closeTo(0.8, 3) };
+    expect(results.map(({ name, chunkType, startLine, endLine, score }) => ({ name, chunkType, startLine, endLine, score })))
+      .toEqual(outcome === "ranked" ? [expression] : [exported, expression]);
+  });
+
   it("retains overflow source blocks as consumer-visible conceptual evidence without widening exact lookups", async () => {
     const query = "converter naming policy serialization";
     const sources = [
