@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, openSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
 import { createHash } from "node:crypto";
 import * as path from "path";
 import { performance } from "perf_hooks";
@@ -822,6 +822,7 @@ const INDEX_METADATA_VERSION = "1";
 const PROJECT_PATH_STORAGE_VERSION = "2";
 const GLOBAL_PATH_STORAGE_VERSION = "1";
 const EMBEDDING_STRATEGY_VERSION = "2";
+const RUNTIME_STATE_ARTIFACT_PATTERN = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
 type BranchMigrationVersionRecord = readonly [prefix: string, version: string];
 
 const BRANCH_MIGRATION_VERSIONS = {
@@ -4024,7 +4025,7 @@ export class Indexer {
       try {
         this.indexCompatibility = isStructural
           ? { compatible: true }
-          : this.validateIndexCompatibility(this.configuredProviderInfo!);
+          : this.validateIndexCompatibility(this.configuredProviderInfo!, undefined, issues.size > 0);
       } catch (error) {
         setIssue("database", this.getDatabaseReadIssueMessage(), error);
       }
@@ -4118,6 +4119,7 @@ export class Indexer {
     const dbPath = path.join(this.indexPath, "codebase.db");
     const readerDbPath = this.readOnlyDatabasePathOverride ?? dbPath;
     let dbIsNew = !existsSync(dbPath);
+    let unreadableKeywordSnapshot = false;
     const readerArtifactFingerprint = mode === "reader"
       ? this.captureReaderArtifactFingerprint()
       : null;
@@ -4167,9 +4169,7 @@ export class Indexer {
         this.invertedIndex.load();
       } catch (error) {
         if (isUnsupportedKeywordIndexVersion(error)) throw error;
-        if (existsSync(invertedIndexPath)) {
-          await fsPromises.unlink(invertedIndexPath);
-        }
+        unreadableKeywordSnapshot = existsSync(invertedIndexPath);
         this.invertedIndex = new InvertedIndex(invertedIndexPath);
       }
 
@@ -4263,7 +4263,19 @@ export class Indexer {
 
     this.loadFileHashCache();
 
-    this.indexCompatibility = this.validateIndexCompatibility(this.configuredProviderInfo);
+    this.indexCompatibility = this.validateIndexCompatibility(
+      this.configuredProviderInfo,
+      undefined,
+      unreadableKeywordSnapshot || this.readIssues.length > 0,
+    );
+    if (unreadableKeywordSnapshot && existsSync(invertedIndexPath)) {
+      if (this.indexCompatibility.code === IncompatibilityCode.MODEL_MISMATCH) {
+        // Keep the evidence for the later shared strategy compatibility check.
+        this.recordReadIssue("keyword", this.getKeywordReadIssueMessage());
+      } else {
+        await fsPromises.unlink(invertedIndexPath);
+      }
+    }
     if (!this.indexCompatibility.compatible) {
       this.logger.warn("Index compatibility issue detected", {
         reason: this.indexCompatibility.reason,
@@ -4560,10 +4572,9 @@ export class Indexer {
     if (!existsSync(this.indexPath)) return;
 
     const names = await fsPromises.readdir(this.indexPath);
-    const runtimeStatePattern = /^(?:file-hashes|failed-batches)(?:\.[a-f0-9]{16})?\.json$/;
     await Promise.all(
       names
-        .filter((name) => runtimeStatePattern.test(name))
+        .filter((name) => RUNTIME_STATE_ARTIFACT_PATTERN.test(name))
         .map((name) => fsPromises.rm(path.join(this.indexPath, name), { force: true })),
     );
   }
@@ -4669,6 +4680,35 @@ export class Indexer {
       || this.fileHashCache.size > 0;
   }
 
+  private isHybridStoreEmpty(): boolean {
+    if (!this.store || !this.database || !this.invertedIndex || this.store.count() !== 0
+      || this.invertedIndex.getDocumentCount() !== 0) {
+      return false;
+    }
+
+    try {
+      // Unlike per-project strategy ownership, the model and embedding cache
+      // are shared across every project and branch in this physical store.
+      const { embeddingCount, chunkCount, branchCount, symbolCount, callEdgeCount } = this.database.getStats();
+      if (embeddingCount || chunkCount || branchCount || symbolCount || callEdgeCount) return false;
+
+      for (const entry of readdirSync(this.indexPath, { withFileTypes: true })) {
+        if (!RUNTIME_STATE_ARTIFACT_PATTERN.test(entry.name)) continue;
+        // Failed batches are pending work, not an empty-store declaration.
+        if (!entry.isFile() || entry.name.startsWith("failed-batches")) return false;
+        const hashes: unknown = JSON.parse(readFileSync(path.join(this.indexPath, entry.name), "utf8"));
+        if (hashes === null || typeof hashes !== "object" || Array.isArray(hashes)
+          || Object.keys(hashes).length !== 0) {
+          return false;
+        }
+      }
+      return true;
+    } catch (error) {
+      this.logger.warn("Could not establish that the hybrid index is empty", { error: getErrorMessage(error) });
+      return false;
+    }
+  }
+
   private loadIndexMetadata(registrationAdmitted?: boolean): IndexMetadata | null {
     if (!this.database) return null;
 
@@ -4753,7 +4793,11 @@ export class Indexer {
     );
   }
 
-  private validateIndexCompatibility(provider: ConfiguredProviderInfo, registrationAdmitted?: boolean): IndexCompatibility {
+  private validateIndexCompatibility(
+    provider: ConfiguredProviderInfo,
+    registrationAdmitted?: boolean,
+    hasUnreadableArtifacts = this.readIssues.length > 0,
+  ): IndexCompatibility {
     const storedMetadata = this.loadIndexMetadata(registrationAdmitted);
 
     const storedPathStorageVersion = this.database?.getMetadata("index.pathStorageVersion")
@@ -4794,7 +4838,12 @@ export class Indexer {
       };
     }
 
-    if (storedMetadata.embeddingModel !== currentModel) {
+    if (storedMetadata.embeddingModel !== currentModel && (
+      storedMetadata.embeddingProvider !== currentProvider
+      || !storedMetadata.embeddingModel
+      || hasUnreadableArtifacts
+      || !this.isHybridStoreEmpty()
+    )) {
       return {
         compatible: false,
         code: IncompatibilityCode.MODEL_MISMATCH,
