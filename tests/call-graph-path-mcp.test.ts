@@ -880,15 +880,18 @@ it.each([
     customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
     include: ["**/*.ts"],
     indexing: { autoIndex: false, watchFiles: false, requireProjectMarker: false },
-    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: cutoff ? 1 : 0.6 },
+    search: { fusionStrategy: "weighted", hybridWeight: 0, minScore: cutoff ? 0 : 0.6 },
     debug: { enabled: true, logLevel: "debug", logSearch: true },
   });
   const fetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
     const { input } = JSON.parse(String(init?.body)) as { input: string[] };
     return Response.json({ data: input.map((text) => {
-      if (!text.includes(query)) return { embedding: [0, 1, 0, 0] };
-      if (cutoff && text !== query && !text.includes("later:")) return { embedding: [0.8, 0.6, 0, 0] };
-      return { embedding: [1, 0, 0, 0] };
+      if (!text.includes(query)) return { embedding: cutoff ? [-1, 0, 0, 0] : [0, 1, 0, 0] };
+      if (!cutoff || text === query) return { embedding: [1, 0, 0, 0] };
+      // Orthogonal vectors give an exact zero cosine score without depending on
+      // the native SIMD kernel rounding self-similarity to exactly one.
+      if (text.includes("later:")) return { embedding: [0, 1, 0, 0] };
+      return { embedding: [-0.8, 0.6, 0, 0] };
     }) });
   });
   try {
@@ -969,10 +972,10 @@ it.each([
         for (const { file } of early) {
           const distractors = wrappers.filter(({ metadata }) => metadata.filePath === file);
           expect(distractors).toHaveLength(4);
-          expect(distractors.every(({ score }) => score > 0 && score < 1)).toBe(true);
+          expect(distractors.every(({ score }) => score < 0), file).toBe(true);
         }
         const target = wrappers.filter(({ metadata }) => metadata.filePath === "z.ts");
-        expect(target.map(({ score }) => score)).toEqual([1, 1]);
+        expect(target.map(({ score }) => score)).toEqual([0, 0]);
         expect(proofFilter.mock.calls.flatMap(([inputs]) => inputs.map(({ id }) => id)).sort())
           .toEqual(target.map(({ id }) => id).sort());
         expect(filtered).toEqual(baseline);
