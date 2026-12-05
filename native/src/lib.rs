@@ -79,6 +79,113 @@ pub fn parse_files(
     .map_err(|e| Error::from_reason(e.to_string()))
 }
 
+#[napi(object)]
+pub struct IndexedFunctionChunk {
+    pub kind: String,
+    pub name: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub hash: String,
+    pub source: Option<String>,
+    pub embedding_text: Option<String>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionWitness {
+    pub id: String,
+    pub prefix: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionSnapshot {
+    pub rows: Vec<u32>,
+    pub witnesses: Vec<IndexedFunctionWitness>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionReplayInput {
+    pub file_path: String,
+    pub chunks: Vec<IndexedFunctionChunk>,
+    pub snapshot: IndexedFunctionSnapshot,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionProof {
+    pub keys: Vec<String>,
+    pub replay_budget_exhausted: bool,
+}
+
+/// One private replay meter per search or similarity request.
+#[napi]
+#[derive(Default)]
+pub struct IndexedFunctionReplay {
+    replay: parser::FunctionReplay,
+}
+
+#[napi]
+impl IndexedFunctionReplay {
+    #[napi(constructor)]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    #[napi]
+    pub fn queue(
+        &mut self,
+        file_path: String,
+        chunks: Vec<IndexedFunctionChunk>,
+        snapshots: Vec<IndexedFunctionSnapshot>,
+        source: Option<String>,
+    ) -> Result<()> {
+        let result = self
+            .replay
+            .queue(file_path, chunks, snapshots, source.as_deref());
+        if result.is_err() {
+            self.replay.discard();
+        }
+        result.map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn finish(
+        &mut self,
+        env: Env,
+        reload: Function<'_, (u32, u32), Option<IndexedFunctionReplayInput>>,
+    ) -> Result<Vec<IndexedFunctionProof>> {
+        let mut callback_error = None;
+        let result = self.replay.finish(|file, snapshot| {
+            // Release transient JS handles for each catalog reload, rather
+            // than keeping every reloaded input alive until finish returns.
+            env.run_in_scope(|| reload.call((file, snapshot)))
+                .map_err(|error| {
+                    callback_error = Some(error);
+                    anyhow::anyhow!("could not reload the indexed function snapshot")
+                })
+        });
+        if let Some(error) = callback_error {
+            return Err(error);
+        }
+        result.map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn pending_high_water(&self) -> u32 {
+        self.replay.pending_high_water()
+    }
+
+    #[napi]
+    pub fn pending_bytes(&self) -> u32 {
+        self.replay.pending_bytes()
+    }
+
+    #[napi]
+    pub fn discard(&mut self) {
+        self.replay.discard();
+    }
+}
+
 #[napi]
 pub fn hash_content(content: String) -> String {
     hasher::xxhash_content(&content)

@@ -206,6 +206,17 @@ impl Database {
     }
 
     #[napi]
+    pub fn get_embedding_texts_for_file(
+        &self,
+        file_path: String,
+    ) -> Result<std::collections::HashMap<String, String>> {
+        self.with_conn(|conn| {
+            db::get_embedding_texts_for_file(conn, &file_path)
+                .map_err(|e| Error::from_reason(e.to_string()))
+        })
+    }
+
+    #[napi]
     pub fn upsert_embedding(
         &self,
         content_hash: String,

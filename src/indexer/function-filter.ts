@@ -1,0 +1,266 @@
+import type { Database } from "../native/database.js";
+import type { ChunkMetadata, SymbolData } from "../native/types.js";
+import type { RankedCandidate } from "./search-ranking.js";
+import type { Logger } from "../utils/logger.js";
+import { constants } from "node:fs";
+import { open } from "node:fs/promises";
+import { native } from "../native/binding.js";
+import { indexedSymbolIdPrefix } from "./indexed-symbol-id.js";
+
+// A merged chunk keeps its leading kind. Only the Python and JS/TS kinds
+// that can retain a wrapper's fragments need provisional source verification.
+const JS_WRAPPER_PROOF_KINDS = {
+  export_statement: true,
+  method_definition: true,
+  class_declaration: true,
+  interface_declaration: true,
+  type_alias_declaration: true,
+  enum_declaration: true,
+  lexical_declaration: true,
+  expression_statement: true,
+  if_statement: true,
+  for_statement: true,
+  return_statement: true,
+  try_statement: true,
+  while_statement: true,
+  statement_block: true,
+  for_in_statement: true,
+};
+
+function isJavaScriptFamily(language: string): boolean {
+  return language === "typescript" || language === "tsx" || language === "javascript" || language === "jsx";
+}
+
+function needsFunctionProof(kind: string, language: string): boolean {
+  if (isJavaScriptFamily(language)) return Object.hasOwn(JS_WRAPPER_PROOF_KINDS, kind);
+  return language === "python" && (kind === "decorated_definition" || kind === "class_definition");
+}
+
+// Provisional candidates still need a syntax-bearing prefix with indexed bytes.
+export function matchesChunkType(metadata: ChunkMetadata, requested: string): boolean {
+  const kind: string = metadata.chunkType;
+  if (kind === requested) return true;
+  if (requested !== "function") return false;
+
+  switch (kind) {
+    case "function_declaration":
+      // Other grammars reuse this kind for methods, including Zig containers.
+      // Go and the JS family emit a distinct kind for methods.
+      return isJavaScriptFamily(metadata.language) || metadata.language === "go";
+    case "arrow_function":
+      return isJavaScriptFamily(metadata.language);
+    case "function_item":
+      // Rust impl and trait bodies are not emitted as standalone chunks.
+      // The symbol lane is not subject to that traversal rule.
+      return metadata.language === "rust";
+    case "function_definition":
+      // Other grammars reuse this kind for methods (including GDScript's
+      // implicit script class). Python symbol hits also need ownership checks.
+      return metadata.language === "python" || metadata.language === "bash"
+        || metadata.language === "c" || metadata.language === "php";
+    default:
+      return needsFunctionProof(kind, metadata.language);
+  }
+}
+
+export async function readRegularSource(sourcePath: string): Promise<string> {
+  // Opening a FIFO for reading without O_NONBLOCK can hang before fstat.
+  const file = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
+  try {
+    if (!(await file.stat()).isFile()) throw new Error("Source is not a regular file");
+    return await file.readFile("utf8");
+  } finally {
+    await file.close();
+  }
+}
+
+function wrapperKey({ chunkType, startLine, endLine, hash, name }: ChunkMetadata): string {
+  return `${chunkType}:${startLine}:${endLine}:${hash}:${name ?? ""}`;
+}
+
+function isEnclosedPythonFunction(declaration: SymbolData, symbols: readonly SymbolData[]): boolean {
+  return symbols.some((owner) =>
+    owner.id !== declaration.id
+    && (owner.kind === "class_definition" || owner.kind === "function_definition")
+    && (owner.startLine < declaration.startLine
+      || (owner.startLine === declaration.startLine && owner.startCol < declaration.startCol))
+    && (owner.endLine > declaration.endLine
+      || (owner.endLine === declaration.endLine && owner.endCol >= declaration.endCol)));
+}
+
+const NO_FUNCTION_WRAPPERS: ReadonlySet<string> = new Set();
+
+interface LoadedSource {
+  source?: string;
+  mayUseEmbedding: boolean;
+}
+
+async function loadSource(sourcePath: string): Promise<LoadedSource> {
+  try {
+    return { source: await readRegularSource(sourcePath), mayUseEmbedding: true };
+  } catch (error: unknown) {
+    return {
+      mayUseEmbedding: error instanceof Error && "code" in error && error.code === "ENOENT",
+    };
+  }
+}
+
+export class FunctionWrapperFilter {
+  private allBranches: string[] | undefined;
+  private readonly keysByFile = new Map<string, ReadonlySet<string>>();
+  private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
+  private readonly replay = new native.IndexedFunctionReplay();
+
+  constructor(
+    private readonly resolveSourcePath: (storedPath: string) => string,
+    private readonly database: Database,
+    private readonly branchKeys?: readonly string[],
+    private readonly logger?: Logger,
+  ) {}
+
+  private get branches(): readonly string[] {
+    return this.branchKeys ?? (this.allBranches ??= this.database.getAllBranches());
+  }
+
+  private getSnapshotSymbols(filePath: string, branch: string): SymbolData[] {
+    let snapshots = this.symbolsByFile.get(filePath);
+    if (!snapshots) {
+      snapshots = new Map();
+      this.symbolsByFile.set(filePath, snapshots);
+    }
+    let symbols = snapshots.get(branch);
+    if (!symbols) {
+      symbols = this.database.getSymbolsForFiles([filePath], branch);
+      snapshots.set(branch, symbols);
+    }
+    return symbols;
+  }
+
+  private loadProofChunks(storedPath: string, mayUseEmbedding: boolean) {
+    const chunks = this.database.getChunksByFile(storedPath).flatMap((chunk) =>
+      chunk.nodeType !== undefined && !chunk.documentKind
+        ? [{
+            chunkId: chunk.chunkId, kind: chunk.nodeType, name: chunk.name, startLine: chunk.startLine,
+            endLine: chunk.endLine, hash: chunk.contentHash, source: chunk.sourceText,
+          }]
+        : []);
+    if (chunks.length === 0) return chunks;
+
+    // A changed regular file cannot veto a complete indexed body. Do not
+    // treat a non-regular or inaccessible replacement as a deleted file.
+    const texts = mayUseEmbedding && chunks.some((chunk) => chunk.source === undefined)
+      ? this.database.getEmbeddingTextsForFile(storedPath)
+      : undefined;
+    return texts ? chunks.map((chunk) => ({
+      ...chunk, embeddingText: chunk.source === undefined ? texts[chunk.hash] : undefined,
+    })) : chunks;
+  }
+
+  private snapshotFor(storedPath: string, branch: string, chunks: readonly { chunkId: string }[]) {
+    const rows = chunks.flatMap(({ chunkId }, index) =>
+      this.database.chunkExistsOnBranch(branch, chunkId) ? [index] : []);
+    // All parser-derived symbol IDs bind the exact parser input, regardless
+    // of kind or ownership. Wrapper syntax, not the witness, classifies rows.
+    const witnesses = rows.length === 0 ? [] : this.database.getSymbolsForFiles([storedPath], branch)
+      .map((symbol) => ({
+        id: symbol.id, prefix: indexedSymbolIdPrefix(storedPath, symbol),
+        startLine: symbol.startLine, endLine: symbol.endLine,
+      }));
+    return { rows, witnesses };
+  }
+
+  private queueProof(
+    storedPath: string,
+    sourcePath: string,
+    { source, mayUseEmbedding }: LoadedSource,
+    branches: readonly string[],
+  ): boolean {
+    const proofChunks = this.loadProofChunks(storedPath, mayUseEmbedding);
+    if (proofChunks.length === 0 || (source === undefined
+      && !proofChunks.some((chunk) => chunk.source !== undefined
+        || ("embeddingText" in chunk && chunk.embeddingText !== undefined)))) {
+      return false;
+    }
+    const snapshots = branches.map((branch) => this.snapshotFor(storedPath, branch, proofChunks));
+    if (snapshots.every(({ rows }) => rows.length === 0)) return false;
+    this.replay.queue(sourcePath, proofChunks, snapshots, source);
+    return true;
+  }
+
+  private isFreePythonFunction(id: string, filePath: string): boolean {
+    let found = false;
+    for (const branch of this.branches) {
+      const symbols = this.getSnapshotSymbols(filePath, branch);
+      const declaration = symbols.find((symbol) => symbol.id === id);
+      if (!declaration) continue;
+      found = true;
+      if (isEnclosedPythonFunction(declaration, symbols)) return false;
+    }
+    return found;
+  }
+
+  async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
+    const [filtered] = await this.filterLanes(candidates);
+    return filtered;
+  }
+
+  async filterLanes(...lanes: RankedCandidate[][]): Promise<RankedCandidate[][]> {
+    let filesToRead: Set<string> | undefined;
+    for (const candidates of lanes) {
+      for (const { metadata } of candidates) {
+        if (needsFunctionProof(metadata.chunkType, metadata.language) && !this.keysByFile.has(metadata.filePath)) {
+          (filesToRead ??= new Set()).add(metadata.filePath);
+        }
+      }
+    }
+    if (filesToRead) {
+      const branches = [...this.branches].sort();
+      const queued: Array<{ storedPath: string; mayUseEmbedding: boolean }> = [];
+      try {
+        // Every eligible snapshot gets a first pass. The native scheduler
+        // reloads only continuations refused by the pending memory cap.
+        for (const storedPath of [...filesToRead].sort()) {
+          const sourcePath = this.resolveSourcePath(storedPath);
+          const loaded = await loadSource(sourcePath);
+          if (this.queueProof(storedPath, sourcePath, loaded, branches)) {
+            queued.push({ storedPath, mayUseEmbedding: loaded.mayUseEmbedding });
+          } else {
+            this.keysByFile.set(storedPath, NO_FUNCTION_WRAPPERS);
+          }
+        }
+        const proofs: Array<{ keys: string[]; replayBudgetExhausted: boolean }> =
+          this.replay.finish((file: number, snapshotIndex: number) => {
+            const { storedPath, mayUseEmbedding } = queued[file];
+            const chunks = this.loadProofChunks(storedPath, mayUseEmbedding);
+            const snapshot = this.snapshotFor(storedPath, branches[snapshotIndex], chunks);
+            return snapshot.rows.length === 0 ? null
+              : { filePath: this.resolveSourcePath(storedPath), chunks, snapshot };
+          });
+        for (const [index, { keys, replayBudgetExhausted }] of proofs.entries()) {
+          const { storedPath } = queued[index];
+          this.keysByFile.set(storedPath, new Set(keys));
+          if (replayBudgetExhausted) {
+            this.logger?.search("debug", "Legacy function replay budget exhausted", { filePath: storedPath });
+          }
+        }
+      } catch (error) {
+        this.replay.discard();
+        throw error;
+      }
+    }
+    const isEligible = ({ id, metadata }: RankedCandidate): boolean => {
+      const kind: string = metadata.chunkType;
+      // Symbol-only candidates can contain declarations that chunk traversal
+      // skipped. Python's indexed enclosing declarations distinguish methods
+      // and nested definitions from free functions without requiring source.
+      if (id === metadata.hash
+        && (kind === "function_definition" || kind === "function_item")) {
+        return kind === "function_definition" && metadata.language === "python"
+          && this.isFreePythonFunction(id, metadata.filePath);
+      }
+      return !needsFunctionProof(kind, metadata.language)
+        || this.keysByFile.get(metadata.filePath)?.has(wrapperKey(metadata)) === true;
+    };
+    return lanes.map((candidates) => candidates.filter(isEligible));
+  }
+}

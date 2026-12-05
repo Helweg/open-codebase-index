@@ -52,10 +52,13 @@ import {
   classifyQueryIntentRaw,
   diversifyCandidatesByFile,
   fuseResultsRrf,
+  rankHybridFunctionResults,
   rankHybridResults,
   rankSemanticOnlyResults,
+  restoreFunctionLaneScores,
   type RankedCandidate,
 } from "./search-ranking.js";
+import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
 export {
   applyCommunityBoost,
   fuseResultsRrf,
@@ -67,6 +70,7 @@ export {
 import { inferExactSymbolFromQuery } from "../tools/symbol-inference.js";
 import { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
 export { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
+import { indexedSymbolId } from "./indexed-symbol-id.js";
 import {
   buildDeterministicIdentifierPass,
   buildIdentifierDefinitionLane,
@@ -1251,20 +1255,27 @@ export function selectIndexableChunks<T extends { chunkType: string; documentLoc
   return selectChunksWithFileCoverage(indexableChunks, limit);
 }
 
+function matchesSearchPathFilters(
+  filePath: string,
+  options: Pick<SearchFilterOptions, "fileType" | "directory"> | undefined,
+  projectRoot: string,
+): boolean {
+  if (options?.fileType && !matchesFinalFileExtension(filePath, options.fileType)) {
+    return false;
+  }
+  return !options?.directory || isPathInCanonicalDirectory(filePath, options.directory, projectRoot);
+}
+
 function matchesHardSearchFilters(
   candidate: RankedCandidate,
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType && !matchesFinalFileExtension(candidate.metadata.filePath, options.fileType)) {
+  if (!matchesSearchPathFilters(candidate.metadata.filePath, options, projectRoot)) {
     return false;
   }
 
-  if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {
-    return false;
-  }
-
-  if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
+  if (options?.chunkType && !matchesChunkType(candidate.metadata, options.chunkType)) {
     return false;
   }
 
@@ -1520,14 +1531,8 @@ export class Indexer {
     return parsed.symbols
       .filter((parsedSymbol) => CALL_GRAPH_SYMBOL_CHUNK_TYPES.has(parsedSymbol.kind))
       .map((parsedSymbol) => {
-        // Keep the existing shared declaration ID format across languages.
-        // The namespace is historical; it does not select a resolver.
-        const symbolId = `sym_${hashContent(
-          `structural-js:shared:${parsed.path}:${parsedSymbol.name}:${parsedSymbol.kind}:`
-          + `${parsedSymbol.startLine}:${parsedSymbol.startCol}:${parsedSymbol.endLine}:${parsedSymbol.endCol}:${parsed.hash}`,
-        )}`;
         return {
-          id: symbolId,
+          id: indexedSymbolId(parsed.path, parsedSymbol, parsed.hash),
           filePath: parsed.path,
           name: parsedSymbol.name,
           kind: parsedSymbol.kind,
@@ -3187,18 +3192,20 @@ export class Indexer {
 
   private async rerankCandidatesWithApi(
     query: string,
-    candidates: RankedCandidate[],
+    ranking: { candidates: RankedCandidate[]; functionOverflowStart?: number },
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
+      requireRegularSource?: boolean;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
     }
-  ): Promise<RankedCandidate[]> {
+  ): Promise<{ candidates: RankedCandidate[]; functionOverflowStart?: number }> {
+    const { candidates, functionOverflowStart } = ranking;
     const reranker = this.config.reranker;
     if (!reranker || !reranker.enabled || candidates.length <= 1) {
-      return candidates;
+      return ranking;
     }
 
     const queryIntent = analyzeQueryIntent(query);
@@ -3206,17 +3213,23 @@ export class Indexer {
     const docIntent = queryIntent.primary === "docs";
 
     if (options?.definitionIntent === true) {
-      return candidates;
+      return ranking;
     }
 
     if (options?.hasIdentifierHints === true && preferSourcePaths && !docIntent) {
-      return candidates;
+      return ranking;
     }
 
     const topN = Math.min(reranker.topN, candidates.length);
     const markupContentCache: MarkupChunkContentCache = new Map();
     const head = candidates.slice(0, topN);
     const tail = candidates.slice(topN);
+    const overflowStart = functionOverflowStart ?? topN;
+    // The capped shortlist is a prefix: overflow can only use spare slots.
+    // Keep it out of band ordering and diversity unless the provider ranks it.
+    const unrankedOverflow = overflowStart < topN
+      ? new Set(head.slice(overflowStart).map(({ id }) => id))
+      : undefined;
     const grouped = new Map<ExternalRerankBand, RankedCandidate[]>([
       ["implementation", []],
       ["documentation", []],
@@ -3246,14 +3259,16 @@ export class Indexer {
         throwIfOperationAborted(options?.signal);
         const bandCandidates = grouped.get(band) ?? [];
         if (bandCandidates.length <= 1) {
-          rerankedHead.push(...bandCandidates);
+          if (bandCandidates[0] && !unrankedOverflow?.has(bandCandidates[0].id)) {
+            rerankedHead.push(bandCandidates[0]);
+          }
           continue;
         }
 
         const documents = await Promise.all(
           bandCandidates.map(async (candidate) => ({
             id: candidate.id,
-            text: await this.createRerankerDocumentText(candidate, markupContentCache),
+            text: await this.createRerankerDocumentText(candidate, markupContentCache, options?.requireRegularSource),
           }))
         );
         const rankedIds = await this.callExternalReranker(
@@ -3264,12 +3279,19 @@ export class Indexer {
           options?.setPhase,
         );
         if (rankedIds.length === 0) {
-          rerankedHead.push(...bandCandidates);
+          for (const candidate of bandCandidates) {
+            if (!unrankedOverflow?.has(candidate.id)) rerankedHead.push(candidate);
+          }
           continue;
         }
 
         const order = new Map(rankedIds.map((id, index) => [id, index]));
-        const bandReranked = [...bandCandidates].sort((a, b) => {
+        if (unrankedOverflow) {
+          for (const id of rankedIds) unrankedOverflow.delete(id);
+        }
+        const bandReranked = (unrankedOverflow
+          ? bandCandidates.filter(({ id }) => !unrankedOverflow.has(id))
+          : [...bandCandidates]).sort((a, b) => {
           const aRank = order.get(a.id) ?? Number.MAX_SAFE_INTEGER;
           const bRank = order.get(b.id) ?? Number.MAX_SAFE_INTEGER;
           if (aRank !== bRank) {
@@ -3291,7 +3313,18 @@ export class Indexer {
         bands: orderedBands,
       });
 
-      return [...rerankedHead, ...tail];
+      const deferredStart = rerankedHead.length + Math.max(0, overflowStart - topN);
+      if (unrankedOverflow?.size) {
+        for (let i = overflowStart; i < topN; i++) {
+          if (unrankedOverflow.has(head[i].id)) rerankedHead.push(head[i]);
+        }
+      }
+      return {
+        candidates: [...rerankedHead, ...tail],
+        functionOverflowStart: functionOverflowStart !== undefined && deferredStart < candidates.length
+          ? deferredStart
+          : undefined,
+      };
     } catch (error) {
       if (isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
@@ -3300,7 +3333,7 @@ export class Indexer {
         model: reranker.model,
         error: getErrorMessage(error),
       });
-      return candidates;
+      return ranking;
     }
   }
 
@@ -3384,11 +3417,13 @@ export class Indexer {
     filePath: string,
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
     if (isMarkupFilePath(filePath)) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
-        pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
+        const source = requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8");
+        pending = source.then((content) => {
           const [parsed] = parseFiles(
             [{ path: filePath, content }],
             this.config.indexing.linesPerChunk,
@@ -3414,7 +3449,7 @@ export class Indexer {
       return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
-    const source = await fsPromises.readFile(filePath, "utf-8");
+    const source = await (requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8"));
     const hasTerminalNewline = source.endsWith("\n");
     const lines = source.split("\n");
     if (hasTerminalNewline) lines.pop();
@@ -3431,6 +3466,7 @@ export class Indexer {
   private async createRerankerDocumentText(
     candidate: RankedCandidate,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<string> {
     const parts = [
       `path: ${candidate.metadata.filePath}`,
@@ -3459,6 +3495,7 @@ export class Indexer {
           this.toMaterializedFilePath(candidate.metadata.filePath),
           0,
           markupContentCache,
+          requireRegularSource,
         );
         const snippet = content.trim();
         parts.push("snippet:");
@@ -6418,8 +6455,20 @@ export class Indexer {
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
-    const scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
-    const scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    const functionWrappers = options?.chunkType === "function"
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        )
+      : undefined;
+    let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
+    let scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    if (functionWrappers) {
+      [scopedSemanticCandidates, scopedKeywordCandidates] =
+        await functionWrappers.filterLanes(scopedSemanticCandidates, scopedKeywordCandidates);
+    }
 
     if (this.config.scope !== "global" && branchChunkIds && !hasInitializedBranchCatalog) {
       this.logger.search("warn", "Branch prefilter skipped because branch catalog is empty", {
@@ -6431,16 +6480,23 @@ export class Indexer {
     const rankingHybridWeight = embedding === undefined && fusionStrategy === "weighted"
       ? 1
       : effectiveHybridWeight;
-    const combined = rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, {
+    const rankOptions = {
       fusionStrategy,
       rrfK,
       rerankTopN,
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
-    });
-    const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
+    } as const;
+    const functionRanking = functionWrappers
+      ? rankHybridFunctionResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions)
+      : undefined;
+    const hybridRanking = functionRanking ?? {
+      candidates: rankHybridResults(query, scopedSemanticCandidates, scopedKeywordCandidates, rankOptions),
+    };
+    const { candidates: rerankedCombined, functionOverflowStart } = await this.rerankCandidatesWithApi(query, hybridRanking, {
       definitionIntent: options?.definitionIntent === true,
+      requireRegularSource: functionWrappers !== undefined,
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6506,14 +6562,32 @@ export class Indexer {
       !explicitIdentifierLookup && identifierHints.length === 0 && fusionStrategy === "rrf" && rerankTopN > 0 &&
       scopedSemanticCandidates.length > 0 && scopedKeywordCandidates.length > 0 &&
       !this.config.reranker?.enabled;
+    const minScore = this.config.search.minScore;
+    const displacedScores = functionRanking?.displacedFunctionScores;
+    // A hit that clears the cutoff only on displaced hybrid credit keeps its
+    // hybrid position. A weaker identifier duplicate cannot give it tier priority.
+    const mergePrimaryLane = !balanceConceptualLanes && displacedScores
+      ? primaryLane.filter(({ id, score }) => score >= minScore || (displacedScores.get(id) ?? 0) < minScore)
+      : primaryLane;
+    // Keep the baseline tier cap. Unranked overflow competes only for
+    // vacancies after the bounded tier has passed eligibility and ordering.
+    const overflow = functionOverflowStart === undefined
+      ? undefined
+      : rerankedCombined.slice(functionOverflowStart);
+    const overflowIds = overflow && new Set(overflow.map(({ id }) => id));
+    const tieredHybrid = overflowIds ? rescued.filter(({ id }) => !overflowIds.has(id)) : rescued;
     const tiered = balanceConceptualLanes
-      ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
-      : mergeTieredResults(primaryLane, rescued, maxResults * 4);
+      ? fuseResultsRrf(primaryLane, tieredHybrid, rrfK, maxResults * 4, true)
+      : mergeTieredResults(mergePrimaryLane, tieredHybrid, maxResults * 4);
+    // Tiered merge and identifier RRF can mask hybrid relevance. Restore only
+    // verified displaced credit after order is selected, regardless of API outcome.
+    restoreFunctionLaneScores(tiered, displacedScores);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
-    const baseFiltered = tiered.filter((r) =>
-      matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot)
+    let baseFiltered = tiered.filter((r) =>
+      matchesSearchFilters(r, options, minScore, this.projectRoot)
     );
+    if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
     let communityRanked = baseFiltered;
     if (this.config.search.communityBoost > 0) {
@@ -6539,21 +6613,33 @@ export class Indexer {
 
     // Source-path preference must retain text-fallback blocks. Declaration-only
     // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const implementationOnly = communityRanked.filter((r) =>
-      isLikelyImplementationPath(r.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
-    );
+    const isImplementationEvidence = (candidate: RankedCandidate): boolean =>
+      isLikelyImplementationPath(candidate.metadata.filePath) &&
+      (!explicitIdentifierLookup || isImplementationChunkType(candidate.metadata.chunkType));
+    const preferImplementation = sourceIntent && hasCodeHints;
+    const implementationOnly = preferImplementation ? communityRanked.filter(isImplementationEvidence) : [];
+    const filtered = (implementationOnly.length > 0 ? implementationOnly : communityRanked).slice(0, maxResults);
+    if (overflow && filtered.length < maxResults) {
+      // These rows already passed function proof during lane scoping. Do not
+      // let overflow reorder the baseline or duplicate independent tier evidence.
+      const selectedIds = new Set(filtered.map(({ id }) => id));
+      const vacancies = overflow.filter((candidate) =>
+        !selectedIds.has(candidate.id) &&
+        matchesSearchFilters(candidate, options, minScore, this.projectRoot)
+      );
+      const implementationOverflow = preferImplementation ? vacancies.filter(isImplementationEvidence) : [];
+      const eligibleOverflow = implementationOnly.length > 0 || implementationOverflow.length > 0
+        ? implementationOverflow
+        : vacancies;
+      filtered.push(...eligibleOverflow.slice(0, maxResults - filtered.length));
+    }
 
-    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
-      ? implementationOnly
-      : communityRanked
-    ).slice(0, maxResults);
-
-    const identifierFallback = (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0)
-      ? buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
-        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot))
-        .slice(0, maxResults)
-      : [];
+    let identifierFallback: RankedCandidate[] = [];
+    if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
+      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
+        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot));
+      identifierFallback = (functionWrappers ? await functionWrappers.filter(candidates) : candidates).slice(0, maxResults);
+    }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
 
@@ -6579,7 +6665,7 @@ export class Indexer {
       options.trace({
         semanticCandidates: this.buildCandidateSnapshotList(scopedSemanticCandidates),
         keywordCandidates: this.buildCandidateSnapshotList(scopedKeywordCandidates),
-        hybridCandidates: this.buildCandidateSnapshotList(combined),
+        hybridCandidates: this.buildCandidateSnapshotList(hybridRanking.candidates),
         postExternalRerankCandidates: this.buildCandidateSnapshotList(rerankedCombined),
         tieredCandidates: this.buildCandidateSnapshotList(tiered),
         finalCandidates: this.buildCandidateSnapshotList(finalResults),
@@ -6605,6 +6691,7 @@ export class Indexer {
               resolvedFilePath,
               options?.contextLines ?? this.config.search.contextLines,
               markupContentCache,
+              functionWrappers !== undefined,
             );
             content = snippet.content;
             contextStartLine = snippet.startLine;
@@ -7495,15 +7582,9 @@ export class Indexer {
       });
     }
 
-    const rerankTopN = this.config.search.rerankTopN;
+    const functionOnly = options?.chunkType === "function";
 
-    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
-      rerankTopN,
-      limit,
-      prioritizeSourcePaths: false,
-    });
-
-    const filtered = ranked.filter((r) => {
+    const isAllowedCandidate = (r: RankedCandidate): boolean => {
       if (r.score < this.config.search.minScore) return false;
 
       if (excludedStoredFile) {
@@ -7511,7 +7592,26 @@ export class Indexer {
       }
 
       return matchesHardSearchFilters(r, options, this.projectRoot);
-    }).slice(0, limit);
+    };
+
+    // Keep every ranking slot, but only candidates that can survive the
+    // final filter may spend the shared source proof budget.
+    const eligible = functionOnly
+      ? new Set((await new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        ).filter(semanticCandidates.filter(isAllowedCandidate)))
+          .map(({ id }) => id))
+      : undefined;
+    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
+      rerankTopN: this.config.search.rerankTopN,
+      limit,
+      prioritizeSourcePaths: false,
+      eligibleIds: eligible,
+    });
+    const filtered = ranked.filter(isAllowedCandidate).slice(0, limit);
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -7544,6 +7644,7 @@ export class Indexer {
               resolvedFilePath,
               0,
               markupContentCache,
+              functionOnly,
             );
             content = snippet.content;
           } catch {
