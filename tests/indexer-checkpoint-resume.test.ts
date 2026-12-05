@@ -3,12 +3,13 @@ import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 
 import { parseConfig } from "../src/config/schema.js";
+import { buildDeltaIndexes } from "../src/indexer/delta.js";
 import { readFailedBatchRecords } from "../src/indexer/failed-state-persistence.js";
 import { Indexer } from "../src/indexer/index.js";
-import { Database, hashContent } from "../src/native/index.js";
+import { Database, VectorStore, hashContent } from "../src/native/index.js";
 
 function writeSourceFile(filePath: string, functionNames: string[]): void {
   fs.writeFileSync(
@@ -46,6 +47,7 @@ describe("indexer checkpoint resume", () => {
   let indexers: Indexer[];
   let fetchSpy: ReturnType<typeof vi.spyOn>;
   let failEmbeddingText: string | null;
+  let embeddingVector: number[] | undefined;
 
   function createIndexer(checkpointIntervalChunks?: number, indexPath = indexDir): Indexer {
     const indexer = new Indexer(projectDir, parseConfig({
@@ -74,7 +76,7 @@ describe("indexer checkpoint resume", () => {
     return indexer;
   }
 
-  function createGlobalIndexer(projectRoot: string, model: string, kbDir: string): Indexer {
+  function createGlobalIndexer(projectRoot: string, model: string, kbDir?: string, autoGc = false, indexPath = indexDir): Indexer {
     const indexer = new Indexer(projectRoot, parseConfig({
       embeddingProvider: "custom",
       customProvider: {
@@ -86,14 +88,14 @@ describe("indexer checkpoint resume", () => {
         requestIntervalMs: 0,
       },
       scope: "global",
-      knowledgeBases: [kbDir],
+      knowledgeBases: kbDir ? [kbDir] : [],
       indexing: {
         watchFiles: false,
         retries: 0,
-        autoGc: false,
+        autoGc,
       },
     }), "opencode", {
-      indexPath: indexDir,
+      indexPath,
       checkpointIntervalChunks: 1,
       fileBatchLimits: { maxFiles: 1, maxBytes: 8 * 1024 * 1024 },
     });
@@ -156,6 +158,7 @@ describe("indexer checkpoint resume", () => {
 
   beforeEach(() => {
     failEmbeddingText = null;
+    embeddingVector = undefined;
     projectDir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-project-"));
     indexDir = fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-index-"));
     indexers = [];
@@ -172,7 +175,7 @@ describe("indexer checkpoint resume", () => {
       }
       return new Response(JSON.stringify({
         data: texts.map((_text, index) => ({
-          embedding: Array.from({ length: 8 }, (_, dimension) => (index + dimension + 1) / 10),
+          embedding: embeddingVector ?? Array.from({ length: 8 }, (_, dimension) => (index + dimension + 1) / 10),
         })),
         usage: { total_tokens: Math.max(1, texts.length) },
       }), { status: 200 });
@@ -185,6 +188,452 @@ describe("indexer checkpoint resume", () => {
     vi.unstubAllEnvs();
     fs.rmSync(projectDir, { recursive: true, force: true });
     fs.rmSync(indexDir, { recursive: true, force: true });
+  });
+
+  function setupOverlappingGlobalProjects(): {
+    projectB: string;
+    privateFile: string;
+    overlapFile: string;
+    branchA: string;
+    branchB: string;
+    model: string;
+  } {
+    const projectB = canonicalPath(fs.mkdtempSync(path.join(os.tmpdir(), "checkpoint-resume-project-b-")));
+    onTestFinished(() => fs.rmSync(projectB, { recursive: true, force: true }));
+    const privateFile = path.join(projectDir, "src", "alpha.ts");
+    const overlapFile = path.join(projectB, "src", "beta.ts");
+    fs.mkdirSync(path.dirname(overlapFile), { recursive: true });
+    writeSourceFile(privateFile, ["alphaPrivate"]);
+    writeSourceFile(overlapFile, ["betaOverlap"]);
+    return {
+      projectB,
+      privateFile: canonicalPath(privateFile),
+      overlapFile: canonicalPath(overlapFile),
+      branchA: `${projectIdentityHash(projectDir)}:default`,
+      branchB: `${projectIdentityHash(projectB)}:default`,
+      model: "checkpoint-test-model",
+    };
+  }
+
+  it.each(["fresh store", "completed hash", "durable checkpoint", "pending failure"] as const)(
+    "registers a global project with sibling-only evidence from %s",
+    async (evidence) => {
+      const { projectB, privateFile, overlapFile, branchA, branchB, model } = setupOverlappingGlobalProjects();
+      const indexerA = createGlobalIndexer(canonicalPath(projectDir), model, projectB);
+      if (evidence === "durable checkpoint") {
+        writeSourceFile(path.join(projectB, "src", "zeta.ts"), ["zetaNotCheckpointed"]);
+        await expect(indexerA.index((progress) => {
+          if (progress.phase === "embedding" && progress.filesProcessed === progress.totalFiles) {
+            throw new Error("simulated interruption after checkpoint");
+          }
+        })).rejects.toThrow("simulated interruption after checkpoint");
+      } else {
+        if (evidence === "pending failure") failEmbeddingText = "betaOverlap";
+        const statsA = await indexerA.index();
+        expect(statsA.failedChunks > 0).toBe(evidence === "pending failure");
+        failEmbeddingText = null;
+      }
+
+      const hashesPath = path.join(indexDir, "file-hashes.json");
+      const hashes = JSON.parse(fs.readFileSync(hashesPath, "utf8")) as Record<string, string>;
+      expect(hashes[overlapFile]).toBeDefined();
+      if (evidence === "durable checkpoint") {
+        expect(Object.keys(hashes).sort()).toEqual([privateFile, overlapFile].sort());
+      }
+      const retriesPath = path.join(indexDir, "failed-batches.json");
+      const siblingRetries = evidence === "pending failure" ? [...readFailedBatchRecords(retriesPath)] : [];
+      if (evidence === "pending failure") {
+        expect(siblingRetries.flatMap(({ chunks }) => chunks)).toContainEqual(
+          expect.objectContaining({ metadata: expect.objectContaining({ filePath: overlapFile }) }),
+        );
+        delete hashes[overlapFile];
+        fs.writeFileSync(hashesPath, JSON.stringify(hashes));
+      }
+
+      const db = new Database(path.join(indexDir, "codebase.db"));
+      try {
+        if (evidence !== "fresh store") db.setMetadata("index.embeddingStrategyVersion", "1");
+        expect(db.getAllBranches()).not.toContain(branchB);
+        const chunksA = db.getBranchChunkIds(branchA).sort();
+        const symbolsA = db.getBranchSymbolIds(branchA).sort();
+        expect(db.getBranchFilePaths(branchA)).toContain(privateFile);
+        expect(db.getBranchFilePaths(branchA).includes(overlapFile)).toBe(evidence !== "pending failure");
+
+        const indexerB = createGlobalIndexer(projectB, model);
+        const before = await indexerB.getStatus();
+        expect(before.branchReadiness).toMatchObject({ state: "missing", registeredCatalog: false });
+        expect(before.compatibility?.compatible).toBe(evidence !== "pending failure");
+        expect((await indexerB.index()).failedChunks).toBe(0);
+
+        const after = await indexerB.getStatus();
+        expect(after.branchReadiness).toMatchObject({ state: "ready", registeredCatalog: true });
+        expect(after.compatibility?.compatible).toBe(true);
+        const resultsB = await indexerB.search("betaOverlap", 5);
+        expect(resultsB.map(({ filePath }) => filePath)).toContain(overlapFile);
+        expect(resultsB.map(({ filePath }) => filePath)).not.toContain(privateFile);
+        expect(db.getBranchChunkIds(branchA).sort()).toEqual(chunksA);
+        expect(db.getBranchSymbolIds(branchA).sort()).toEqual(symbolsA);
+        if (siblingRetries.length > 0) expect([...readFailedBatchRecords(retriesPath)]).toEqual(siblingRetries);
+        if (evidence === "pending failure") {
+          const ownFile = path.join(projectB, "src", "own.ts");
+          writeSourceFile(ownFile, ["ownFailure"]);
+          failEmbeddingText = "ownFailure";
+          expect((await indexerB.index()).failedChunks).toBeGreaterThan(0);
+          await indexerB.close();
+          failEmbeddingText = null;
+          const refreshB = createGlobalIndexer(projectB, model);
+          await refreshB.index();
+          expect([...readFailedBatchRecords(retriesPath)]).toEqual(siblingRetries);
+          expect(db.getBranchFilePaths(branchB)).toContain(ownFile);
+          await refreshB.close();
+
+          writeSourceFile(overlapFile, ["ownFailureAgain"]);
+          failEmbeddingText = "ownFailureAgain";
+          const failB = createGlobalIndexer(projectB, model);
+          expect((await failB.index()).failedChunks).toBeGreaterThan(0);
+          await failB.close();
+          failEmbeddingText = null;
+          const retryB = createGlobalIndexer(projectB, model);
+          expect(await retryB.retryFailedBatches()).toMatchObject({ succeeded: 1, failed: 0 });
+          expect([...readFailedBatchRecords(retriesPath)]).toEqual(siblingRetries);
+          expect(db.getChunksByName("ownFailureAgain").some(({ chunkId }) => db.chunkExistsOnBranch(branchB, chunkId))).toBe(true);
+        }
+        const reopenedA = createGlobalIndexer(canonicalPath(projectDir), model, projectB);
+        expect((await reopenedA.search("alphaPrivate", 5)).map(({ filePath }) => filePath)).toContain(privateFile);
+        expect(db.getMetadata("index.embeddingStrategyVersion")).toBe(evidence === "fresh store" ? null : "1");
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each([
+    "owned catalog", "ambiguous legacy catalog", "unattributed hash", "mixed unbranched catalog",
+    "malformed legacy retry", "malformed JSONL retry", "newer hash", "newer retry",
+  ] as const)(
+    "rejects a global strategy mismatch with %s and preserves both tenants' evidence",
+    async (evidence) => {
+      const { projectB, privateFile, overlapFile, branchB, model } = setupOverlappingGlobalProjects();
+      const noOverlap = evidence === "unattributed hash" || evidence === "mixed unbranched catalog";
+      await createGlobalIndexer(canonicalPath(projectDir), model, noOverlap ? undefined : projectB).index();
+      const db = new Database(path.join(indexDir, "codebase.db"));
+      try {
+        db.setMetadata("index.embeddingStrategyVersion", "1");
+        const overlapChunkIds = db.getChunksByFile(overlapFile).map(({ chunkId }) => chunkId);
+        expect(overlapChunkIds.length > 0).toBe(!noOverlap);
+        const hashesPath = path.join(indexDir, "file-hashes.json");
+        const retriesPath = path.join(indexDir, "failed-batches.json");
+        const hashes = JSON.parse(fs.readFileSync(hashesPath, "utf8")) as Record<string, string>;
+        if (evidence === "owned catalog") {
+          db.addChunksToBranchBatch(branchB, overlapChunkIds);
+          delete hashes[overlapFile];
+          fs.writeFileSync(hashesPath, JSON.stringify(hashes));
+        } else if (evidence === "ambiguous legacy catalog") {
+          db.addChunksToBranchBatch("default", overlapChunkIds);
+          // A startup GC must not retire ambiguous membership, even if its source disappeared.
+          fs.unlinkSync(overlapFile);
+        } else if (evidence === "mixed unbranched catalog") {
+          db.upsertChunksBatch([{
+            chunkId: "orphan-chunk", contentHash: "uncached", filePath: overlapFile,
+            startLine: 1, endLine: 1, language: "typescript",
+          }]);
+          db.upsertSymbol({
+            id: "orphan-symbol", filePath: overlapFile, name: "orphan", kind: "function_declaration",
+            startLine: 1, startCol: 0, endLine: 1, endCol: 1, language: "typescript",
+          });
+          fs.unlinkSync(overlapFile);
+        } else if (evidence === "malformed legacy retry" || evidence === "malformed JSONL retry") {
+          fs.writeFileSync(retriesPath, evidence === "malformed legacy retry" ? '[{"chunks":null}]\n' : '{"chunks":null}\n');
+        } else if (evidence === "newer retry") {
+          writeSourceFile(overlapFile, ["newerOverlap"]);
+          const retrySeedDir = path.join(indexDir, "newer-retry-seed");
+          failEmbeddingText = "newerOverlap";
+          expect((await createGlobalIndexer(canonicalPath(projectDir), model, projectB, false, retrySeedDir).index()).failedChunks).toBeGreaterThan(0);
+          failEmbeddingText = null;
+          fs.copyFileSync(path.join(retrySeedDir, "failed-batches.json"), retriesPath);
+          delete hashes[overlapFile];
+          fs.writeFileSync(hashesPath, JSON.stringify(hashes));
+        } else {
+          if (evidence === "newer hash") writeSourceFile(overlapFile, ["newerOverlap"]);
+          hashes[overlapFile] = hashContent(fs.readFileSync(overlapFile, "utf8"));
+          fs.writeFileSync(hashesPath, JSON.stringify(hashes));
+        }
+
+        const branchesBefore = db.getAllBranches().map((branch) => ({
+          branch,
+          chunks: db.getBranchChunkIds(branch).sort(),
+          symbols: db.getBranchSymbolIds(branch).sort(),
+        }));
+        const chunksBefore = [privateFile, overlapFile].map((file) => db.getChunksByFile(file));
+        const symbolsBefore = db.getSymbolsByFile(overlapFile);
+        const vectorsBefore = db.getStats().embeddingCount;
+        const hashesBefore = fs.readFileSync(hashesPath, "utf8");
+        const retriesBefore = fs.existsSync(retriesPath) ? fs.readFileSync(retriesPath) : null;
+        const gcBefore = db.getMetadata("lastGcTimestamp");
+        const beforeCalls = fetchSpy.mock.calls.length;
+        const indexerB = createGlobalIndexer(projectB, model, undefined, true);
+        expect((await indexerB.getStatus()).compatibility).toMatchObject({
+          compatible: false,
+          reason: expect.stringContaining("Embedding strategy mismatch"),
+        });
+        await expect(indexerB.index()).rejects.toThrow("Embedding strategy mismatch");
+
+        expect(fetchSpy.mock.calls).toHaveLength(beforeCalls);
+        expect(db.getAllBranches().map((branch) => ({
+          branch,
+          chunks: db.getBranchChunkIds(branch).sort(),
+          symbols: db.getBranchSymbolIds(branch).sort(),
+        }))).toEqual(branchesBefore);
+        expect([privateFile, overlapFile].map((file) => db.getChunksByFile(file))).toEqual(chunksBefore);
+        expect(db.getSymbolsByFile(overlapFile)).toEqual(symbolsBefore);
+        expect(db.getStats().embeddingCount).toBe(vectorsBefore);
+        expect(fs.readFileSync(hashesPath, "utf8")).toBe(hashesBefore);
+        expect(fs.existsSync(retriesPath) ? fs.readFileSync(retriesPath) : null).toEqual(retriesBefore);
+        expect(db.getMetadata("lastGcTimestamp")).toBe(gcBefore);
+        expect(db.getMetadata("index.embeddingStrategyVersion")).toBe("1");
+        expect(db.getMetadata(`index.embeddingStrategyVersion.${projectIdentityHash(projectB)}`)).toBeNull();
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it.each(["{broken", "[]", '{"unknown":1}', "unreadable directory"])("does not replace ambiguous shared hash bytes %s", async (evidence) => {
+    const { projectB, branchB, model } = setupOverlappingGlobalProjects();
+    failEmbeddingText = "betaOverlap";
+    expect((await createGlobalIndexer(canonicalPath(projectDir), model, projectB).index()).failedChunks).toBeGreaterThan(0);
+    failEmbeddingText = null;
+    const db = new Database(path.join(indexDir, "codebase.db"));
+    try {
+      db.setMetadata("index.embeddingStrategyVersion", "1");
+      const hashesPath = path.join(indexDir, "file-hashes.json");
+      const retriesPath = path.join(indexDir, "failed-batches.json");
+      const retries = fs.readFileSync(retriesPath);
+      let evidencePath = hashesPath;
+      if (evidence === "unreadable directory") {
+        fs.unlinkSync(hashesPath);
+        fs.mkdirSync(hashesPath);
+        evidencePath = path.join(hashesPath, "sentinel");
+      }
+      fs.writeFileSync(evidencePath, evidence);
+      const indexerB = createGlobalIndexer(projectB, model, undefined, true);
+      expect((await indexerB.getStatus()).compatibility?.compatible).toBe(false);
+      await expect(indexerB.index()).rejects.toThrow("Embedding strategy mismatch");
+      expect(fs.readFileSync(evidencePath, "utf8")).toBe(evidence);
+      expect(fs.readFileSync(retriesPath)).toEqual(retries);
+      expect(db.getAllBranches()).not.toContain(branchB);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("does not admit an unproven retry on cold status or block on a FIFO", async ({ skip }) => {
+    if (process.platform === "win32") skip();
+    const { projectB, overlapFile, branchB, model } = setupOverlappingGlobalProjects();
+    failEmbeddingText = "betaOverlap";
+    expect((await createGlobalIndexer(canonicalPath(projectDir), model, projectB).index()).failedChunks).toBeGreaterThan(0);
+    failEmbeddingText = null;
+    const db = new Database(path.join(indexDir, "codebase.db"));
+    try {
+      db.setMetadata("index.embeddingStrategyVersion", "1");
+      const indexerB = createGlobalIndexer(projectB, model);
+      expect((await indexerB.getStatus()).compatibility?.compatible).toBe(false);
+      fs.unlinkSync(overlapFile);
+      execFileSync("mkfifo", [overlapFile]);
+      await expect(indexerB.index()).rejects.toThrow("Embedding strategy mismatch");
+      expect(db.getAllBranches()).not.toContain(branchB);
+    } finally {
+      db.close();
+    }
+  });
+
+  it.each(["same vector slot", "different vector slots", "absent raw cache"] as const)(
+    "protects actual incompatible vectors and cache entries for %s",
+    async (overlap) => {
+      const { projectB, privateFile, overlapFile, branchA, branchB, model } = setupOverlappingGlobalProjects();
+      const v1 = [1, 0, 0, 0, 0, 0, 0, 0];
+      const v2 = [0, 1, 0, 0, 0, 0, 0, 0];
+      embeddingVector = v1;
+      const indexerA = createGlobalIndexer(canonicalPath(projectDir), model, projectB);
+      await indexerA.index();
+      await indexerA.close();
+
+      const db = new Database(path.join(indexDir, "codebase.db"));
+      try {
+        const sharedStrategy = "index.embeddingStrategyVersion";
+        const strategyB = `${sharedStrategy}.${projectIdentityHash(projectB)}`;
+        db.setMetadata(sharedStrategy, "1");
+        db.deleteMetadata(`${sharedStrategy}.${projectIdentityHash(projectDir)}`);
+        const chunksA = db.getBranchChunkIds(branchA);
+        const symbolsA = db.getBranchSymbolIds(branchA);
+        const rowsA = chunksA.map((id) => db.getChunk(id)!);
+        const privateA = rowsA.find((chunk) => chunk.filePath === privateFile)!;
+        const oldOverlap = rowsA.find((chunk) => chunk.filePath === overlapFile)!;
+        const cachedA = rowsA.map(({ contentHash }) => db.getEmbedding(contentHash));
+        expect(cachedA).toEqual(rowsA.map(() => Buffer.from(Float32Array.from(v1).buffer)));
+        if (overlap === "absent raw cache") {
+          execFileSync(process.execPath, ["--input-type=module", "-e", `
+            import { DatabaseSync } from "node:sqlite";
+            const db = new DatabaseSync(process.argv[1]);
+            db.prepare("DELETE FROM embeddings WHERE content_hash = ?").run(process.argv[2]);
+            db.close();
+          `, path.join(indexDir, "codebase.db"), privateA.contentHash]);
+          expect(db.getEmbedding(privateA.contentHash)).toBeNull();
+        }
+        expect(db.getBranchChunkIds(branchB)).toEqual([]);
+        const vectorsPath = path.join(indexDir, "vectors");
+        const hashesPath = path.join(indexDir, "file-hashes.json");
+        const hashesBefore = fs.readFileSync(hashesPath, "utf8");
+        const vectorArtifactsBefore = [vectorsPath, `${vectorsPath}.meta.json`].map((file) => fs.readFileSync(file));
+        const gcBefore = db.getMetadata("lastGcTimestamp");
+
+        const earlierFile = path.join(projectB, "src", "aa-copy.ts");
+        fs.copyFileSync(privateFile, earlierFile);
+        embeddingVector = v2;
+        const indexerB = createGlobalIndexer(projectB, model, undefined, overlap === "same vector slot");
+        const beforeCalls = fetchSpy.mock.calls.length;
+        if (overlap === "same vector slot") {
+          await expect(indexerB.index()).rejects.toThrow("shares an incompatible vector slot");
+          expect(fetchSpy.mock.calls).toHaveLength(beforeCalls);
+          expect(db.getBranchChunkIds(branchB)).toEqual([]);
+          expect(db.getBranchSymbolIds(branchB)).toEqual([]);
+          expect(db.getMetadata(strategyB)).toBeNull();
+          expect(db.getMetadata("lastGcTimestamp")).toBe(gcBefore);
+          expect(fs.readFileSync(hashesPath, "utf8")).toBe(hashesBefore);
+          expect([vectorsPath, `${vectorsPath}.meta.json`].map((file) => fs.readFileSync(file))).toEqual(vectorArtifactsBefore);
+        } else {
+          const unrelatedOrphan = {
+            id: "unrelated-orphan", filePath: privateFile, name: "orphan", kind: "function_declaration",
+            startLine: 1, startCol: 0, endLine: 1, endCol: 1, language: "typescript",
+          };
+          db.upsertSymbol(unrelatedOrphan);
+          const removable = path.join(projectB, "src", "z-remove.ts");
+          writeSourceFile(removable, ["removable"]);
+          // A's exact old hash is attributable, but B will use a different
+          // chunk ID at the same path and a v1 raw-hash collision at aa-copy.
+          writeSourceFile(overlapFile, ["newerOverlap"]);
+          expect((await indexerB.index()).failedChunks).toBe(0);
+          expect(db.getSymbolsByFile(privateFile)).toContainEqual(unrelatedOrphan);
+          const overlapRowB = db.getChunksByFile(overlapFile).find(({ chunkId }) => db.chunkExistsOnBranch(branchB, chunkId))!;
+          expect(overlapRowB.chunkId).not.toBe(oldOverlap.chunkId);
+          const [copy] = db.getChunksByFile(earlierFile);
+          expect(copy!.contentHash).toBe(privateA.contentHash);
+          expect(copy!.chunkId).not.toBe(privateA.chunkId);
+          expect(db.getMetadata(strategyB)).toBe("2");
+          expect(JSON.parse(fs.readFileSync(hashesPath, "utf8"))[overlapFile]).toBe(JSON.parse(hashesBefore)[overlapFile]);
+          const assertBothVectors = (vectors: VectorStore): void => {
+            expect(vectors.search(v1, 1, [privateA.chunkId])[0]?.score).toBe(1);
+            expect(vectors.search(v2, 1, [copy!.chunkId])[0]?.score).toBe(1);
+            expect(vectors.search(v1, 1, [copy!.chunkId])[0]?.score).toBe(0);
+          };
+          const vectors = new VectorStore(vectorsPath, 8);
+          vectors.loadStrict();
+          assertBothVectors(vectors);
+          for (const [branch, base, chunkId, vector] of [
+            [branchA, branchB, privateA.chunkId, v1],
+            [branchB, branchA, copy!.chunkId, v2],
+          ] as const) {
+            await buildDeltaIndexes(db, indexDir, branch, base, 8);
+            const deltaVectors = new VectorStore(path.join(indexDir, `delta-${branch.replace(":", "_")}`, "vectors"), 8);
+            deltaVectors.loadStrict();
+            expect(deltaVectors.search(vector, 1, [chunkId])[0]?.score).toBe(1);
+          }
+          await indexerB.close();
+          db.setMetadata("lastGcTimestamp", "1");
+          db.upsertSymbol(unrelatedOrphan);
+          const durableBefore = [hashesPath, vectorsPath, `${vectorsPath}.meta.json`].map((file) => fs.readFileSync(file));
+          const branchBefore = db.getBranchChunkIds(branchB);
+          writeSourceFile(overlapFile, ["betaOverlap"]);
+          await expect(createGlobalIndexer(projectB, model, undefined, true).index()).rejects.toThrow("shares an incompatible vector slot");
+          expect(db.getMetadata("lastGcTimestamp")).toBe("1");
+          expect(db.getSymbolsByFile(privateFile)).toContainEqual(unrelatedOrphan);
+          expect(db.getBranchChunkIds(branchB)).toEqual(branchBefore);
+          expect([hashesPath, vectorsPath, `${vectorsPath}.meta.json`].map((file) => fs.readFileSync(file))).toEqual(durableBefore);
+          writeSourceFile(overlapFile, ["newerOverlap"]);
+          const reopenB = createGlobalIndexer(projectB, model);
+          await reopenB.index();
+          expect(JSON.parse(fs.readFileSync(hashesPath, "utf8"))[overlapFile]).toBe(JSON.parse(hashesBefore)[overlapFile]);
+          fs.unlinkSync(removable);
+          expect((await reopenB.index()).removedChunks).toBeGreaterThan(0);
+          vectors.loadStrict();
+          assertBothVectors(vectors);
+        }
+        expect(db.getMetadata(sharedStrategy)).toBe("1");
+        expect(db.getMetadata(`${sharedStrategy}.${projectIdentityHash(projectDir)}`)).toBeNull();
+        expect(db.getBranchChunkIds(branchA)).toEqual(chunksA);
+        expect(db.getBranchSymbolIds(branchA)).toEqual(symbolsA);
+        expect(chunksA.map((id) => db.getChunk(id))).toEqual(rowsA);
+        expect(rowsA.map(({ contentHash }) => db.getEmbedding(contentHash))).toEqual(rowsA.map(({ contentHash }, i) =>
+          overlap === "absent raw cache" && contentHash === privateA.contentHash
+            ? Buffer.from(Float32Array.from(v2).buffer)
+            : cachedA[i]));
+      } finally {
+        db.close();
+      }
+    },
+  );
+
+  it("does not consume source changed to a conflicting slot after preflight", async () => {
+    const { projectB, overlapFile, branchB, model } = setupOverlappingGlobalProjects();
+    await createGlobalIndexer(canonicalPath(projectDir), model, projectB).index();
+    const db = new Database(path.join(indexDir, "codebase.db"));
+    try {
+      db.setMetadata("index.embeddingStrategyVersion", "1");
+      db.deleteMetadata(`index.embeddingStrategyVersion.${projectIdentityHash(projectDir)}`);
+      writeSourceFile(overlapFile, ["newerOverlap"]);
+      const artifacts = ["file-hashes.json", "vectors", "vectors.meta.json"].map((file) => path.join(indexDir, file));
+      const before = artifacts.map((file) => fs.readFileSync(file));
+      const callsBefore = fetchSpy.mock.calls.length;
+      await expect(createGlobalIndexer(projectB, model).index((progress) => {
+        if (progress.phase === "parsing") writeSourceFile(overlapFile, ["betaOverlap"]);
+      })).rejects.toThrow("Source changed after shared vector preflight");
+      expect(fetchSpy.mock.calls).toHaveLength(callsBefore);
+      expect(db.getBranchChunkIds(branchB)).toEqual([]);
+      expect(artifacts.map((file) => fs.readFileSync(file))).toEqual(before);
+    } finally {
+      db.close();
+    }
+  });
+
+  it("uses published slots for a removal rebuild during partial forced recovery", async () => {
+    const { projectB, privateFile, overlapFile, branchA, branchB, model } = setupOverlappingGlobalProjects();
+    const v1 = [1, 0, 0, 0, 0, 0, 0, 0];
+    const v2 = [0, 1, 0, 0, 0, 0, 0, 0];
+    const removable = path.join(projectB, "src", "remove.ts");
+    const failing = path.join(projectB, "src", "failed.ts");
+    fs.copyFileSync(privateFile, overlapFile);
+    writeSourceFile(removable, ["removable"]);
+    writeSourceFile(failing, ["failedRecovery"]);
+    embeddingVector = v1;
+    await createGlobalIndexer(canonicalPath(projectDir), model).index();
+    await createGlobalIndexer(projectB, model).index();
+    const db = new Database(path.join(indexDir, "codebase.db"));
+    try {
+      const strategy = "index.embeddingStrategyVersion";
+      const pending = `index.forceReembed.${projectIdentityHash(projectB)}`;
+      db.setMetadata(strategy, "1");
+      db.deleteMetadata(`${strategy}.${projectIdentityHash(projectDir)}`);
+      db.setMetadata(`${strategy}.${projectIdentityHash(projectB)}`, "1");
+      embeddingVector = v2;
+      failEmbeddingText = "failedRecovery";
+      const indexerB = createGlobalIndexer(projectB, model);
+      expect((await indexerB.forceIndex()).failedChunks).toBeGreaterThan(0);
+      expect(db.getMetadata(pending)).toBe("true");
+      const [oldSlot] = db.getBranchChunkIds(branchA);
+      const newSlot = db.getBranchChunkIds(branchB).find((id) => db.getChunk(id)?.filePath === overlapFile)!;
+      const vectors = new VectorStore(path.join(indexDir, "vectors"), 8);
+      vectors.loadStrict();
+      expect(vectors.search(v1, 1, [oldSlot])[0]?.score).toBe(1);
+      expect(vectors.search(v2, 1, [newSlot])[0]?.score).toBe(1);
+      fs.unlinkSync(removable);
+      expect((await indexerB.healthCheck()).removed).toBe(1);
+      vectors.loadStrict();
+      expect(vectors.search(v1, 1, [oldSlot])[0]?.score).toBe(1);
+      expect(vectors.search(v2, 1, [newSlot])[0]?.score).toBe(1);
+      expect(db.getMetadata(pending)).toBe("true");
+    } finally {
+      db.close();
+    }
   });
 
   it("interrupted run after a checkpoint resumes incrementally", async () => {

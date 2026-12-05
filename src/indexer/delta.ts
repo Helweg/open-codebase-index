@@ -32,15 +32,22 @@ export async function buildDeltaIndexes(
   
   const invertedIndexPath = path.join(deltaPath, "inverted-index.json");
   const invertedIndex = new InvertedIndex(invertedIndexPath);
+  const isProjectCatalog = /^[0-9a-f]{16}:/.test(branch);
+  // The legacy marker identifies the shared cache without strategy
+  // provenance. Even an unmarked legacy project must read its own slots.
+  const publishedVectors = isProjectCatalog && database.getMetadata("index.embeddingStrategyVersion")
+    ? new VectorStore(path.join(indexPath, "vectors"), dimensions)
+    : null;
+  publishedVectors?.loadStrict();
 
   for (const chunkId of delta.added) {
     const chunk = database.getChunk(chunkId);
     if (!chunk) continue;
 
-    const embedding = database.getEmbedding(chunk.contentHash);
-    if (!embedding) continue;
+    const cached = publishedVectors ? null : database.getEmbedding(chunk.contentHash);
+    const vector = publishedVectors ? publishedVectors.getVector(chunkId) : cached && bufferToFloat32Array(cached);
+    if (!vector) continue;
 
-    const vector = bufferToFloat32Array(embedding);
     vectorStore.add(chunkId, Array.from(vector), {
       filePath: chunk.filePath,
       startLine: chunk.startLine,
