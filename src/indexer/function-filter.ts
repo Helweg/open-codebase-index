@@ -243,7 +243,9 @@ export class FunctionWrapperFilter {
     limit: number,
     isEligible: (candidate: RankedCandidate) => boolean,
   ): void {
-    if (!this.distinctPartners || results.length === 0 || results.length >= limit) return;
+    // Both callers slice before appending, so a fractional remainder is not a slot.
+    const maxRows = Math.trunc(limit);
+    if (!this.distinctPartners || results.length === 0 || results.length >= maxRows) return;
     // Only baseline survivors can authorize a partner; an added row cannot.
     const winners = new Set(results.map(({ id }) => id));
     for (const { winner, duplicate } of this.distinctPartners) {
@@ -254,7 +256,7 @@ export class FunctionWrapperFilter {
         id === duplicate.id || (metadata.filePath === filePath && wrapperKey(metadata) === key));
       if (!alreadyPresent) results.push(duplicate);
       winners.delete(winner.id);
-      if (results.length >= limit) return;
+      if (results.length >= maxRows) return;
     }
   }
 

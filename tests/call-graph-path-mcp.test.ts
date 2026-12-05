@@ -1543,6 +1543,17 @@ it.each([
           .toEqual(await retrieve(undefined, limit));
       }
       if (keepExpression) {
+        for (const [limit, fullRows] of [[1.5, 1], [3.5, 3]] as const) {
+          expect.soft(await retrieve(undefined, limit), `${name}: baseline fractional limit ${limit}`)
+            .toEqual(baseline.slice(0, fullRows));
+          expect.soft(await retrieve("function", limit), `${name}: full fractional limit ${limit}`)
+            .toEqual(baseline.slice(0, fullRows));
+        }
+        for (const limit of [4, 4.5]) {
+          expect.soft(await retrieve("function", limit), `${name}: spare slot at limit ${limit}`)
+            .toEqual(expected);
+        }
+
         const bindings = path.join(root, "bindings.ts");
         fs.unlinkSync(bindings);
         try {
