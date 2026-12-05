@@ -238,6 +238,61 @@ export class FunctionWrapperFilter {
     }
   };
 
+  async excludeIdentifierDuplicates(
+    identifiers: readonly string[],
+    baseline: readonly RankedCandidate[],
+    lanes: readonly RankedCandidate[][],
+    isEligible: (candidate: RankedCandidate) => boolean,
+  ): Promise<ReadonlySet<string> | undefined> {
+    // Identifier lanes can look up a chunk by name after the hybrid reranker
+    // suppressed it. Reconcile only the same-range export/expression collision
+    // before tier limits or fusion can make the extra row affect other results.
+    const groups = new Map<string, Map<string, RankedCandidate>>();
+    for (const lane of lanes) {
+      for (const candidate of lane) {
+        const { id, metadata } = candidate;
+        const { filePath, name, startLine, endLine } = metadata;
+        const kind: string = metadata.chunkType;
+        if ((kind !== "export_statement" && kind !== "function") || !name
+          || !identifiers.includes(name.toLowerCase())) continue;
+        const key = `${filePath}\0${startLine}:${endLine}:${name}`;
+        let group = groups.get(key);
+        if (!group) groups.set(key, group = new Map());
+        if (!group.has(id)) group.set(id, candidate);
+      }
+    }
+
+    const collisions: RankedCandidate[][] = [];
+    const exports: RankedCandidate[] = [];
+    for (const group of groups.values()) {
+      if (group.size < 2) continue;
+      const candidates = [...group.values()].filter(isEligible);
+      if (!candidates.some(({ metadata }) => metadata.chunkType === "function")) continue;
+      const wrappers = candidates.filter(({ metadata }) => (metadata.chunkType as string) === "export_statement");
+      if (wrappers.length === 0) continue;
+      collisions.push(candidates);
+      exports.push(...wrappers);
+    }
+    if (exports.length === 0) return undefined;
+    const eligibleExports = new Set((await this.filter(exports)).map(({ id }) => id));
+    if (eligibleExports.size === 0) return undefined;
+    const baselineIds = new Set(baseline.map(({ id }) => id));
+    const suppressed = new Set<string>();
+    for (const candidates of collisions) {
+      if (!candidates.some(({ id }) => eligibleExports.has(id))) continue;
+      const eligible = candidates.filter(({ id, metadata }) => metadata.chunkType === "function" || eligibleExports.has(id));
+      const winner = eligible.find(({ id }) => baselineIds.has(id)) ?? eligible[0];
+      for (const duplicate of eligible) {
+        if (duplicate.id === winner.id) continue;
+        suppressed.add(duplicate.id);
+        // A DB-only pair may never have reached the hybrid duplicate observer.
+        // The same native provenance gate still governs whether it can return.
+        if (eligible.length === 2) this.collectDistinctPartner(winner, duplicate);
+      }
+    }
+    return suppressed;
+  }
+
   appendDistinctPartners(
     results: RankedCandidate[],
     limit: number,

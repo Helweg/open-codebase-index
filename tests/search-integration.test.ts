@@ -447,6 +447,77 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     }
   });
 
+  it("does not let an exact-name partner displace an unrelated function at a full limit", async () => {
+    const query = "sharedLookup";
+    const target = path.join(tempDir, "app/indexer/collision.ts");
+    fs.writeFileSync(target, 'export function sharedLookup() { return "ordinary binding body"; }\n');
+    fs.writeFileSync(path.join(tempDir, "app/indexer/other.ts"),
+      'function unrelatedLookup() { return "independent evidence"; }\n');
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text === query || text.includes("export function") ? [1, 0, 0, 0]
+          : text.includes("export default") ? [0.6, 0.8, 0, 0]
+            : text.includes("ordinary binding body") ? [1, 0, 0, 0]
+              : text.includes("private binding body") ? [0.96, 0.28, 0, 0] : [0.8, 0.6, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/collision.ts", "app/indexer/other.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0, includeContext: false },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    const search = (limit: number, definitionIntent: boolean, chunkType?: string) =>
+      indexer.search(query, limit, { filterByBranch: false, metadataOnly: true, chunkType, definitionIntent });
+    const control = await Promise.all([false, true].map((definitionIntent) =>
+      search(2, definitionIntent, "function")));
+    for (const baseline of control) {
+      expect(baseline.map(({ name, chunkType }) => [name, chunkType]))
+        .toEqual([[query, "export_statement"], ["unrelatedLookup", "function_declaration"]]);
+    }
+
+    fs.writeFileSync(target,
+      'export function sharedLookup() { const run = function sharedLookup() { return "private binding body"; }; return run(); }\n');
+    await indexer.index();
+    for (const definitionIntent of [false, true]) {
+      const [winner, unrelated] = control[Number(definitionIntent)];
+      const full = await search(2, definitionIntent, "function");
+      expect.soft(full).toEqual([winner, unrelated]);
+      expect.soft(await search(2.5, definitionIntent, "function")).toEqual([winner, unrelated]);
+      expect.soft(await search(3, definitionIntent, "function")).toEqual([
+        winner,
+        unrelated,
+        expect.objectContaining({ name: query, chunkType: "function" }),
+      ]);
+    }
+
+    const similar = (limit: number, chunkType?: string) =>
+      indexer.findSimilar(query, limit, { filterByBranch: false, chunkType });
+    const baseline = await similar(2);
+    expect(baseline.map(({ name }) => name)).toEqual([query, "unrelatedLookup"]);
+    expect(await similar(2, "function")).toEqual(baseline);
+    expect(await similar(2.5, "function")).toEqual(baseline);
+    expect(await similar(3, "function")).toEqual([
+      ...baseline,
+      expect.objectContaining({ name: query, chunkType: "function" }),
+    ]);
+
+    fs.writeFileSync(target, 'export default (function sharedLookup() { return "ordinary binding body"; });\n');
+    await indexer.index();
+    for (const definitionIntent of [false, true]) {
+      const hits = await search(3, definitionIntent, "function");
+      expect(hits.map(({ filePath }) => path.basename(filePath))).toEqual(["collision.ts", "other.ts"]);
+      expect(hits[1]).toEqual(control[Number(definitionIntent)][1]);
+    }
+    expect(await similar(3, "function")).toEqual(await similar(2));
+  });
+
   it.each(["diversity", "conceptual RRF", "external reranker"] as const)(
     "keeps baseline %s with an authenticated collision",
     async (mode) => {

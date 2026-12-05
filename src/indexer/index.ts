@@ -6479,7 +6479,7 @@ export class Indexer {
     ) && (
       !sourceIntent || identifierHints.length === 0 || explicitIdentifierLookup
     );
-    const rescued = promoteIdentifierMatches(
+    let rescued = promoteIdentifierMatches(
       query,
       rerankedCombined,
       scopedSemanticCandidates,
@@ -6491,15 +6491,15 @@ export class Indexer {
 
     const union = unionCandidates(scopedSemanticCandidates, scopedKeywordCandidates);
 
-    const deterministicIdentifierLane = prioritizeIdentifierLanes
+    let deterministicIdentifierLane = prioritizeIdentifierLanes
       ? buildDeterministicIdentifierPass(query, union, maxResults, sourceIntent)
       : [];
 
-    const identifierLane = prioritizeIdentifierLanes
+    let identifierLane = prioritizeIdentifierLanes
       ? buildIdentifierDefinitionLane(query, union, maxResults, sourceIntent)
       : [];
 
-    const symbolLane = prioritizeIdentifierLanes
+    let symbolLane = prioritizeIdentifierLanes
       ? buildSymbolDefinitionLane(
           query,
           database,
@@ -6515,6 +6515,26 @@ export class Indexer {
         )
       : [];
 
+    const minScore = this.config.search.minScore;
+    const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      matchesSearchFilters(candidate, options, minScore, this.projectRoot);
+    const deduplicateIdentifierLanes = explicitIdentifierLookup && rerankTopN > 0 && identifierHints.length > 0;
+    if (functionWrappers && deduplicateIdentifierLanes) {
+      const identifierLanes = options?.definitionIntent === true
+        ? [symbolLane, deterministicIdentifierLane, identifierLane, rescued]
+        : [deterministicIdentifierLane, identifierLane, symbolLane, rescued];
+      const suppressed = await functionWrappers.excludeIdentifierDuplicates(
+        identifierHints, rerankedCombined, identifierLanes, passesFinalFilters,
+      );
+      if (suppressed) {
+        const keepBaseline = ({ id }: RankedCandidate): boolean => !suppressed.has(id);
+        deterministicIdentifierLane = deterministicIdentifierLane.filter(keepBaseline);
+        identifierLane = identifierLane.filter(keepBaseline);
+        symbolLane = symbolLane.filter(keepBaseline);
+        rescued = rescued.filter(keepBaseline);
+      }
+    }
+
     const prePrimaryLane = mergeTieredResults(deterministicIdentifierLane, identifierLane, maxResults * 4);
     // An explicit definition lookup can resolve to a symbol whose declaration
     // spans more lines than any indexable chunk. Keep that exact symbol ahead
@@ -6528,13 +6548,10 @@ export class Indexer {
       !explicitIdentifierLookup && identifierHints.length === 0 && fusionStrategy === "rrf" && rerankTopN > 0 &&
       scopedSemanticCandidates.length > 0 && scopedKeywordCandidates.length > 0 &&
       !this.config.reranker?.enabled;
-    const minScore = this.config.search.minScore;
     const tiered = balanceConceptualLanes
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
-    const passesFinalFilters = (candidate: RankedCandidate): boolean =>
-      matchesSearchFilters(candidate, options, minScore, this.projectRoot);
     let baseFiltered = tiered.filter(passesFinalFilters);
     if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
@@ -6569,8 +6586,16 @@ export class Indexer {
     let identifierFallback: RankedCandidate[] = [];
     if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
       const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
-        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot));
-      identifierFallback = (functionWrappers ? await functionWrappers.filter(candidates) : candidates).slice(0, maxResults);
+        .filter(passesFinalFilters);
+      if (functionWrappers) {
+        const suppressed = deduplicateIdentifierLanes
+          ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters)
+          : undefined;
+        const baseline = suppressed ? candidates.filter(({ id }) => !suppressed.has(id)) : candidates;
+        identifierFallback = (await functionWrappers.filter(baseline)).slice(0, maxResults);
+      } else {
+        identifierFallback = candidates.slice(0, maxResults);
+      }
     }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
