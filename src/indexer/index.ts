@@ -2021,58 +2021,71 @@ export class Indexer {
     return this.config.scope === "global" && this.database?.getMetadata(this.getProjectForceReembedMetadataKey()) === "true";
   }
 
-  private hasScopedIndexedData(): boolean {
-    if (!this.store || this.config.scope !== "global") {
-      return false;
-    }
+  private hasOwnedOrUnattributedLegacyStrategyData(): boolean {
+    const { database, store } = this;
+    if (!database || !store) return true;
 
-    if (this.hasProjectForceReembedPending()) {
-      return false;
-    }
+    const branchKeys = database.getAllBranches();
+    const ownPrefix = `${this.projectIdentityHash}:`;
+    const activeKeys = this.getBranchCatalogKeys();
+    // getAllBranches lists nonempty chunk and symbol memberships, including inactive branches.
+    if (branchKeys.some((key) => key.startsWith(ownPrefix) || activeKeys.includes(key))) return true;
+    if (branchKeys.length === 0 && database.hasChunksOrSymbols()) return true;
 
     const roots = this.getScopedRoots();
+    const isInScope = (filePath: string): boolean => this.isFileInCurrentScope(filePath, roots);
+    const unownedFiles = new Set<string>();
+    for (const filePath of this.fileHashCache.keys()) {
+      if (!path.isAbsolute(filePath)) return true;
+      if (isInScope(filePath)) unownedFiles.add(filePath);
+    }
 
-    if (Array.from(this.fileHashCache.keys()).some((filePath) => this.isFileInCurrentScope(filePath, roots))) {
+    try {
+      for (const batch of readFailedBatchRecords(this.failedBatchesPath, { malformedLineAction: "fail" })) {
+        for (const chunk of batch.chunks) {
+          const filePath = getPendingChunkFilePath(chunk);
+          if (filePath === null || !path.isAbsolute(filePath)) return true;
+          if (isInScope(filePath)) unownedFiles.add(filePath);
+        }
+      }
+    } catch (error) {
+      this.logger.warn("Cannot attribute legacy failed-batch state", { error: getErrorMessage(error) });
       return true;
     }
 
-    for (const batch of this.loadSerializedFailedBatches()) {
-      if (batch.chunks.some((chunk) => {
-        const filePath = getPendingChunkFilePath(chunk);
-        return filePath !== null && this.isFileInCurrentScope(filePath, roots);
-      })) {
-        return true;
+    const unownedVectors = new Set<string>();
+    for (const { key, metadata } of store.getAllMetadata()) {
+      if (!path.isAbsolute(metadata.filePath)) return true;
+      if (isInScope(metadata.filePath)) unownedVectors.add(key);
+    }
+
+    for (const branchKey of branchKeys) {
+      if (!/^[0-9a-f]{16}:.+$/.test(branchKey)) {
+        // A bare branch cannot disambiguate tenants, even if a sibling also
+        // references one of its files.
+        const couldBeInScope = (filePath: string): boolean => !path.isAbsolute(filePath) || isInScope(filePath);
+        if (database.getBranchFilePaths(branchKey).some(couldBeInScope)
+          || database.getSymbolsForBranch(branchKey).some(({ filePath }) => couldBeInScope(filePath))) return true;
+        continue;
+      }
+
+      // Hashes (including checkpoint hashes) and failed retries are shared
+      // file records. Only a sibling catalog referencing that same file
+      // attributes them; retry-only files may have symbols but no vectors.
+      if (unownedFiles.size > 0) {
+        for (const filePath of database.getBranchFilePaths(branchKey)) unownedFiles.delete(filePath);
+      }
+      if (unownedFiles.size > 0) {
+        for (const { filePath } of database.getSymbolsForFiles([...unownedFiles], branchKey)) {
+          unownedFiles.delete(filePath);
+        }
+      }
+      if (unownedVectors.size > 0) {
+        for (const chunkId of database.getBranchChunkIds(branchKey)) unownedVectors.delete(chunkId);
       }
     }
 
-    if (!this.database) {
-      return false;
-    }
-
-    if (this.getBranchCatalogKeys().some((branchKey) => {
-      const branchChunkIds = this.database!.getBranchChunkIds(branchKey);
-      if (branchChunkIds.length > 0) {
-        return true;
-      }
-
-      return this.database!.getBranchSymbolIds(branchKey).length > 0;
-    })) {
-      return true;
-    }
-
-    const hasAnyBranchRows = this.database.getAllBranches().some((branchKey) => {
-      const branchChunkIds = this.database!.getBranchChunkIds(branchKey);
-      if (branchChunkIds.length > 0) {
-        return true;
-      }
-
-      return this.database!.getBranchSymbolIds(branchKey).length > 0;
-    });
-    if (hasAnyBranchRows) {
-      return false;
-    }
-
-    return this.store.getAllMetadata().some(({ metadata }) => this.isFileInCurrentScope(metadata.filePath, roots));
+    return unownedFiles.size > 0 || unownedVectors.size > 0;
   }
 
   private loadStoredEmbeddingStrategyVersion(): string | null {
@@ -2094,7 +2107,8 @@ export class Indexer {
     }
 
     const legacySharedVersion = this.database.getMetadata("index.embeddingStrategyVersion");
-    if (legacySharedVersion && this.hasScopedIndexedData()) {
+    if (legacySharedVersion && legacySharedVersion !== EMBEDDING_STRATEGY_VERSION
+      && this.hasOwnedOrUnattributedLegacyStrategyData()) {
       return legacySharedVersion;
     }
 
@@ -4143,6 +4157,8 @@ export class Indexer {
 
   private async maybeRunAutoGc(): Promise<void> {
     if (!this.database) return;
+    if (this.config.scope === "global"
+      && this.indexCompatibility?.code === IncompatibilityCode.EMBEDDING_STRATEGY_MISMATCH) return;
 
     const lastGcTimestamp = this.database.getMetadata("lastGcTimestamp");
     const now = Date.now();
