@@ -486,15 +486,21 @@ function areDuplicateFileEvidence(a: RankedCandidate, b: RankedCandidate): boole
 
 function deduplicateEvidence(
   entries: ScoredCandidate[],
-  keepDistinctFunction?: (a: RankedCandidate, b: RankedCandidate) => boolean,
+  onSoleDuplicate?: (winner: RankedCandidate, duplicate: RankedCandidate) => void,
 ): ScoredCandidate[] {
   const selected: ScoredCandidate[] = [];
   const byFile = new Map<string, ScoredCandidate[]>();
   for (const entry of entries) {
     const filePath = normalizePath(entry.candidate.metadata.filePath);
     const existing = byFile.get(filePath);
-    if (existing?.some(({ candidate }) => areDuplicateFileEvidence(candidate, entry.candidate)
-      && !keepDistinctFunction?.(candidate, entry.candidate))) continue;
+    const suppressor = existing?.find(({ candidate }) => areDuplicateFileEvidence(candidate, entry.candidate));
+    if (suppressor) {
+      if (onSoleDuplicate && !existing?.some((other) =>
+        other !== suppressor && areDuplicateFileEvidence(other.candidate, entry.candidate))) {
+        onSoleDuplicate(suppressor.candidate, entry.candidate);
+      }
+      continue;
+    }
     selected.push(entry);
     if (existing) existing.push(entry);
     else byFile.set(filePath, [entry]);
@@ -539,7 +545,7 @@ function diversify(entries: ScoredCandidate[], preserveExactMatches: boolean): S
 interface IntentRankingOptions {
   prioritizeSourcePaths?: boolean;
   diversifyByFile?: boolean;
-  keepDistinctFunction?: (a: RankedCandidate, b: RankedCandidate) => boolean;
+  onSoleDuplicate?: (winner: RankedCandidate, duplicate: RankedCandidate) => void;
 }
 
 export function rankIntentAwareCandidates(
@@ -569,7 +575,7 @@ export function rankIntentAwareCandidates(
     originalIndex: topN + index,
     nameMatch: nameMatchStrength(candidate.metadata.name, intent.identifierHints),
   }));
-  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], options?.keepDistinctFunction);
+  const deduplicated = deduplicateEvidence([...scoredHead, ...scoredTail], options?.onSoleDuplicate);
   const shouldDiversify = intent.primary !== "definition" && intent.primary !== "implementation" || intent.identifierHints.length === 0;
   const preserveExactMatches = intent.identifierHints.length > 0 &&
     (intent.primary === "definition" || intent.primary === "implementation" || intent.primary === "neutral");

@@ -1234,7 +1234,9 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
     return Response.json({ data: input.map((text) => {
       if (text === nestedQuery) return { embedding: [0, 1, 0, 0] };
       if (text.includes("const expr = function namedExpression()")) return { embedding: [0.6, 0.8, 0, 0] };
-      if (text.startsWith("function nestedExpression()")) return { embedding: [0, 1, 0, 0] };
+      // The named expression and export continuation share a source prefix;
+      // only the expression's embedding header identifies its own row.
+      if (text.startsWith('TypeScript function "nestedExpression"\n')) return { embedding: [0, 1, 0, 0] };
       return { embedding: [1, 0, 0, 0] };
     }) });
   });
@@ -1374,8 +1376,13 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
         const proved = await retrieveText(functionFilter, byExportName);
         expect.soft(proved, `${name}: proven same-start continuation`).toMatch(continuation);
         const byExpressionName = name === "codebase_search" ? { query: nestedQuery } : { code: nestedQuery };
+        const expression = name === "find_similar"
+          ? /function "nestedExpression" in .*[/\\]split\.ts:10-10 \(similarity: 100\.0%\)/
+          : /function "nestedExpression" in .*[/\\]split\.ts:10-10\b/;
+        expect.soft(await retrieveText({}, byExpressionName), `${name}: independently ranked without the filter`)
+          .toMatch(expression);
         expect.soft(await retrieveText(functionFilter, byExpressionName), `${name}: independently ranked expression`)
-          .toMatch(/function "nestedExpression" in .*[/\\]split\.ts:10-10\b/);
+          .toMatch(expression);
         try {
           // Keep the colliding continuation and nested expression unchanged,
           // but remove the function header from the current source.
@@ -1385,7 +1392,7 @@ it("filters both MCP retrieval tools to functions after reopening a hybrid index
           const text = await retrieveText(functionFilter, byExportName);
           expect.soft(text, `${name}: stale same-start export header`).not.toMatch(/export_statement [^\n]*[/\\]split\.ts:/);
           expect.soft(await retrieveText(functionFilter, byExpressionName), `${name}: unaffected nested expression`)
-            .toMatch(/function "nestedExpression" in .*[/\\]split\.ts:/);
+            .toMatch(expression);
         } finally {
           fs.writeFileSync(split, files["split.ts"]!);
         }
@@ -1527,17 +1534,26 @@ it.each([
         { kind: "function_declaration", symbol: "secondNeighbor", span: "1-1", score: name === "codebase_search" ? "0.60" : "60.0%" },
       ]);
       const expected = keepExpression ? [
-        ...baseline.slice(0, 2),
+        ...baseline,
         { kind: "function", symbol: "shared", span, score: name === "codebase_search" ? "0.80" : "80.0%" },
-        baseline[2],
       ] : baseline;
       expect.soft(await retrieve("function"), name).toEqual(expected);
-      expect.soft(await retrieve("function", 2), name).toEqual(expected.slice(0, 2));
+      for (const limit of [1, 2, 3]) {
+        expect.soft(await retrieve("function", limit), `${name}: full limit ${limit}`)
+          .toEqual(await retrieve(undefined, limit));
+      }
       if (keepExpression) {
         const bindings = path.join(root, "bindings.ts");
         fs.unlinkSync(bindings);
         try {
           expect.soft(await retrieve("function"), `${name}: verified retained export and nested expression`)
+            .toEqual(expected);
+        } finally {
+          fs.writeFileSync(bindings, source);
+        }
+        try {
+          fs.truncateSync(bindings, 8 * 1024 * 1024 + 1);
+          expect.soft(await retrieve("function"), `${name}: oversized live source uses retained proof`)
             .toEqual(expected);
         } finally {
           fs.writeFileSync(bindings, source);
@@ -1594,6 +1610,10 @@ it("recognizes an indexed split export with a dropped opening window only from o
       expect(unfiltered, name).toMatch(continuation);
       expect(unfiltered, name).not.toMatch(opening);
       expect.soft(await retrieve("function"), name).toMatch(continuation);
+      fs.truncateSync(file, 8 * 1024 * 1024 + 1);
+      expect(await retrieve(), `${name}: oversized live source still has indexed row`).toMatch(continuation);
+      expect.soft(await retrieve("function"), `${name}: oversized source cannot authenticate the missing opener`)
+        .not.toMatch(continuation);
       fs.writeFileSync(file, source.replace("export function f() {", "export class f { static {").replace(/\n}\n$/, "\n}}\n"));
       expect(await retrieve(), `${name}: changed source still has indexed row`).toMatch(continuation);
       expect.soft(await retrieve("function"), `${name}: changed opener`).not.toMatch(continuation);

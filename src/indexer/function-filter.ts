@@ -63,12 +63,29 @@ export function matchesChunkType(metadata: ChunkMetadata, requested: string): bo
   }
 }
 
+// Bound live input before sending it to the native parser, independently of
+// the replay budget for retained source.
+const MAX_LIVE_SOURCE_BYTES = 8 * 1024 * 1024;
+class SourceReadLimitError extends Error {}
+
 export async function readRegularSource(sourcePath: string): Promise<string> {
   // Opening a FIFO for reading without O_NONBLOCK can hang before fstat.
   const file = await open(sourcePath, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0));
   try {
-    if (!(await file.stat()).isFile()) throw new Error("Source is not a regular file");
-    return await file.readFile("utf8");
+    const stats = await file.stat();
+    if (!stats.isFile()) throw new Error("Source is not a regular file");
+    if (stats.size > MAX_LIVE_SOURCE_BYTES) throw new SourceReadLimitError("Source exceeds the live read limit");
+
+    // One sentinel byte detects growth since fstat without reading to EOF
+    // into an unbounded allocation. Retry classification from retained bytes.
+    const bytes = Buffer.allocUnsafe(stats.size + 1);
+    let length = 0;
+    while (length < bytes.length) {
+      const { bytesRead } = await file.read(bytes, length, bytes.length - length, length);
+      if (bytesRead === 0) return bytes.toString("utf8", 0, length);
+      length += bytesRead;
+    }
+    throw new SourceReadLimitError("Source grew during the live read");
   } finally {
     await file.close();
   }
@@ -100,7 +117,8 @@ async function loadSource(sourcePath: string): Promise<LoadedSource> {
     return { source: await readRegularSource(sourcePath), mayUseEmbedding: true };
   } catch (error: unknown) {
     return {
-      mayUseEmbedding: error instanceof Error && "code" in error && error.code === "ENOENT",
+      mayUseEmbedding: error instanceof SourceReadLimitError
+        || (error instanceof Error && "code" in error && error.code === "ENOENT"),
     };
   }
 }
@@ -110,6 +128,7 @@ export class FunctionWrapperFilter {
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
   private readonly distinctByFile = new Map<string, ReadonlySet<string>>();
   private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
+  private distinctPartners?: Array<{ winner: RankedCandidate; duplicate: RankedCandidate }>;
   private readonly replay = new native.IndexedFunctionReplay();
 
   constructor(
@@ -200,23 +219,44 @@ export class FunctionWrapperFilter {
     return found;
   }
 
-  get distinctFunctionDedup(): ((a: RankedCandidate, b: RankedCandidate) => boolean) | undefined {
-    return this.distinctByFile.size > 0 ? this.keepDistinctFunction : undefined;
+  get onSoleDuplicate(): ((winner: RankedCandidate, duplicate: RankedCandidate) => void) | undefined {
+    return this.distinctByFile.size > 0 ? this.collectDistinctPartner : undefined;
   }
 
-  private readonly keepDistinctFunction = (a: RankedCandidate, b: RankedCandidate): boolean => {
-    const firstKind: string = a.metadata.chunkType;
-    const firstIsExport = firstKind === "export_statement";
-    const exported = firstIsExport ? a : b;
-    const expression = firstIsExport ? b : a;
+  private readonly collectDistinctPartner = (winner: RankedCandidate, duplicate: RankedCandidate): void => {
+    const winnerKind: string = winner.metadata.chunkType;
+    const exported = winnerKind === "export_statement" ? winner : duplicate;
+    const expression = exported === winner ? duplicate : winner;
     const outer = exported.metadata;
     const inner = expression.metadata;
     const outerKind: string = outer.chunkType;
-    return exported.id !== expression.id
+    if (exported.id !== expression.id
       && outerKind === "export_statement" && inner.chunkType === "function"
       && outer.filePath === inner.filePath && outer.hash !== inner.hash
-      && this.distinctByFile.get(outer.filePath)?.has(`${wrapperKey(outer)}\0${wrapperKey(inner)}`) === true;
+      && this.distinctByFile.get(outer.filePath)?.has(`${wrapperKey(outer)}\0${wrapperKey(inner)}`)) {
+      (this.distinctPartners ??= []).push({ winner, duplicate });
+    }
   };
+
+  appendDistinctPartners(
+    results: RankedCandidate[],
+    limit: number,
+    isEligible: (candidate: RankedCandidate) => boolean,
+  ): void {
+    if (!this.distinctPartners || results.length === 0 || results.length >= limit) return;
+    // Only baseline survivors can authorize a partner; an added row cannot.
+    const winners = new Set(results.map(({ id }) => id));
+    for (const { winner, duplicate } of this.distinctPartners) {
+      if (!winners.has(winner.id) || !isEligible(duplicate)) continue;
+      const { filePath } = duplicate.metadata;
+      const key = wrapperKey(duplicate.metadata);
+      const alreadyPresent = results.some(({ id, metadata }) =>
+        id === duplicate.id || (metadata.filePath === filePath && wrapperKey(metadata) === key));
+      if (!alreadyPresent) results.push(duplicate);
+      winners.delete(winner.id);
+      if (results.length >= limit) return;
+    }
+  }
 
   async filter(candidates: RankedCandidate[]): Promise<RankedCandidate[]> {
     const [filtered] = await this.filterLanes(candidates);

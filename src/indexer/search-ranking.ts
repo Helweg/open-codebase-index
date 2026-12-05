@@ -3,7 +3,7 @@ import { analyzeQueryIntent, rankIntentAwareCandidates } from "./intent-aware-ra
 
 export type RankedCandidate = { id: string; score: number; metadata: ChunkMetadata };
 
-type KeepDistinctFunction = (a: RankedCandidate, b: RankedCandidate) => boolean;
+type OnSoleDuplicate = (winner: RankedCandidate, duplicate: RankedCandidate) => void;
 
 export function applyCommunityBoost(
   candidates: RankedCandidate[],
@@ -47,7 +47,7 @@ interface SemanticRankOptions {
   rerankTopN: number;
   limit: number;
   prioritizeSourcePaths?: boolean;
-  keepDistinctFunction?: KeepDistinctFunction;
+  onSoleDuplicate?: OnSoleDuplicate;
 }
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
@@ -170,7 +170,7 @@ export function rerankResults(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; keepDistinctFunction?: KeepDistinctFunction }
+  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; onSoleDuplicate?: OnSoleDuplicate }
 ): RankedCandidate[] {
   return rankIntentAwareCandidates(query, candidates, rerankTopN, options);
 }
@@ -262,13 +262,13 @@ export function rankHybridResults(
   query: string,
   semanticResults: RankedCandidate[],
   keywordResults: RankedCandidate[],
-  options: HybridRankOptions & { prioritizeSourcePaths?: boolean; keepDistinctFunction?: KeepDistinctFunction }
+  options: HybridRankOptions & { prioritizeSourcePaths?: boolean; onSoleDuplicate?: OnSoleDuplicate }
 ): RankedCandidate[] {
   const prioritizeSourcePaths = options.prioritizeSourcePaths ?? classifyQueryIntentRaw(query) === "source";
   const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}`;
   let bucket: Map<string, RankedCandidate[]> | undefined;
-  // An authenticated pair is request-local and is not part of the cache key.
-  if (!options.keepDistinctFunction) {
+  // A cache hit would skip the request-local duplicate observer.
+  if (!options.onSoleDuplicate) {
     let byKeyword = rankHybridResultsCache.get(semanticResults);
     if (!byKeyword) {
       byKeyword = new WeakMap();
@@ -305,8 +305,6 @@ export function rankHybridResults(
     : fuseResultsWeighted(semanticResults, keywordResults, options.hybridWeight, fusionLimit);
   const rerankPoolLimit = Math.max(overfetchLimit, options.rerankTopN * 3, options.limit * 6);
   if (preserveLaneCoverage) {
-    // Keep original lane positions and credit, even when final dedup can
-    // retain a proven pair of distinct functions.
     const semanticLane = rerankResults(query, semanticResults, options.rerankTopN, {
       prioritizeSourcePaths,
       diversifyByFile: false,
@@ -323,7 +321,7 @@ export function rankHybridResults(
   // admission order so displaced lexical evidence remains available to callers.
   const ranked = rerankResults(query, preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit), options.rerankTopN, {
     prioritizeSourcePaths,
-    keepDistinctFunction: options.keepDistinctFunction,
+    onSoleDuplicate: options.onSoleDuplicate,
   });
 
   if (bucket) {
@@ -345,6 +343,6 @@ export function rankSemanticOnlyResults(
   const bounded = semanticResults.slice(0, overfetchLimit);
   return rerankResults(query, bounded, options.rerankTopN, {
     prioritizeSourcePaths: options.prioritizeSourcePaths ?? false,
-    keepDistinctFunction: options.keepDistinctFunction,
+    onSoleDuplicate: options.onSoleDuplicate,
   });
 }

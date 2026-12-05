@@ -410,6 +410,116 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     ]));
   });
 
+  it("does not let a restored same-line export suppress a third function", async () => {
+    const query = "examples for comparable code";
+    fs.writeFileSync(path.join(tempDir, "app/indexer/collision.ts"),
+      'export function shared() { const run = function shared() { return "private binding body"; }; '
+      + 'const other = function sameLineNeighbor() { return "separate neighbor"; }; return run() + other(); }\n');
+    fetchSpy.mockImplementation(async (_url, init) => {
+      const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+      return Response.json({ data: input.map((text) => ({
+        embedding: text.includes("export function") ? [0.96, 0.28, 0, 0]
+          : text.includes("separate neighbor") ? [0.8, 0.6, 0, 0] : [1, 0, 0, 0],
+      })) });
+    });
+    const config = parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+      include: ["app/indexer/collision.ts"],
+      indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0, includeContext: false },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    await indexer.index();
+
+    for (const retrieve of [
+      (chunkType?: string) => indexer.search(query, 10, { filterByBranch: false, metadataOnly: true, chunkType }),
+      (chunkType?: string) => indexer.findSimilar(query, 10, { filterByBranch: false, chunkType }),
+    ]) {
+      const baseline = await retrieve();
+      expect(baseline.map(({ name, chunkType, startLine, endLine }) => [name, chunkType, startLine, endLine]))
+        .toEqual([["shared", "function", 1, 1], ["sameLineNeighbor", "function", 1, 1]]);
+      expect.soft(await retrieve("function")).toEqual([
+        ...baseline,
+        expect.objectContaining({ name: "shared", chunkType: "export_statement", startLine: 1, endLine: 1 }),
+      ]);
+    }
+  });
+
+  it.each(["diversity", "conceptual RRF", "external reranker"] as const)(
+    "keeps baseline %s with an authenticated collision",
+    async (mode) => {
+      const query = mode === "conceptual RRF" ? "prevent concurrent lock contention" : "examples for comparable code";
+      fs.writeFileSync(path.join(tempDir, "app/indexer/alpha.ts"),
+        `export function shared() { const run = function shared() { return "private binding body ${query}"; }; return run(); }\n`
+        + `\nfunction laterAlpha() { return "${mode === "conceptual RRF" ? "semantic-only independent evidence" : query}"; }\n`);
+      fs.writeFileSync(path.join(tempDir, "app/indexer/beta.ts"),
+        `function firstBeta() { return "${query}"; }\n\nfunction prevent() { return "${query}"; }\n`);
+      const shortlists: string[][] = [];
+      fetchSpy.mockImplementation(async (url, init) => {
+        if (String(url).endsWith("/rerank")) {
+          const { documents } = JSON.parse(String(init?.body)) as { documents: string[] };
+          shortlists.push(documents);
+          return Response.json({ results: [...documents.keys()].reverse().map((index) => ({ index, relevance_score: 0.1 })) });
+        }
+        const { input } = JSON.parse(String(init?.body)) as { input: string[] };
+        return Response.json({ data: input.map((text) => ({
+          embedding: text === query || text.includes("export function") ? [1, 0, 0, 0]
+            : text.includes("firstBeta") ? [0.96, 0.28, 0, 0]
+            : text.includes("private binding body") ? [0.8, 0.6, 0, 0]
+            : text.includes("laterAlpha") ? [0.6, 0.8, 0, 0] : [0.28, 0.96, 0, 0],
+        })) });
+      });
+      const config = parseConfig({
+        embeddingProvider: "custom",
+        customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
+        include: ["app/indexer/alpha.ts", "app/indexer/beta.ts"],
+        indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
+        search: {
+          fusionStrategy: mode === "conceptual RRF" ? "rrf" : "weighted",
+          hybridWeight: 0, rrfK: 60, rerankTopN: 1, minScore: 0, includeContext: false,
+        },
+        reranker: {
+          enabled: mode === "external reranker", provider: "custom", model: "fixture",
+          baseUrl: "https://rerank.example/v1", topN: 3,
+        },
+      });
+      const indexer = new Indexer(tempDir, config, "opencode");
+      _indexers.push(indexer);
+      await indexer.index();
+
+      const traces: SearchTrace[] = [];
+      const search = (chunkType?: string) => indexer.search(query, 10, {
+        filterByBranch: false, metadataOnly: true, prioritizeSourcePaths: mode === "conceptual RRF",
+        chunkType, trace: (trace) => traces.push(trace),
+      });
+      const baseline = await search();
+      const baselineShortlists = shortlists.splice(0);
+      expect(baseline.map(({ name }) => name).sort()).toEqual(["firstBeta", "laterAlpha", "prevent", "shared"]);
+      if (mode === "diversity") {
+        expect(baseline.map(({ name }) => name)).toEqual(["shared", "firstBeta", "laterAlpha", "prevent"]);
+      } else if (mode === "conceptual RRF") {
+        const { hybridCandidates, tieredCandidates } = traces[0];
+        expect(tieredCandidates.find(({ name }) => name === "laterAlpha")?.score)
+          .not.toBe(hybridCandidates.find(({ name }) => name === "laterAlpha")?.score);
+      } else {
+        expect(baselineShortlists.map((documents) => documents.length)).toEqual([3]);
+      }
+
+      const partnerKind = baseline.find(({ name }) => name === "shared")?.chunkType === "export_statement"
+        ? "function" : "export_statement";
+      expect.soft(await search("function")).toEqual([
+        ...baseline,
+        expect.objectContaining({ name: "shared", chunkType: partnerKind }),
+      ]);
+      expect.soft(shortlists).toEqual(baselineShortlists);
+      const { finalCandidates: _before, ...baselineStages } = traces[0];
+      const { finalCandidates: _after, ...filteredStages } = traces[1];
+      expect.soft(filteredStages).toEqual(baselineStages);
+    },
+  );
+
   it.each(["weighted", "rrf", "reranker success", "reranker failure"] as const)(
     "keeps baseline search scores, ordering and truncation (%s)",
     async (mode) => {

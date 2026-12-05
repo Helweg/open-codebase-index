@@ -6458,7 +6458,7 @@ export class Indexer {
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
-      keepDistinctFunction: functionWrappers?.distinctFunctionDedup,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
     });
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
@@ -6533,10 +6533,9 @@ export class Indexer {
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
-
-    let baseFiltered = tiered.filter((r) =>
-      matchesSearchFilters(r, options, minScore, this.projectRoot)
-    );
+    const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      matchesSearchFilters(candidate, options, minScore, this.projectRoot);
+    let baseFiltered = tiered.filter(passesFinalFilters);
     if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
     let communityRanked = baseFiltered;
@@ -6560,17 +6559,12 @@ export class Indexer {
         });
       }
     }
-
-    // Source-path preference must retain text-fallback blocks. Declaration-only
-    // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const implementationOnly = communityRanked.filter((r) =>
+    const isImplementationResult = (r: RankedCandidate): boolean =>
       isLikelyImplementationPath(r.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
-    );
-    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
-      ? implementationOnly
-      : communityRanked
-    ).slice(0, maxResults);
+      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType));
+    const implementationOnly = communityRanked.filter(isImplementationResult);
+    const preferImplementation = sourceIntent && hasCodeHints && implementationOnly.length > 0;
+    const filtered = (preferImplementation ? implementationOnly : communityRanked).slice(0, maxResults);
 
     let identifierFallback: RankedCandidate[] = [];
     if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
@@ -6580,6 +6574,9 @@ export class Indexer {
     }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
+    functionWrappers?.appendDistinctPartners(finalResults, maxResults, (candidate) =>
+      passesFinalFilters(candidate) && (!preferImplementation || isImplementationResult(candidate)),
+    );
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -7540,21 +7537,21 @@ export class Indexer {
           this.logger,
         )
       : undefined;
-    // Load proof before dedup only for candidates that could pass the final
-    // filter. Similarity still ranks the original pool, including ineligible rows.
+    // Prove only candidates that could pass the final filter, but rank the
+    // original pool, including ineligible rows.
     const eligible = functionWrappers && new Set(
       (await functionWrappers.filter(semanticCandidates.filter(isAllowedCandidate))).map(({ id }) => id),
     );
-    const keepDistinctFunction = functionWrappers?.distinctFunctionDedup;
     const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
       rerankTopN: this.config.search.rerankTopN,
       limit,
       prioritizeSourcePaths: false,
-      keepDistinctFunction: eligible && keepDistinctFunction
-        ? (a, b) => eligible.has(a.id) && eligible.has(b.id) && keepDistinctFunction(a, b)
-        : undefined,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
     });
     const filtered = ranked.filter(eligible ? ({ id }) => eligible.has(id) : isAllowedCandidate).slice(0, limit);
+    if (eligible) {
+      functionWrappers?.appendDistinctPartners(filtered, limit, ({ id }) => eligible.has(id));
+    }
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
