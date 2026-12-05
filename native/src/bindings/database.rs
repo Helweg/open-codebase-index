@@ -556,6 +556,13 @@ impl Database {
     }
 
     #[napi]
+    pub fn get_unbranched_file_paths(&self) -> Result<Vec<String>> {
+        self.with_conn(|conn| {
+            db::get_unbranched_file_paths(conn).map_err(|e| Error::from_reason(e.to_string()))
+        })
+    }
+
+    #[napi]
     pub fn get_metadata(&self, key: String) -> Result<Option<String>> {
         self.with_conn(|conn| {
             db::get_metadata(conn, &key).map_err(|e| Error::from_reason(e.to_string()))

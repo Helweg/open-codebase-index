@@ -1191,6 +1191,19 @@ pub fn get_all_branches(conn: &Connection) -> DbResult<Vec<String>> {
     Ok(results)
 }
 
+/// Paths requiring ownership inspection, including orphan rows in a mixed catalog.
+pub fn get_unbranched_file_paths(conn: &Connection) -> DbResult<Vec<String>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT file_path FROM chunks c WHERE NOT EXISTS (
+            SELECT 1 FROM branch_chunks WHERE chunk_id = c.chunk_id
+        ) UNION SELECT file_path FROM symbols s WHERE NOT EXISTS (
+            SELECT 1 FROM branch_symbols WHERE symbol_id = s.id
+        ) ORDER BY file_path",
+    )?;
+    let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Remove all indexed data so a force rebuild starts from an empty database.
 pub fn clear_all_indexed_data(conn: &Connection) -> DbResult<()> {
     conn.execute("DELETE FROM branch_symbols", [])?;

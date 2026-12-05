@@ -102,6 +102,7 @@ describe("failed state persistence utility", () => {
     fs.writeFileSync(
       failedBatchesPath,
       JSON.stringify([
+        { chunks: null },
         {
           chunks: [makeChunk("legacy", "legacy")],
           error: "legacy failure",
@@ -113,6 +114,7 @@ describe("failed state persistence utility", () => {
     );
 
     const records = await collectFailedBatches<FixtureChunk>(failedBatchesPath);
+    await expect(collectFailedBatches(failedBatchesPath, { malformedLineAction: "fail" })).rejects.toThrow("Malformed legacy failed-batch record");
 
     expect(records).toEqual([
       {

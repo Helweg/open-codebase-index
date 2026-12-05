@@ -20,7 +20,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Evaluation sweeps**: Preserve fixed search overrides on axes that are not swept.
 - **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.
 - **Evaluation CI**: Enforce retrieval budgets on ready structural indexes without embeddings, and report empty or unusable active branch catalogs before evaluation.
-- **Shared global index registration**: Let a new project index normally when overlapping legacy evidence belongs only to a sibling project. Keep rejecting incompatible or ambiguous evidence without changing the existing catalog.
+- **Shared global index registration**: Let a new project index when overlapping legacy records can be tied to a sibling's exact snapshot. A shared chunk ID has only one vector slot: registration refuses to replace it if the sibling's strategy is incompatible. Identical raw text at different chunk IDs can use separate vectors without overwriting the old raw-hash cache entry. If a legacy hash or retry has no verifiable snapshot witness (for example, a symbol-less document), registration still refuses without changing the existing catalog.
 
 ## [0.40.2] - 2026-11-25
 

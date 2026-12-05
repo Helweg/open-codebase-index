@@ -55,6 +55,14 @@ export class VectorStore {
     return this.inner.remove(id);
   }
 
+  getVector(id: string): Float32Array | undefined {
+    return this.inner.getVector(id) ?? undefined;
+  }
+
+  retainExcluding(ids: string[]): void {
+    this.inner.retainExcluding(ids);
+  }
+
   save(): void {
     this.inner.save();
   }

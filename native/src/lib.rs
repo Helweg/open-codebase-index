@@ -337,6 +337,21 @@ impl VectorStore {
     }
 
     #[napi]
+    pub fn get_vector(&self, id: String) -> Result<Option<Float32Array>> {
+        self.inner
+            .get_vector(&id)
+            .map(|vector| vector.map(Float32Array::from))
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn retain_excluding(&mut self, ids: Vec<String>) -> Result<()> {
+        self.inner
+            .retain_excluding(&ids)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub fn save(&mut self) -> Result<()> {
         self.inner
             .save()

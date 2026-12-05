@@ -328,6 +328,40 @@ impl VectorStoreInner {
         }
     }
 
+    pub fn get_vector(&self, key: &str) -> Result<Option<Vec<f32>>> {
+        let Some(&id) = self.stored.key_to_id.get(key) else {
+            return Ok(None);
+        };
+        let mut vector = vec![0.0; self.dimensions];
+        if self.index.get(id, &mut vector)? != 1 {
+            return Err(anyhow!("Missing vector for key {key}"));
+        }
+        Ok(Some(vector))
+    }
+
+    // Rebuild mixed-strategy data from the actual slots, not the raw hash cache.
+    pub fn retain_excluding(&mut self, excluded: &[String]) -> Result<()> {
+        let excluded: HashSet<&str> = excluded.iter().map(String::as_str).collect();
+        let mut retained = Self::new(self.index_path.clone(), self.dimensions)?;
+        let mut vector = vec![0.0; self.dimensions];
+        for (key, &id) in &self.stored.key_to_id {
+            if excluded.contains(key.as_str()) {
+                continue;
+            }
+            if self.index.get(id, &mut vector)? != 1 {
+                return Err(anyhow!("Missing vector for key {key}"));
+            }
+            let metadata = self
+                .stored
+                .metadata
+                .get(key)
+                .ok_or_else(|| anyhow!("Missing metadata for key {key}"))?;
+            retained.add(key, &vector, metadata)?;
+        }
+        *self = retained;
+        Ok(())
+    }
+
     pub fn save(&mut self) -> Result<()> {
         self.validate_structure()?;
         self.stored.vector_fingerprint = None;

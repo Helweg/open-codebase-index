@@ -222,6 +222,11 @@ export class Database {
     return this.inner.getAllBranches();
   }
 
+  getUnbranchedFilePaths(): string[] {
+    this.throwIfClosed();
+    return this.inner.getUnbranchedFilePaths();
+  }
+
   getMetadata(key: string): string | null {
     this.throwIfClosed();
     return this.inner.getMetadata(key) ?? null;

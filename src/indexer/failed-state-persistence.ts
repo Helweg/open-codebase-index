@@ -143,10 +143,12 @@ function* readLegacyFailedBatchRecords<TChunk = unknown>(
     return;
   }
 
-  for (const entry of parsed) {
+  for (const [index, entry] of parsed.entries()) {
     const normalized = normalizeFailedBatchRecord<TChunk>(entry);
     if (normalized) {
       yield normalized;
+    } else if (options.malformedLineAction === "fail") {
+      handleMalformedLine(filePath, index + 1, JSON.stringify(entry), new Error("Malformed legacy failed-batch record"), options);
     }
   }
 }
