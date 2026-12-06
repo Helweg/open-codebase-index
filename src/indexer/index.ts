@@ -4469,11 +4469,11 @@ export class Indexer {
   private saveIndexCompletionMetadata(
     database: Database,
     provider: ConfiguredProviderInfo | null,
-    projectStrategyPublished = false,
+    strategyPublished = false,
   ): void {
     const now = new Date().toISOString();
     const existingCreatedAt = database.getMetadata("index.createdAt");
-    const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
+    const completeProjectEmbeddingStrategyReset = provider !== null && !strategyPublished && !this.hasProjectForceReembedPending();
 
     database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
@@ -4492,7 +4492,7 @@ export class Indexer {
         if (completeProjectEmbeddingStrategyReset) {
           database.deleteMetadata(this.getProjectForceReembedMetadataKey());
         }
-      } else if (!projectStrategyPublished) {
+      } else if (!strategyPublished) {
         database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       }
     }
@@ -4987,6 +4987,7 @@ export class Indexer {
       || database.getAllBranches().length > 0;
     const forceScopedReembed = !isStructural && scopedRoots !== null && database.getMetadata(this.getProjectForceReembedMetadataKey()) === "true";
     const failedForcedChunkIds = new Set<string>();
+    let scopedReembedInputFailed = false;
 
     if (!isStructural && !this.indexCompatibility?.compatible) {
       throw new Error(
@@ -5465,6 +5466,9 @@ export class Indexer {
             return null;
           }
         }))).filter((entry): entry is NonNullable<typeof entry> => entry !== null);
+        if (forceScopedReembed && preparedEntries.length !== descriptorBatch.length) {
+          scopedReembedInputFailed = true;
+        }
         throwIfOperationAborted(signal);
         const parsedFiles = preparedEntries;
         const parseMs = performance.now() - parseStartTime;
@@ -5485,6 +5489,7 @@ export class Indexer {
           const parsed = entry.prepared;
           const descriptor = entry.descriptor;
           const sourceContent = entry.sourceContent;
+          if (forceScopedReembed && parsed.parseFailed) scopedReembedInputFailed = true;
 
           if (
             parsed.parseFailed === true
@@ -6006,6 +6011,8 @@ export class Indexer {
         ? null
         : requireLoadedCapability(configuredProviderInfo, "embedding provider configuration");
       const publishProjectStrategy = hybridProvider !== null && this.config.scope === "project" && !forceScopedReembed;
+      const completedScopedPass = forceScopedReembed && !scopedReembedInputFailed;
+      const publishScopedReembed = completedScopedPass && failedForcedChunkIds.size === 0;
       if (hybridProvider !== null) {
         // Catalog readers validate this record against the same committed SQLite state.
         this.saveIndexCompatibilityMetadata(database, hybridProvider);
@@ -6025,6 +6032,14 @@ export class Indexer {
       if (!isStructural) requireLoadedCapability(store, "vector store").save();
       if (!isStructural) this.saveInvertedIndex(invertedIndex);
       if (structuralGeneration) database.setMetadata("index.structuralGeneration", structuralGeneration);
+      if (publishScopedReembed) {
+        database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+        database.setMetadata(this.getProjectMigrationFinalizedMetadataKey(), "true");
+        database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+      } else if (scopedReembedInputFailed) {
+        // An embedding-only retry cannot recover files this pass could not prepare.
+        database.deleteMetadata(this.getProjectMigrationFinalizedMetadataKey());
+      }
       throwIfOperationAborted(signal);
       database.commitWriteTransaction();
       writeTransactionActive = false;
@@ -6058,16 +6073,14 @@ export class Indexer {
       }
 
       stats.durationMs = Date.now() - startTime;
-      if (forceScopedReembed && failedForcedChunkIds.size === 0) {
-        database.deleteMetadata(this.getProjectForceReembedMetadataKey());
-      }
-      if (forceScopedReembed) {
+      if (completedScopedPass && !publishScopedReembed) {
+        // A full pass with embedding failures still needs retryFailedBatches to finish.
         database.setMetadata(this.getProjectMigrationFinalizedMetadataKey(), "true");
       }
       saveBranchMigrationVersions(database, migrationSuffix);
       this.saveBranchCommit(database, indexedCommit);
       if (hybridProvider === null) this.saveIndexMetadata(null);
-      else this.saveIndexCompletionMetadata(database, hybridProvider, publishProjectStrategy);
+      else this.saveIndexCompletionMetadata(database, hybridProvider, publishProjectStrategy || publishScopedReembed);
       this.indexCompatibility = { compatible: true };
 
       this.logger.recordIndexingEnd();
