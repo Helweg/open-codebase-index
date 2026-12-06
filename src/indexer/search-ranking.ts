@@ -3,6 +3,8 @@ import { analyzeQueryIntent, rankIntentAwareCandidates } from "./intent-aware-ra
 
 export type RankedCandidate = { id: string; score: number; metadata: ChunkMetadata };
 
+type OnSoleDuplicate = (winner: RankedCandidate, duplicate: RankedCandidate) => void;
+
 export function applyCommunityBoost(
   candidates: RankedCandidate[],
   sameCommunityCandidateIds: ReadonlySet<string>,
@@ -45,6 +47,7 @@ interface SemanticRankOptions {
   rerankTopN: number;
   limit: number;
   prioritizeSourcePaths?: boolean;
+  onSoleDuplicate?: OnSoleDuplicate;
 }
 
 const RANK_HYBRID_CACHE_LIMIT = 256;
@@ -167,7 +170,7 @@ export function rerankResults(
   query: string,
   candidates: RankedCandidate[],
   rerankTopN: number,
-  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean }
+  options?: { prioritizeSourcePaths?: boolean; diversifyByFile?: boolean; onSoleDuplicate?: OnSoleDuplicate }
 ): RankedCandidate[] {
   return rankIntentAwareCandidates(query, candidates, rerankTopN, options);
 }
@@ -259,25 +262,25 @@ export function rankHybridResults(
   query: string,
   semanticResults: RankedCandidate[],
   keywordResults: RankedCandidate[],
-  options: HybridRankOptions & { prioritizeSourcePaths?: boolean }
+  options: HybridRankOptions & { prioritizeSourcePaths?: boolean; onSoleDuplicate?: OnSoleDuplicate }
 ): RankedCandidate[] {
   const prioritizeSourcePaths = options.prioritizeSourcePaths ?? classifyQueryIntentRaw(query) === "source";
   const cacheKey = `${query}\u0001${options.fusionStrategy}|${options.rrfK}|${options.hybridWeight}|${options.rerankTopN}|${options.limit}|${prioritizeSourcePaths ? 1 : 0}`;
-
-  let byKeyword = rankHybridResultsCache.get(semanticResults);
-  if (!byKeyword) {
-    byKeyword = new WeakMap<RankedCandidate[], Map<string, RankedCandidate[]>>();
-    rankHybridResultsCache.set(semanticResults, byKeyword);
-  }
-
-  let bucket = byKeyword.get(keywordResults);
-  if (!bucket) {
-    bucket = new Map<string, RankedCandidate[]>();
-    byKeyword.set(keywordResults, bucket);
-  } else {
-    const cached = bucket.get(cacheKey);
-    if (cached) {
-      return cached;
+  let bucket: Map<string, RankedCandidate[]> | undefined;
+  // A cache hit would skip the request-local duplicate observer.
+  if (!options.onSoleDuplicate) {
+    let byKeyword = rankHybridResultsCache.get(semanticResults);
+    if (!byKeyword) {
+      byKeyword = new WeakMap();
+      rankHybridResultsCache.set(semanticResults, byKeyword);
+    }
+    bucket = byKeyword.get(keywordResults);
+    if (!bucket) {
+      bucket = new Map();
+      byKeyword.set(keywordResults, bucket);
+    } else {
+      const cached = bucket.get(cacheKey);
+      if (cached) return cached;
     }
   }
 
@@ -318,16 +321,16 @@ export function rankHybridResults(
   // admission order so displaced lexical evidence remains available to callers.
   const ranked = rerankResults(query, preserveLaneCoverage ? fused : fused.slice(0, rerankPoolLimit), options.rerankTopN, {
     prioritizeSourcePaths,
+    onSoleDuplicate: options.onSoleDuplicate,
   });
 
-  if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
-    const oldest = bucket.keys().next().value;
-    if (oldest !== undefined) {
-      bucket.delete(oldest);
+  if (bucket) {
+    if (bucket.size >= RANK_HYBRID_CACHE_LIMIT) {
+      const oldest = bucket.keys().next().value;
+      if (oldest !== undefined) bucket.delete(oldest);
     }
+    bucket.set(cacheKey, ranked);
   }
-  bucket.set(cacheKey, ranked);
-
   return ranked;
 }
 
@@ -340,5 +343,6 @@ export function rankSemanticOnlyResults(
   const bounded = semanticResults.slice(0, overfetchLimit);
   return rerankResults(query, bounded, options.rerankTopN, {
     prioritizeSourcePaths: options.prioritizeSourcePaths ?? false,
+    onSoleDuplicate: options.onSoleDuplicate,
   });
 }

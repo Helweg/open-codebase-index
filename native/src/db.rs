@@ -461,6 +461,18 @@ pub fn get_embedding(conn: &Connection, content_hash: &str) -> DbResult<Option<V
     Ok(result)
 }
 
+pub fn get_embedding_texts_for_file(
+    conn: &Connection,
+    file_path: &str,
+) -> DbResult<std::collections::HashMap<String, String>> {
+    let mut statement = conn.prepare_cached(
+        "SELECT content_hash, chunk_text FROM embeddings WHERE content_hash IN \
+         (SELECT content_hash FROM chunks WHERE file_path = ?)",
+    )?;
+    let rows = statement.query_map([file_path], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
 /// Insert or update an embedding
 pub fn upsert_embedding(
     conn: &Connection,

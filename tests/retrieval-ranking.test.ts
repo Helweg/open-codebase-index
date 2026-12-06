@@ -881,9 +881,7 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: thirdPath, name: "thirdThing", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(query: string, items: Candidate[]): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("find third thing", candidates);
+    const reranked = await indexer["rerankCandidatesWithApi"]("find third thing", candidates);
 
     expect(reranked.map((candidate) => candidate.id)).toEqual(["third", "first", "second"]);
     expect(rerankBody?.documents?.[0]).toContain("snippet:");
@@ -930,9 +928,7 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: thirdPath, name: "thirdThing", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(query: string, items: Candidate[]): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("find third thing", candidates);
+    const reranked = await indexer["rerankCandidatesWithApi"]("find third thing", candidates);
 
     expect(reranked.map((candidate) => candidate.id)).toEqual(["first", "second", "third"]);
     globalThis.fetch = fetchSpy;
@@ -981,13 +977,9 @@ describe("retrieval ranking", () => {
 
     try {
       const controller = new AbortController();
-      const reranking = (indexer as unknown as {
-        rerankCandidatesWithApi(
-          query: string,
-          items: Candidate[],
-          options?: { signal?: AbortSignal },
-        ): Promise<Candidate[]>;
-      }).rerankCandidatesWithApi("find first thing", candidates, { signal: controller.signal });
+      const reranking = indexer["rerankCandidatesWithApi"]("find first thing", candidates, {
+        signal: controller.signal,
+      });
       await requestStarted;
       controller.abort();
 
@@ -1039,15 +1031,9 @@ describe("retrieval ranking", () => {
       { id: "third", score: 0.88, metadata: meta({ filePath: "/repo/README.md", name: "docs", chunkType: "other", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("where is rankHybridResults implementation", candidates, {
-      hasIdentifierHints: true,
-    });
+    const reranked = await indexer["rerankCandidatesWithApi"](
+      "where is rankHybridResults implementation", candidates, { hasIdentifierHints: true },
+    );
 
     expect(rerankCalled).toBe(false);
     expect(reranked.map((candidate) => candidate.id)).toEqual(["first", "second", "third"]);
@@ -1096,20 +1082,9 @@ describe("retrieval ranking", () => {
     ];
     const setPhase = vi.fn(async () => undefined);
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: {
-          definitionIntent?: boolean;
-          hasIdentifierHints?: boolean;
-          setPhase?: (phase: string) => void | Promise<void>;
-        }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("rankHybridResults documentation guide", candidates, {
-      hasIdentifierHints: true,
-      setPhase,
-    });
+    const reranked = await indexer["rerankCandidatesWithApi"](
+      "rankHybridResults documentation guide", candidates, { hasIdentifierHints: true, setPhase },
+    );
 
     expect(rerankCalled).toBe(true);
     expect(reranked.map((candidate) => candidate.id)).toEqual(["docs-guide", "docs-readme", "impl"]);
@@ -1162,13 +1137,7 @@ describe("retrieval ranking", () => {
       { id: "fileB", score: 0.93, metadata: meta({ filePath: fileB, name: "loadSession", chunkType: "function", startLine: 1, endLine: 3 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("auth flow", candidates);
+    const reranked = await indexer["rerankCandidatesWithApi"]("auth flow", candidates);
 
     expect(reranked.map((candidate) => candidate.id).slice(0, 2)).toEqual(["fileA-1", "fileB"]);
     globalThis.fetch = fetchSpy;
@@ -1214,13 +1183,7 @@ describe("retrieval ranking", () => {
       { id: "different-symbol", score: 0.93, metadata: meta({ filePath: authFile, name: "refreshAuth", chunkType: "function", startLine: 4, endLine: 6 }) },
     ];
 
-    const reranked = await (indexer as unknown as {
-      rerankCandidatesWithApi(
-        query: string,
-        items: Candidate[],
-        options?: { definitionIntent?: boolean; hasIdentifierHints?: boolean }
-      ): Promise<Candidate[]>;
-    }).rerankCandidatesWithApi("auth flow", candidates);
+    const reranked = await indexer["rerankCandidatesWithApi"]("auth flow", candidates);
 
     expect(reranked.map((candidate) => candidate.id).slice(0, 2)).toEqual(["same-symbol-1", "different-symbol"]);
     globalThis.fetch = fetchSpy;

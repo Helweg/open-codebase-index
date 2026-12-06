@@ -6,9 +6,14 @@ use crate::{
 };
 use anyhow::{anyhow, Context, Result};
 use rayon::prelude::*;
-use std::collections::HashSet;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet, LinkedList};
+use std::future::{poll_fn, Future};
 use std::path::Path;
+use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::{LazyLock, Mutex};
+use std::task::{Context as TaskContext, Poll, Waker};
 #[cfg(debug_assertions)]
 use std::time::Instant;
 use tree_sitter::{Parser, Tree};
@@ -17,11 +22,1930 @@ const MIN_CHUNK_SIZE: usize = 50;
 const MAX_CHUNK_SIZE: usize = 2000;
 const TARGET_CHUNK_SIZE: usize = 500;
 const OVERLAP_LINES: usize = 3;
+const SPLIT_WINDOW_LINES: usize = TARGET_CHUNK_SIZE / 40;
+const SPLIT_STEP_LINES: usize = SPLIT_WINDOW_LINES - OVERLAP_LINES;
 
 pub fn parse_file_internal(
     file_path: &str,
     content: &str,
     lines_per_chunk: usize,
+) -> Result<Vec<CodeChunk>> {
+    parse_file_chunks(file_path, content, lines_per_chunk, None)
+}
+
+type ChunkStart = (u32, u32);
+
+struct FunctionWrapper {
+    header_last_fragment: Option<usize>,
+    fragments: std::ops::Range<usize>,
+    opening_lines: (u32, u32),
+    whole_input: bool,
+    nested_expressions: std::ops::Range<usize>,
+}
+
+#[derive(Default)]
+struct FunctionProvenance {
+    wrappers: Vec<FunctionWrapper>,
+    final_chunk_indices: Vec<usize>,
+    require_complete_syntax: bool,
+}
+
+fn parse_function_wrapper_chunks(
+    file_path: &str,
+    content: &str,
+    require_complete_syntax: bool,
+) -> Result<(Vec<CodeChunk>, FunctionProvenance)> {
+    let mut provenance = FunctionProvenance {
+        require_complete_syntax,
+        ..Default::default()
+    };
+    // Text fallback cannot emit wrappers.
+    let chunks = parse_file_chunks(
+        file_path,
+        content,
+        crate::DEFAULT_LINES_PER_CHUNK as usize,
+        Some(&mut provenance),
+    )?;
+    Ok((chunks, provenance))
+}
+
+fn row_key(kind: &str, name: Option<&str>, start_line: u32, end_line: u32, hash: &str) -> String {
+    format!(
+        "{kind}:{start_line}:{end_line}:{hash}:{}",
+        name.unwrap_or_default()
+    )
+}
+
+fn emitted_row_key(chunk: &CodeChunk, line_offset: u32) -> String {
+    row_key(
+        &chunk.chunk_type,
+        chunk.name.as_deref(),
+        chunk.start_line + line_offset,
+        chunk.end_line + line_offset,
+        &crate::hasher::xxhash_content(&chunk.content),
+    )
+}
+
+fn rules_out_continuation(start_line: u32, line_count: usize, line_aligned: bool) -> bool {
+    // A continuation starts at least one stride into the file and extends
+    // past the overlap. If it is merged, synthetic separators add lines.
+    start_line <= SPLIT_STEP_LINES as u32
+        || line_count <= OVERLAP_LINES
+        || (line_aligned && line_count > SPLIT_WINDOW_LINES)
+}
+
+struct VerifiedFragment<'a> {
+    chunk: &'a crate::IndexedFunctionChunk,
+    source: &'a str,
+    lines: Vec<&'a str>,
+}
+
+impl<'a> VerifiedFragment<'a> {
+    fn new(chunk: &'a crate::IndexedFunctionChunk, source: &'a str) -> Option<Self> {
+        let line_span = chunk.end_line.checked_sub(chunk.start_line)? as usize + 1;
+        let lines: Vec<_> = source.split('\n').collect();
+        (chunk.start_line > 0 && lines.len() >= line_span).then_some(Self {
+            chunk,
+            source,
+            lines,
+        })
+    }
+
+    fn line_span(&self) -> usize {
+        (self.chunk.end_line - self.chunk.start_line) as usize + 1
+    }
+
+    fn from_indexed_text(chunk: &'a crate::IndexedFunctionChunk) -> Option<Self> {
+        let matches = |source: &str| crate::hasher::xxhash_content(source) == chunk.hash;
+        let source = if let Some(source) = chunk.source.as_deref() {
+            matches(source).then_some(source)?
+        } else {
+            let text = chunk.embedding_text.as_deref()?;
+            if matches(text) {
+                text
+            } else {
+                // The contextualized format has a header and a blank line.
+                // Neither a partial body nor a storage trailer can pass the hash.
+                let (_, body) = text.split_once("\n\n")?;
+                matches(body).then_some(body)?
+            }
+        };
+        Self::new(chunk, source)
+    }
+
+    fn line_aligned(&self) -> bool {
+        self.lines.len() == self.line_span()
+    }
+
+    fn is_followed_by_window(&self, next: &Self) -> bool {
+        self.line_aligned()
+            && next.line_aligned()
+            && self.lines.len() == SPLIT_WINDOW_LINES
+            && next.chunk.start_line.checked_sub(self.chunk.start_line)
+                == Some(SPLIT_STEP_LINES as u32)
+            && self.chunk.kind == next.chunk.kind
+            && self.chunk.name == next.chunk.name
+            && (OVERLAP_LINES + 1..=SPLIT_WINDOW_LINES).contains(&next.lines.len())
+            && self.lines[SPLIT_STEP_LINES..] == next.lines[..OVERLAP_LINES]
+    }
+
+    fn merged_row_excludes_continuation(&self) -> bool {
+        // A merged row has at least one other constituent (one line) plus
+        // the synthetic separator (one extra line). Subtract both before
+        // bounding the largest possible constituent.
+        !self.line_aligned() && self.lines.len() <= OVERLAP_LINES + 2
+    }
+
+    fn has_indexed_opening(&self, siblings: &[&Self]) -> bool {
+        rules_out_continuation(self.chunk.start_line, self.lines.len(), self.line_aligned())
+            || self.merged_row_excludes_continuation()
+            || siblings.iter().any(|preceding| {
+                // An indexed sibling can contradict a column-zero start:
+                // its tail would be part of the window's first full line.
+                preceding.chunk.start_line < self.chunk.start_line
+                    && preceding.lines.last().is_some_and(|tail| {
+                        let tail = tail.trim_end_matches('\r');
+                        !tail.is_empty() && !self.lines[0].contains(tail)
+                    })
+            })
+    }
+}
+
+impl crate::IndexedFunctionChunk {
+    fn key(&self) -> String {
+        row_key(
+            &self.kind,
+            self.name.as_deref(),
+            self.start_line,
+            self.end_line,
+            &self.hash,
+        )
+    }
+}
+
+impl FunctionWrapper {
+    fn final_rows(&self, provenance: &FunctionProvenance) -> std::ops::RangeInclusive<usize> {
+        provenance.final_chunk_indices[self.fragments.start]
+            ..=provenance.final_chunk_indices[self.fragments.end - 1]
+    }
+
+    fn has_opening_inside_row(&self, first: &VerifiedFragment<'_>, line_offset: u32) -> bool {
+        if self.header_last_fragment.is_none() {
+            return false;
+        }
+        let (start, end) = self.opening_lines;
+        // A later wrapper merged into the first row needs its own opening.
+        start + line_offset == first.chunk.start_line
+            || first.merged_row_excludes_continuation()
+            || rules_out_continuation(start + line_offset, (end - start + 1) as usize, true)
+    }
+}
+
+fn distinct_expression_key(
+    export: &crate::IndexedFunctionChunk,
+    expression: &crate::IndexedFunctionChunk,
+) -> String {
+    format!("{}\0{}", export.key(), expression.key())
+}
+
+fn same_span_named_expression(
+    export: &crate::IndexedFunctionChunk,
+    expression: &crate::IndexedFunctionChunk,
+) -> bool {
+    expression.kind == "function"
+        && export.name.is_some()
+        && export.name == expression.name
+        && export.start_line == expression.start_line
+        && export.end_line == expression.end_line
+        && export.hash != expression.hash
+}
+
+fn prove_distinct_expressions<'a>(
+    wrapper: &FunctionWrapper,
+    proof: &FunctionProvenance,
+    export: &crate::IndexedFunctionChunk,
+    row_at: impl Fn(usize) -> Option<&'a crate::IndexedFunctionChunk>,
+    distinct: &mut HashSet<String>,
+) {
+    if export.kind != "export_statement" || export.name.is_none() {
+        return;
+    }
+    for fragment in wrapper.nested_expressions.clone() {
+        if let Some(expression) = row_at(proof.final_chunk_indices[fragment]) {
+            if same_span_named_expression(export, expression) {
+                distinct.insert(distinct_expression_key(export, expression));
+            }
+        }
+    }
+}
+
+fn matches_parser_input(witnesses: &[crate::IndexedFunctionWitness], source_hash: &str) -> bool {
+    witnesses.iter().any(|witness| {
+        let identity = crate::hasher::xxhash_content(&format!("{}{source_hash}", witness.prefix));
+        witness.id.strip_prefix("sym_") == Some(identity.as_str())
+    })
+}
+
+const MIB: usize = 1024 * 1024;
+const SNAPSHOT_REPLAY_LIMITS: [usize; 3] = [256, 8 * MIB, 16 * MIB];
+const QUERY_REPLAY_LIMITS: [usize; 3] = [1024, 32 * MIB, 64 * MIB];
+
+// Scheduling quantum, not an additional proof limit.
+const FIRST_PASS_REPLAY_LIMITS: [usize; 3] = [32, 512 * 1024, MIB];
+const PENDING_REPLAY_BYTES: usize = 16 * MIB;
+
+fn array_bytes<T>(values: &Vec<T>) -> usize {
+    values.capacity() * std::mem::size_of::<T>()
+}
+
+fn table_bytes<T>(capacity: usize) -> usize {
+    // Hashbrown has at most twice the usable capacity in buckets, plus its
+    // trailing control group. Each bucket carries one control byte.
+    if capacity == 0 {
+        return 0;
+    }
+    (capacity * 2 + 16) * (std::mem::size_of::<T>() + 1)
+}
+
+fn string_bytes(value: &Option<String>) -> usize {
+    value.as_ref().map_or(0, String::capacity)
+}
+
+fn code_chunk_bytes(pieces: &Vec<CodeChunk>) -> usize {
+    array_bytes(pieces)
+        + pieces
+            .iter()
+            .map(|piece| {
+                piece.content.capacity()
+                    + piece.chunk_type.capacity()
+                    + piece.language.capacity()
+                    + string_bytes(&piece.name)
+            })
+            .sum::<usize>()
+}
+
+fn layout_bytes((pieces, _): &MergedLayout) -> usize {
+    code_chunk_bytes(pieces)
+}
+
+// Each suspended frame accounts for the heap buffers it owns across awaits.
+// Borrowed buffers are counted by the frame that owns them.
+struct ReplayFrame<'a> {
+    total: &'a Cell<usize>,
+    bytes: usize,
+}
+
+impl ReplayFrame<'_> {
+    fn set(&mut self, bytes: usize) {
+        self.total.set(self.total.get() - self.bytes + bytes);
+        self.bytes = bytes;
+    }
+}
+
+impl Drop for ReplayFrame<'_> {
+    fn drop(&mut self) {
+        self.set(0);
+    }
+}
+
+#[derive(Default)]
+struct PauseState {
+    heap_bytes: Cell<usize>,
+    remaining: Cell<[usize; 3]>,
+}
+
+struct PendingReservation {
+    total: Rc<Cell<usize>>,
+    bytes: usize,
+}
+
+impl Drop for PendingReservation {
+    fn drop(&mut self) {
+        self.total.set(self.total.get() - self.bytes);
+    }
+}
+
+type ReplayFuture = Pin<Box<dyn Future<Output = Result<()>>>>;
+
+struct PendingReplay {
+    position: (u32, u32),
+    replay: ReplayFuture,
+    _input: Rc<PendingReservation>,
+    _reservation: PendingReservation,
+}
+
+struct DeferredReplay {
+    snapshot: u32,
+    // A restart ticket holds no row, source, witness, cache, or async frame.
+    remaining: [usize; 3],
+}
+
+struct FileReplay {
+    proof: Rc<FileReplayProof>,
+    // Scheduling ordinals and work counters only; no retained proof input.
+    deferred: Vec<DeferredReplay>,
+}
+
+pub(crate) struct FunctionReplay {
+    remaining: Rc<Cell<[usize; 3]>>,
+    pending: LinkedList<PendingReplay>,
+    pending_bytes: Rc<Cell<usize>>,
+    pending_high_water: usize,
+    files: Vec<FileReplay>,
+}
+
+impl Default for FunctionReplay {
+    fn default() -> Self {
+        Self {
+            remaining: Rc::new(Cell::new(QUERY_REPLAY_LIMITS)),
+            pending: LinkedList::new(),
+            pending_bytes: Rc::default(),
+            pending_high_water: 0,
+            files: Vec::new(),
+        }
+    }
+}
+
+#[derive(Default)]
+struct FileReplayProof {
+    keys: RefCell<HashSet<String>>,
+    distinct_expressions: RefCell<HashSet<String>>,
+    exhausted: Cell<bool>,
+}
+
+struct SnapshotReplay<'a> {
+    query: &'a Cell<[usize; 3]>,
+    remaining: [usize; 3],
+    first_pass: Option<[usize; 3]>,
+    witnesses: &'a [crate::IndexedFunctionWitness],
+    pause: &'a PauseState,
+    authenticated_bytes: usize,
+    authenticated: HashMap<String, bool>,
+    exhausted: bool,
+}
+
+impl<'a> SnapshotReplay<'a> {
+    fn frame(&self, bytes: usize) -> ReplayFrame<'a> {
+        let total = &self.pause.heap_bytes;
+        total.set(total.get() + bytes);
+        ReplayFrame { total, bytes }
+    }
+
+    // Distinct whole inputs, bytes hashed, then bytes materialized/previewed.
+    async fn charge(&mut self, cost: [usize; 3]) -> bool {
+        let fits = |remaining: &[usize; 3]| (0..cost.len()).all(|i| remaining[i] >= cost[i]);
+        let mut query = self.query.get();
+        if self.exhausted || !fits(&self.remaining) || !fits(&query) {
+            self.exhausted = true;
+            return false;
+        }
+        if self.first_pass.is_some_and(|first_pass| !fits(&first_pass)) {
+            self.first_pass = None;
+            let pause = self.pause;
+            let _memo = self.frame(
+                self.authenticated_bytes
+                    + table_bytes::<(String, bool)>(self.authenticated.capacity()),
+            );
+            pause.remaining.set(self.remaining);
+            // End the quantum without charging or marking proof exhausted.
+            // Polled once by queue, then once by finish. Resume at this
+            // charge, preserving even an in-progress layout and its digest.
+            let mut polled = false;
+            poll_fn(|_| {
+                if std::mem::replace(&mut polled, true) {
+                    Poll::Ready(())
+                } else {
+                    Poll::Pending
+                }
+            })
+            .await;
+            // Other snapshots have since spent part of the shared allowance.
+            query = self.query.get();
+            if !fits(&query) {
+                self.exhausted = true;
+                return false;
+            }
+        }
+        for (i, amount) in cost.into_iter().enumerate() {
+            self.remaining[i] -= amount;
+            query[i] -= amount;
+            if let Some(first_pass) = &mut self.first_pass {
+                first_pass[i] -= amount;
+            }
+        }
+        self.query.set(query);
+        true
+    }
+
+    async fn materialize(&mut self, bytes: usize) -> bool {
+        self.charge([0, 0, bytes.max(1)]).await
+    }
+
+    async fn authenticates(&mut self, source: &str) -> bool {
+        if let Some(&matches) = self.authenticated.get(source) {
+            return matches;
+        }
+        if !self.charge([1, source.len(), 0]).await {
+            return false;
+        }
+        let matches = matches_parser_input(self.witnesses, &crate::hasher::xxhash_content(source));
+        let source = source.to_owned();
+        self.authenticated_bytes += source.capacity();
+        self.authenticated.insert(source, matches);
+        matches
+    }
+}
+
+struct WrapperReplay<'a, 'row> {
+    file_path: &'a str,
+    first: &'a VerifiedFragment<'row>,
+    merged: bool,
+    has_indexed_opening: bool,
+    witnesses: &'a [crate::IndexedFunctionWitness],
+}
+
+impl WrapperReplay<'_, '_> {
+    fn reemits(
+        &self,
+        source: &str,
+        expected: &[String],
+        line_offset: u32,
+        exact_input: bool,
+    ) -> Result<bool> {
+        let (emitted, proof) = parse_function_wrapper_chunks(self.file_path, source, true)?;
+        Ok(proof.wrappers.iter().any(|wrapper| {
+            let rows = &emitted[wrapper.final_rows(&proof)];
+            (exact_input
+                || ((self.merged || wrapper.whole_input)
+                    && wrapper.has_opening_inside_row(self.first, line_offset)))
+                && rows.len() == expected.len()
+                && rows
+                    .iter()
+                    .zip(expected)
+                    .all(|(chunk, key)| emitted_row_key(chunk, line_offset) == *key)
+        }))
+    }
+
+    async fn proves(
+        &self,
+        source: &str,
+        expected: &[String],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
+        let line_offset = self.first.chunk.start_line - 1;
+        if self.has_indexed_opening && self.reemits(source, expected, line_offset, false)? {
+            return Ok(true);
+        }
+        if self.witnesses.is_empty() {
+            return Ok(false);
+        }
+        let last_line = line_offset + source.bytes().filter(|&b| b == b'\n').count() as u32 + 1;
+        if !self
+            .witnesses
+            .iter()
+            .any(|w| w.start_line >= self.first.chunk.start_line && w.end_line <= last_line)
+        {
+            return Ok(false);
+        }
+        // Retained rows omit leading blank lines and the final delimiter.
+        // Hypothesize only those bytes; a same-snapshot symbol must bind the
+        // entire candidate before it can override ambiguous opening geometry.
+        for separator in ["\n", "\r\n"] {
+            let capacity = (line_offset as usize + 1)
+                .saturating_mul(separator.len())
+                .saturating_add(source.len());
+            if !budget.materialize(capacity).await {
+                return Ok(false);
+            }
+            let mut input = String::with_capacity(capacity);
+            let _input = budget.frame(input.capacity());
+            for _ in 0..line_offset {
+                input.push_str(separator);
+            }
+            input.push_str(source);
+            for suffix in ["", separator] {
+                input.push_str(suffix);
+                if budget.authenticates(&input).await && self.reemits(&input, expected, 0, true)? {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    async fn proves_windows(
+        &self,
+        source: &str,
+        expected: &[String],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
+        if self.proves(source, expected, budget).await? {
+            return Ok(true);
+        }
+        if budget.exhausted && !self.has_indexed_opening {
+            return Ok(false);
+        }
+        // The splitter removes CRLF. Expanding LF separators restores the
+        // original size threshold or preserves a literal CR before CRLF.
+        // Accept only if the parser re-emits every expected row exactly.
+        let crlf_crosses_threshold = source.len() <= MAX_CHUNK_SIZE
+            && source.len() + source.bytes().filter(|&b| b == b'\n').count() > MAX_CHUNK_SIZE;
+        if !self.witnesses.is_empty() || crlf_crosses_threshold || source.contains("\r\n") {
+            let expanded = source.replace('\n', "\r\n");
+            let _expanded = budget.frame(expanded.capacity());
+            return self.proves(&expanded, expected, budget).await;
+        }
+        Ok(false)
+    }
+}
+
+fn covers_retained_lines(
+    cover: (u32, u32),
+    cover_source: &str,
+    row: (u32, u32),
+    row_source: &str,
+) -> bool {
+    cover.0 <= row.0 && row.1 <= cover.1 && (cover != row || cover_source.contains(row_source))
+}
+
+type MergedLayout = (Vec<CodeChunk>, bool);
+
+fn merged_layout(file_path: &str, fragment: &VerifiedFragment<'_>) -> Result<Option<MergedLayout>> {
+    // Only outer pieces consume separators. A named expression can be emitted
+    // again inside an outer piece without adding any parser input bytes.
+    let (mut pieces, _) = parse_function_wrapper_chunks(file_path, fragment.source, true)?;
+    pieces.dedup_by(|row, cover| {
+        (cover.start_line, cover.start_col) <= (row.start_line, row.start_col)
+            && (row.end_line, row.end_col) <= (cover.end_line, cover.end_col)
+            && covers_retained_lines(
+                (cover.start_line, cover.end_line),
+                &cover.content,
+                (row.start_line, row.end_line),
+                &row.content,
+            )
+    });
+    let boundaries = pieces.len().saturating_sub(1);
+    if boundaries == 0 {
+        return Ok(None);
+    }
+    let surplus = fragment.lines.len() - fragment.line_span();
+    // Only replay geometries that establish a consistent source layout.
+    if surplus == boundaries {
+        Ok(Some((pieces, false)))
+    } else if surplus == 2 * boundaries {
+        Ok(Some((pieces, true)))
+    } else {
+        Ok(None)
+    }
+}
+
+async fn prove_merged_source(
+    replay: &WrapperReplay<'_, '_>,
+    expected: &[String],
+    budget: &mut SnapshotReplay<'_>,
+) -> Result<bool> {
+    let Some((pieces, inline)) = merged_layout(replay.file_path, replay.first)? else {
+        return Ok(false);
+    };
+    let separators: &[&str] = if inline { &[" "] } else { &["\n", "\r\n"] };
+    let _pieces = budget.frame(code_chunk_bytes(&pieces));
+    for &separator in separators {
+        let mut restored = String::with_capacity(replay.first.source.len());
+        if !restore_merged_source(replay.first.source, &pieces, separator, &mut restored) {
+            return Ok(false);
+        }
+        let _restored = budget.frame(restored.capacity());
+        if replay.proves(&restored, expected, budget).await? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+fn restore_merged_source(
+    mut stored: &str,
+    pieces: &[CodeChunk],
+    separator: &str,
+    restored: &mut String,
+) -> bool {
+    for (i, piece) in pieces.iter().enumerate() {
+        if i > 0 {
+            let Some(remainder) = stored.strip_prefix("\n\n") else {
+                return false;
+            };
+            stored = remainder;
+            restored.push_str(separator);
+        }
+        let Some(remainder) = stored.strip_prefix(&piece.content) else {
+            return false;
+        };
+        stored = remainder;
+        restored.push_str(&piece.content);
+    }
+    stored.is_empty()
+}
+
+struct CoverPlan {
+    groups: Vec<(usize, usize)>,
+    next: Vec<Option<usize>>,
+    contested: bool,
+    layouts: Vec<Option<MergedLayout>>,
+}
+
+impl CoverPlan {
+    fn retained_bytes(&self) -> usize {
+        array_bytes(&self.groups)
+            + array_bytes(&self.next)
+            + array_bytes(&self.layouts)
+            + self
+                .layouts
+                .iter()
+                .flatten()
+                .map(layout_bytes)
+                .sum::<usize>()
+    }
+
+    async fn prepare(
+        mut self,
+        file_path: &str,
+        rows: &[VerifiedFragment<'_>],
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<Option<Self>> {
+        if !budget.witnesses.iter().any(|w| {
+            self.groups.iter().any(|&(first, last)| {
+                rows[first].chunk.start_line <= w.start_line
+                    && w.end_line <= rows[last].chunk.end_line
+            })
+        }) {
+            return Ok(None);
+        }
+        self.layouts.reserve_exact(self.groups.len());
+        let mut frame = budget.frame(0);
+        let mut bytes = self.retained_bytes();
+        for &(first, _) in &self.groups {
+            let row = &rows[first];
+            if row.line_aligned() {
+                self.layouts.push(None);
+            } else {
+                frame.set(bytes);
+                if !budget.materialize(row.source.len()).await {
+                    return Ok(None);
+                }
+                let Some(layout) = merged_layout(file_path, row)? else {
+                    return Ok(None);
+                };
+                bytes += layout_bytes(&layout);
+                self.layouts.push(Some(layout));
+            }
+        }
+        Ok(Some(self))
+    }
+
+    fn site_end(&self, rows: &[VerifiedFragment<'_>], start: usize) -> usize {
+        let (first, last) = self.groups[start];
+        let line = rows[first].chunk.start_line;
+        if rows[last].chunk.end_line != line {
+            return start + 1;
+        }
+        start
+            + self.groups[start..]
+                .iter()
+                .take_while(|&&(first, last)| {
+                    rows[first].chunk.start_line == line && rows[last].chunk.end_line == line
+                })
+                .count()
+    }
+
+    fn same_site_row(&self, rows: &[VerifiedFragment<'_>], left: usize, right: usize) -> bool {
+        let left = &rows[self.groups[left].0];
+        let right = &rows[self.groups[right].0];
+        left.source == right.source
+            && left.chunk.kind == right.chunk.kind
+            && left.chunk.name == right.chunk.name
+    }
+
+    fn last_extra_site(&self, rows: &[VerifiedFragment<'_>]) -> Option<usize> {
+        let mut last = None;
+        let mut start = 0;
+        while start < self.groups.len() {
+            let end = self.site_end(rows, start);
+            // Three or more rows and at least two distinct labels give
+            // at least one order besides forward and reverse.
+            if end - start > 2 && !self.same_site_row(rows, start, end - 1) {
+                last = Some(start);
+            }
+            start = end;
+        }
+        last
+    }
+
+    fn site_order(
+        &self,
+        rows: &[VerifiedFragment<'_>],
+        site: std::ops::Range<usize>,
+    ) -> Vec<usize> {
+        let mut representative = site.start;
+        site.map(|index| {
+            // Same bytes and row identity imply the same placement rules.
+            // Preserve multiplicity without permuting interchangeable labels.
+            if !self.same_site_row(rows, index, representative) {
+                representative = index;
+            }
+            representative
+        })
+        .collect()
+    }
+}
+
+fn covering_groups(
+    rows: &[VerifiedFragment<'_>],
+    by_start: &HashMap<u32, Vec<usize>>,
+    order: &[usize],
+    priority: &[usize],
+    reverse: bool,
+) -> CoverPlan {
+    // Establish disjoint chains before sorting groups. A same-start expression
+    // can outlast the first window without contributing any parser input bytes.
+    let mut next = vec![None; rows.len()];
+    let mut continued = vec![false; rows.len()];
+    let mut contested = false;
+    for position in 0..rows.len() {
+        let index = order[if reverse {
+            rows.len() - 1 - position
+        } else {
+            position
+        }];
+        let row = &rows[index];
+        if !row.line_aligned() || row.lines.len() != SPLIT_WINDOW_LINES {
+            continue;
+        }
+        let Some(next_line) = row.chunk.start_line.checked_add(SPLIT_STEP_LINES as u32) else {
+            continue;
+        };
+        let mut best = None::<usize>;
+        for &candidate in by_start.get(&next_line).into_iter().flatten() {
+            if !row.is_followed_by_window(&rows[candidate]) {
+                continue;
+            }
+            if continued[candidate] || best.is_some() {
+                contested = true;
+            }
+            if !continued[candidate]
+                && best.is_none_or(|current| {
+                    if reverse {
+                        priority[candidate] > priority[current]
+                    } else {
+                        priority[candidate] < priority[current]
+                    }
+                })
+            {
+                best = Some(candidate);
+            }
+        }
+        if let Some(candidate) = best {
+            next[index] = Some(candidate);
+            continued[candidate] = true;
+        }
+    }
+    let mut groups = Vec::new();
+    for (first, continued) in continued.into_iter().enumerate() {
+        if !continued {
+            let mut last = first;
+            while let Some(index) = next[last] {
+                last = index;
+            }
+            groups.push((first, last));
+        }
+    }
+    groups.sort_unstable_by_key(|&(first, last)| {
+        (
+            rows[first].chunk.start_line,
+            std::cmp::Reverse(rows[last].chunk.end_line),
+            first == last,
+            if reverse && rows[first].chunk.start_line != rows[last].chunk.end_line {
+                rows.len() - 1 - priority[first]
+            } else {
+                priority[first]
+            },
+        )
+    });
+    CoverPlan {
+        groups,
+        next,
+        contested,
+        layouts: Vec::new(),
+    }
+}
+
+#[derive(Clone, Copy)]
+enum OrderSearch {
+    Legacy,
+    All,
+    ExtraOnly,
+}
+
+enum LayoutChoice {
+    Select {
+        index: usize,
+        count: usize,
+    },
+    Order {
+        indices: Vec<usize>,
+        search: OrderSearch,
+    },
+}
+
+// Backtrack only over alternatives actually encountered in a materialization.
+// Neither the stack nor the work grows with the unvisited Cartesian product.
+#[derive(Default)]
+struct LayoutChoices {
+    path: Vec<LayoutChoice>,
+    used: usize,
+    order_bytes: usize,
+}
+
+impl LayoutChoices {
+    fn retained_bytes(&self) -> usize {
+        array_bytes(&self.path) + self.order_bytes
+    }
+
+    fn choose<T: Copy>(&mut self, options: &[T]) -> T {
+        if options.len() == 1 {
+            return options[0];
+        }
+        if self.used == self.path.len() {
+            self.path.push(LayoutChoice::Select {
+                index: 0,
+                count: options.len(),
+            });
+        }
+        let LayoutChoice::Select { index, .. } = self.path[self.used] else {
+            unreachable!("unchanged layout prefix")
+        };
+        self.used += 1;
+        options[index]
+    }
+
+    fn choose_order(&mut self, search: OrderSearch, initial: impl FnOnce() -> Vec<usize>) -> usize {
+        let choice = self.used;
+        if choice == self.path.len() {
+            let mut indices = initial();
+            if matches!(search, OrderSearch::ExtraOnly) {
+                advance_order(&mut indices);
+            }
+            self.order_bytes += array_bytes(&indices);
+            self.path.push(LayoutChoice::Order { indices, search });
+        }
+        self.used += 1;
+        choice
+    }
+
+    fn order(&self, choice: usize) -> &[usize] {
+        let LayoutChoice::Order { indices, .. } = &self.path[choice] else {
+            unreachable!("unchanged layout prefix")
+        };
+        indices
+    }
+
+    fn advance(&mut self) -> bool {
+        for choice in &self.path[self.used..] {
+            if let LayoutChoice::Order { indices, .. } = choice {
+                self.order_bytes -= array_bytes(indices);
+            }
+        }
+        self.path.truncate(std::mem::take(&mut self.used));
+        while let Some(choice) = self.path.last_mut() {
+            let advanced = match choice {
+                LayoutChoice::Select { index, count } => {
+                    *index += 1;
+                    *index < *count
+                }
+                LayoutChoice::Order { indices, search } => match search {
+                    OrderSearch::Legacy if indices.first() < indices.last() => {
+                        indices.reverse();
+                        true
+                    }
+                    OrderSearch::Legacy => false,
+                    OrderSearch::All => advance_order(indices),
+                    OrderSearch::ExtraOnly => {
+                        advance_order(indices) && !indices.is_sorted_by(|left, right| left >= right)
+                    }
+                },
+            };
+            if advanced {
+                return true;
+            }
+            if let LayoutChoice::Order { indices, .. } = choice {
+                self.order_bytes -= array_bytes(indices);
+            }
+            self.path.pop();
+        }
+        false
+    }
+}
+
+// The suffix after the rightmost ascent is descending. Increase the pivot
+// by the smallest possible amount, then put the suffix in ascending order.
+// Equal indices are interchangeable, so their swaps don't make new orders.
+fn advance_order(order: &mut [usize]) -> bool {
+    let Some(pivot) = order.windows(2).rposition(|pair| pair[0] < pair[1]) else {
+        return false;
+    };
+    let successor = order
+        .iter()
+        .rposition(|&index| index > order[pivot])
+        .expect("an ascent has a successor");
+    order.swap(pivot, successor);
+    order[pivot + 1..].reverse();
+    true
+}
+
+fn matched_symbol_columns(
+    row: &VerifiedFragment<'_>,
+    witnesses: &[crate::IndexedFunctionWitness],
+) -> Option<(u32, u32)> {
+    let name = row.chunk.name.as_deref()?;
+    let suffix = format!(":{name}:{}", row.chunk.kind);
+    let mut matched = witnesses.iter().filter_map(|w| {
+        if w.start_line != row.chunk.start_line || w.end_line != row.chunk.end_line {
+            return None;
+        }
+        // The persisted identity carries columns; require a unique match on
+        // kind, name and both lines before using them to place this row.
+        let mut fields = w.prefix.strip_suffix(':')?.rsplitn(5, ':');
+        let end_col = fields.next()?.parse().ok()?;
+        fields.next()?;
+        let start_col = fields.next()?.parse().ok()?;
+        fields.next()?;
+        fields.next()?.strip_suffix(&suffix)?;
+        (end_col >= start_col).then_some((start_col, end_col))
+    });
+    let columns = matched.next()?;
+    matched.next().is_none().then_some(columns)
+}
+
+#[derive(Default)]
+struct CoverInput {
+    text: String,
+    line_starts: Vec<usize>,
+    head: (usize, usize),
+    prefix: String,
+    normalized: String,
+}
+
+impl CoverInput {
+    fn retained_bytes(&self) -> usize {
+        self.text.capacity()
+            + array_bytes(&self.line_starts)
+            + self.prefix.capacity()
+            + self.normalized.capacity()
+    }
+
+    async fn include(
+        &mut self,
+        file_path: &str,
+        row: &VerifiedFragment<'_>,
+        (end_line, source): (u32, &str),
+        eol: &str,
+        choices: &mut LayoutChoices,
+        budget: &mut SnapshotReplay<'_>,
+    ) -> Result<bool> {
+        let mut frame = budget.frame(0);
+        let start = row.chunk.start_line as usize - 1;
+        let end = end_line as usize - 1;
+        let contained = if end < self.line_starts.len() {
+            let end_offset = self
+                .line_starts
+                .get(end + 1)
+                .copied()
+                .unwrap_or(self.text.len());
+            frame.set(self.retained_bytes() + choices.retained_bytes());
+            if !budget
+                .materialize(end_offset - self.line_starts[start])
+                .await
+            {
+                return Ok(false);
+            }
+            self.contains(start, end, source)
+        } else {
+            false
+        };
+        let opening = start + 1 < self.line_starts.len();
+        if opening && (start != end || start != self.head.0) {
+            // Interior rows cannot contribute bytes. Comparison can use the
+            // splitter's normalized EOL, but final re-emission must be exact.
+            return Ok(contained);
+        }
+        let inline = if start < self.line_starts.len() {
+            let columns = matched_symbol_columns(row, budget.witnesses);
+            let mut options = [Some(" "), Some(""), None];
+            let mut count = 2;
+            if contained {
+                // A byte substring alone does not occupy a retained row.
+                frame.set(self.retained_bytes() + choices.retained_bytes());
+                if !budget.materialize(self.text.len()).await {
+                    return Ok(false);
+                }
+                let (emitted, _) = parse_function_wrapper_chunks(file_path, &self.text, true)?;
+                let mut matching = emitted.iter().filter(|chunk| {
+                    chunk.start_line == row.chunk.start_line
+                        && chunk.end_line == row.chunk.end_line
+                        && chunk.chunk_type == row.chunk.kind
+                        && chunk.name == row.chunk.name
+                        && chunk.content == source
+                });
+                if let Some(columns) = columns {
+                    if matching.any(|chunk| (chunk.start_col, chunk.end_col) == columns) {
+                        return Ok(true);
+                    }
+                }
+                // An empty preview may mean the prefix lacks syntax context.
+                // Keep the byte-supported alternative provisional in that case.
+                if emitted.is_empty() || (columns.is_none() && matching.next().is_some()) {
+                    options = [None, Some(" "), Some("")];
+                    count = 3;
+                }
+            }
+            if let Some((start_col, end_col)) = columns {
+                if start == end && (end_col - start_col) as usize == source.len() {
+                    let offset = if opening {
+                        self.head.1
+                    } else {
+                        self.text.len()
+                    };
+                    let col = offset - self.line_starts[start];
+                    if opening {
+                        if col != start_col as usize {
+                            return Ok(false);
+                        }
+                    } else {
+                        match (start_col as usize).checked_sub(col) {
+                            Some(0) => options[0] = Some(""),
+                            Some(1) => options[0] = Some(" "),
+                            _ => return Ok(false),
+                        }
+                        count = 1;
+                    }
+                }
+            }
+            let Some(separator) = choices.choose(&options[..count]) else {
+                return Ok(true);
+            };
+            separator
+        } else {
+            ""
+        };
+        if opening {
+            let offset = self.head.1;
+            frame.set(self.retained_bytes() + choices.retained_bytes());
+            if !budget.materialize(self.text.len() - offset).await {
+                return Ok(false);
+            }
+            self.prefix.clear();
+            self.prefix.push_str(source);
+            self.prefix.push_str(inline);
+            self.text.insert_str(offset, &self.prefix);
+            for position in &mut self.line_starts[start + 1..] {
+                *position += self.prefix.len();
+            }
+            self.head.1 += self.prefix.len();
+            return Ok(true);
+        }
+        if start < self.line_starts.len() {
+            self.text.push_str(inline);
+        } else {
+            if self.line_starts.is_empty() {
+                self.line_starts.push(0);
+            }
+            while self.line_starts.len() <= start {
+                self.text.push_str(eol);
+                self.line_starts.push(self.text.len());
+            }
+        }
+        let offset = self.text.len();
+        self.head = (start, offset);
+        self.line_starts.extend(
+            source
+                .match_indices('\n')
+                .map(|(index, _)| offset + index + 1),
+        );
+        self.text.push_str(source);
+        Ok(true)
+    }
+
+    fn contains(&mut self, start: usize, end: usize, source: &str) -> bool {
+        if end >= self.line_starts.len() {
+            return false;
+        }
+        let next_line = self.line_starts.get(end + 1).copied();
+        let line_end = next_line.map_or(self.text.len(), |offset| offset - 1);
+        let cover = &self.text[self.line_starts[start]..line_end];
+        if cover.contains(source) {
+            return true;
+        }
+        // A corroborating window may have been emitted by split_large_chunk.
+        // Apply its lines() semantics only to comparison, never to parser input.
+        let cover = &self.text[self.line_starts[start]..next_line.unwrap_or(line_end)];
+        if start == end || !cover.contains("\r\n") {
+            return false;
+        }
+        self.normalized.clear();
+        for (i, line) in cover.lines().enumerate() {
+            if i != 0 {
+                self.normalized.push('\n');
+            }
+            self.normalized.push_str(line);
+        }
+        self.normalized.contains(source)
+    }
+}
+
+async fn prove_covering_input(
+    file_path: &str,
+    rows: &[VerifiedFragment<'_>],
+    by_start: &HashMap<u32, Vec<usize>>,
+    budget: &mut SnapshotReplay<'_>,
+    keys: &RefCell<HashSet<String>>,
+) -> Result<()> {
+    if budget.exhausted || budget.witnesses.is_empty() || rows.len() < 2 {
+        return Ok(());
+    }
+    let mut order: Vec<_> = (0..rows.len()).collect();
+    order.sort_unstable_by_key(|&index| {
+        let row = &rows[index];
+        (
+            row.chunk.start_line,
+            std::cmp::Reverse(row.chunk.end_line),
+            std::cmp::Reverse(row.source.len()),
+            row.source,
+            row.chunk.kind.as_str(),
+            row.chunk.name.as_deref(),
+        )
+    });
+    let mut priority = vec![0; rows.len()];
+    for (rank, &index) in order.iter().enumerate() {
+        priority[index] = rank;
+    }
+    let mut frame = budget.frame(array_bytes(&order) + array_bytes(&priority));
+    let bytes = rows.iter().fold(0usize, |total, row| {
+        total.saturating_add(row.source.len()).saturating_add(1)
+    });
+    let max_line = rows.iter().map(|row| row.chunk.end_line).max().unwrap_or(0) as usize;
+    // Reserve room for assembled rows, sparse line gaps and construction
+    // scratch. No allocation proportional to an unchecked stored line number.
+    let work = bytes
+        .saturating_mul(2)
+        .saturating_add(max_line.saturating_mul(4));
+    if !budget.materialize(work).await {
+        return Ok(());
+    }
+    let plan = covering_groups(rows, by_start, &order, &priority, false);
+    let contested = plan.contested;
+    let plan = plan.prepare(file_path, rows, budget).await?;
+    if budget.exhausted || (plan.is_none() && !contested) {
+        return Ok(());
+    }
+    let mut retained = HashMap::with_capacity(rows.len());
+    for row in rows {
+        if retained
+            .insert(row.chunk.key(), row.source)
+            .is_some_and(|source| source != row.source)
+        {
+            return Ok(());
+        }
+    }
+    let base_bytes = array_bytes(&order)
+        + array_bytes(&priority)
+        + table_bytes::<(String, &str)>(retained.capacity())
+        + retained.keys().map(String::capacity).sum::<usize>();
+    let primary_bytes = base_bytes + plan.as_ref().map_or(0, CoverPlan::retained_bytes);
+    frame.set(primary_bytes);
+    let mut replay = CoverReplay {
+        input: CoverInput::default(),
+        restored: String::new(),
+        retained,
+        work,
+    };
+
+    // Keep the entire legacy traversal (both EOLs and chain plans) ahead
+    // of permutations. Reordering choices locally would still let new
+    // orders at one site starve legacy combinations at another.
+    if let Some(plan) = &plan {
+        if replay_cover(file_path, rows, plan, &mut replay, budget, keys, None).await? {
+            return Ok(());
+        }
+    }
+    let alternate = if contested && !budget.exhausted {
+        frame.set(primary_bytes + replay.input.retained_bytes() + replay.restored.capacity());
+        covering_groups(rows, by_start, &order, &priority, true)
+            .prepare(file_path, rows, budget)
+            .await?
+    } else {
+        None
+    };
+    frame.set(primary_bytes + alternate.as_ref().map_or(0, CoverPlan::retained_bytes));
+    if let Some(plan) = &alternate {
+        if replay_cover(file_path, rows, plan, &mut replay, budget, keys, None).await? {
+            return Ok(());
+        }
+    }
+    for plan in plan.iter().chain(&alternate) {
+        if budget.exhausted {
+            break;
+        }
+        if let Some(last) = plan.last_extra_site(rows) {
+            if replay_cover(file_path, rows, plan, &mut replay, budget, keys, Some(last)).await? {
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+struct CoverReplay<'a> {
+    input: CoverInput,
+    restored: String,
+    retained: HashMap<String, &'a str>,
+    work: usize,
+}
+
+async fn replay_cover(
+    file_path: &str,
+    rows: &[VerifiedFragment<'_>],
+    plan: &CoverPlan,
+    replay: &mut CoverReplay<'_>,
+    budget: &mut SnapshotReplay<'_>,
+    keys: &RefCell<HashSet<String>>,
+    last_extra_site: Option<usize>,
+) -> Result<bool> {
+    let CoverReplay {
+        input,
+        restored,
+        retained,
+        work,
+    } = replay;
+    let mut frame = budget.frame(0);
+    for eol in ["\n", "\r\n"] {
+        let mut choices = LayoutChoices::default();
+        loop {
+            frame.set(restored.capacity() + input.retained_bytes() + choices.retained_bytes());
+            if !budget.materialize(*work).await {
+                return Ok(false);
+            }
+            input.text.clear();
+            input.line_starts.clear();
+            let mut complete = true;
+            let mut site = 0..0;
+            let mut site_choice = None;
+            let mut used_extra_order = false;
+            for position in 0..plan.groups.len() {
+                if position == site.end {
+                    site = position..plan.site_end(rows, position);
+                    site_choice = (site.len() > 1).then(|| {
+                        let search = match last_extra_site {
+                            None => OrderSearch::Legacy,
+                            // Exclude the already-visited all-legacy subtree instead
+                            // of materializing it again and relying on digest dedup.
+                            Some(last) if !used_extra_order && position == last => {
+                                OrderSearch::ExtraOnly
+                            }
+                            Some(_) => OrderSearch::All,
+                        };
+                        let choice =
+                            choices.choose_order(search, || plan.site_order(rows, site.clone()));
+                        if !used_extra_order {
+                            used_extra_order = match search {
+                                OrderSearch::Legacy => false,
+                                OrderSearch::ExtraOnly => true,
+                                OrderSearch::All => {
+                                    let order = choices.order(choice);
+                                    !order.is_sorted()
+                                        && !order.is_sorted_by(|left, right| left >= right)
+                                }
+                            };
+                        }
+                        choice
+                    });
+                }
+                let index = site_choice.map_or(position, |choice| {
+                    choices.order(choice)[position - site.start]
+                });
+                let (first, last) = plan.groups[index];
+                let merged = &plan.layouts[index];
+                let row = &rows[first];
+                restored.clear();
+                let source = if let Some((pieces, merged_inline)) = merged {
+                    if !restore_merged_source(
+                        row.source,
+                        pieces,
+                        if *merged_inline { " " } else { eol },
+                        restored,
+                    ) {
+                        return Ok(false);
+                    }
+                    restored.as_str()
+                } else if first != last {
+                    restored.push_str(row.lines[0]);
+                    let mut index = first;
+                    let mut skip = 1;
+                    loop {
+                        for line in &rows[index].lines[skip..] {
+                            restored.push_str(eol);
+                            restored.push_str(line);
+                        }
+                        let Some(continuation) = plan.next[index] else {
+                            break;
+                        };
+                        index = continuation;
+                        skip = OVERLAP_LINES;
+                    }
+                    restored.as_str()
+                } else {
+                    row.source
+                };
+                frame.set(restored.capacity());
+                if !input
+                    .include(
+                        file_path,
+                        row,
+                        (rows[last].chunk.end_line, source),
+                        eol,
+                        &mut choices,
+                        budget,
+                    )
+                    .await?
+                {
+                    complete = false;
+                    break;
+                }
+            }
+            if complete {
+                for suffix in ["", eol] {
+                    input.text.push_str(suffix);
+                    frame.set(
+                        restored.capacity() + input.retained_bytes() + choices.retained_bytes(),
+                    );
+                    if !budget.authenticates(&input.text).await {
+                        if budget.exhausted {
+                            return Ok(false);
+                        }
+                        continue;
+                    }
+                    let (emitted, proof) =
+                        parse_function_wrapper_chunks(file_path, &input.text, true)?;
+                    let emitted_keys: Vec<_> =
+                        emitted.iter().map(|row| emitted_row_key(row, 0)).collect();
+                    let verified: HashSet<_> = emitted_keys
+                        .iter()
+                        .zip(&emitted)
+                        .filter_map(|(key, chunk)| {
+                            (retained.get(key) == Some(&chunk.content.as_str())).then_some(key)
+                        })
+                        .collect();
+                    if verified.len() != retained.len() {
+                        continue;
+                    }
+                    for wrapper in &proof.wrappers {
+                        let wrapper_keys = &emitted_keys[wrapper.final_rows(&proof)];
+                        if wrapper_keys.iter().all(|key| retained.contains_key(key)) {
+                            keys.borrow_mut().extend(wrapper_keys.iter().cloned());
+                        }
+                    }
+                    return Ok(true);
+                }
+            }
+            if budget.exhausted || !choices.advance() {
+                break;
+            }
+        }
+    }
+    Ok(false)
+}
+
+struct SnapshotInput {
+    file_path: Rc<String>,
+    chunks: Rc<Vec<crate::IndexedFunctionChunk>>,
+    snapshot: crate::IndexedFunctionSnapshot,
+}
+
+struct SnapshotPass {
+    pause: Rc<PauseState>,
+    remaining: [usize; 3],
+    first_pass: bool,
+}
+
+impl SnapshotInput {
+    async fn prove(
+        self,
+        proof: Rc<FileReplayProof>,
+        query: Rc<Cell<[usize; 3]>>,
+        pass: SnapshotPass,
+        live: Option<Rc<(Vec<CodeChunk>, FunctionProvenance)>>,
+        matches_live_source: bool,
+    ) -> Result<()> {
+        let crate::IndexedFunctionSnapshot { rows, witnesses } = self.snapshot;
+        let rows: Vec<_> = rows
+            .into_iter()
+            .filter_map(|i| self.chunks.get(i as usize))
+            .collect();
+        let mut budget = SnapshotReplay {
+            query: &query,
+            remaining: pass.remaining,
+            first_pass: pass.first_pass.then_some(FIRST_PASS_REPLAY_LIMITS),
+            witnesses: &witnesses,
+            pause: &pass.pause,
+            authenticated_bytes: 0,
+            authenticated: HashMap::new(),
+            exhausted: false,
+        };
+        let _input = budget.frame(
+            array_bytes(&rows)
+                + array_bytes(&witnesses)
+                + witnesses
+                    .iter()
+                    .map(|w| w.id.capacity() + w.prefix.capacity())
+                    .sum::<usize>(),
+        );
+        prove_indexed_snapshot(
+            &self.file_path,
+            &rows,
+            live,
+            matches_live_source,
+            &mut budget,
+            &proof.keys,
+            &proof.distinct_expressions,
+        )
+        .await?;
+        if budget.exhausted {
+            proof.exhausted.set(true);
+        }
+        Ok(())
+    }
+}
+
+impl FunctionReplay {
+    pub(crate) fn discard(&mut self) {
+        self.pending.clear();
+        self.files.clear();
+    }
+
+    pub(crate) fn pending_high_water(&self) -> u32 {
+        self.pending_high_water as u32
+    }
+
+    pub(crate) fn pending_bytes(&self) -> u32 {
+        self.pending_bytes.get() as u32
+    }
+
+    fn reserve(&self, bytes: usize) -> PendingReservation {
+        self.pending_bytes.set(self.pending_bytes.get() + bytes);
+        PendingReservation {
+            total: Rc::clone(&self.pending_bytes),
+            bytes,
+        }
+    }
+
+    pub(crate) fn queue(
+        &mut self,
+        file_path: String,
+        chunks: Vec<crate::IndexedFunctionChunk>,
+        snapshots: Vec<crate::IndexedFunctionSnapshot>,
+        source: Option<&str>,
+    ) -> Result<()> {
+        let live = source
+            .map(|source| parse_function_wrapper_chunks(&file_path, source, false).map(Rc::new))
+            .transpose()?;
+        let live_hash = source
+            .filter(|_| {
+                snapshots
+                    .iter()
+                    .any(|snapshot| !snapshot.witnesses.is_empty())
+            })
+            .map(crate::hasher::xxhash_content);
+        let file_path = Rc::new(file_path);
+        let chunks = Rc::new(chunks);
+        let proof = Rc::<FileReplayProof>::default();
+        let mut input_bytes = None;
+        let mut shared_input = None;
+        let mut deferred = Vec::new();
+        let file_index = self.files.len() as u32;
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        for (index, snapshot) in snapshots.into_iter().enumerate() {
+            if snapshot.rows.is_empty() {
+                continue;
+            }
+            let matches_live_source = live_hash
+                .as_deref()
+                .is_some_and(|hash| matches_parser_input(&snapshot.witnesses, hash));
+            let input = SnapshotInput {
+                file_path: Rc::clone(&file_path),
+                chunks: Rc::clone(&chunks),
+                snapshot,
+            };
+            let pause = Rc::<PauseState>::default();
+            let mut replay = Box::pin(input.prove(
+                Rc::clone(&proof),
+                Rc::clone(&self.remaining),
+                SnapshotPass {
+                    pause: Rc::clone(&pause),
+                    remaining: SNAPSHOT_REPLAY_LIMITS,
+                    first_pass: true,
+                },
+                live.clone(),
+                matches_live_source,
+            ));
+            if let Poll::Ready(result) = replay.as_mut().poll(&mut cx) {
+                result?;
+                continue;
+            }
+
+            let shared_bytes = if shared_input.is_none() {
+                *input_bytes.get_or_insert_with(|| indexed_input_bytes(&file_path, &chunks))
+            } else {
+                0
+            };
+            let replay_bytes = std::mem::size_of_val(replay.as_ref().get_ref())
+                + pause.heap_bytes.get()
+                // PauseState Rc counters and the linked-list node.
+                + std::mem::size_of::<(PauseState, PendingReplay, [usize; 4])>();
+            let snapshot = index as u32;
+            if shared_bytes + replay_bytes > PENDING_REPLAY_BYTES - self.pending_bytes.get() {
+                // Only an ordinal and fixed-size work checkpoint survive
+                // failed admission; reload in order after all first passes.
+                // Already spent work still counts against both real limits.
+                deferred.push(DeferredReplay {
+                    snapshot,
+                    remaining: pause.remaining.get(),
+                });
+                continue;
+            }
+            let input = shared_input.get_or_insert_with(|| Rc::new(self.reserve(shared_bytes)));
+            let reservation = self.reserve(replay_bytes);
+            self.pending_high_water = self.pending_high_water.max(self.pending_bytes.get());
+            self.pending.push_back(PendingReplay {
+                position: (file_index, snapshot),
+                replay,
+                _input: Rc::clone(input),
+                _reservation: reservation,
+            });
+        }
+        self.files.push(FileReplay { proof, deferred });
+        Ok(())
+    }
+
+    pub(crate) fn finish(
+        &mut self,
+        mut reload: impl FnMut(u32, u32) -> Result<Option<crate::IndexedFunctionReplayInput>>,
+    ) -> Result<Vec<crate::IndexedFunctionProof>> {
+        let mut cx = TaskContext::from_waker(Waker::noop());
+        let mut pending = std::mem::take(&mut self.pending).into_iter().peekable();
+        let files = std::mem::take(&mut self.files);
+        let mut results = Vec::with_capacity(files.len());
+        for (file, FileReplay { proof, deferred }) in files.into_iter().enumerate() {
+            let file = file as u32;
+            for deferred in deferred {
+                while pending
+                    .peek()
+                    .is_some_and(|p| p.position < (file, deferred.snapshot))
+                {
+                    let mut p = pending.next().expect("peeked replay");
+                    complete_replay(p.replay.as_mut(), &mut cx)?;
+                }
+                if let Some(input) = reload(file, deferred.snapshot)? {
+                    let input = SnapshotInput {
+                        file_path: Rc::new(input.file_path),
+                        chunks: Rc::new(input.chunks),
+                        snapshot: input.snapshot,
+                    };
+                    let replay = input.prove(
+                        Rc::clone(&proof),
+                        Rc::clone(&self.remaining),
+                        SnapshotPass {
+                            pause: Rc::default(),
+                            remaining: deferred.remaining,
+                            first_pass: false,
+                        },
+                        None,
+                        false,
+                    );
+                    complete_replay(std::pin::pin!(replay), &mut cx)?;
+                }
+            }
+            while pending.peek().is_some_and(|p| p.position.0 == file) {
+                let mut p = pending.next().expect("peeked replay");
+                complete_replay(p.replay.as_mut(), &mut cx)?;
+            }
+            results.push(crate::IndexedFunctionProof {
+                keys: proof.keys.take().into_iter().collect(),
+                distinct_expressions: proof.distinct_expressions.take().into_iter().collect(),
+                replay_budget_exhausted: proof.exhausted.get(),
+            });
+        }
+        Ok(results)
+    }
+}
+
+fn indexed_input_bytes(file_path: &String, chunks: &Vec<crate::IndexedFunctionChunk>) -> usize {
+    file_path.capacity()
+        + array_bytes(chunks)
+        + chunks
+            .iter()
+            .map(|row| {
+                row.kind.capacity() + row.hash.capacity() + string_bytes(&row.name)
+                    + string_bytes(&row.source) + string_bytes(&row.embedding_text)
+            })
+            .sum::<usize>()
+        // Three Rc payloads and their reference counts.
+        + std::mem::size_of::<(String, Vec<crate::IndexedFunctionChunk>, PendingReservation, [usize; 6])>()
+}
+
+fn complete_replay(
+    replay: Pin<&mut (impl Future<Output = Result<()>> + ?Sized)>,
+    cx: &mut TaskContext<'_>,
+) -> Result<()> {
+    let Poll::Ready(result) = replay.poll(cx) else {
+        unreachable!("only the first pass can yield");
+    };
+    result
+}
+
+async fn prove_indexed_snapshot(
+    file_path: &str,
+    chunks: &[&crate::IndexedFunctionChunk],
+    live: Option<Rc<(Vec<CodeChunk>, FunctionProvenance)>>,
+    matches_live_source: bool,
+    budget: &mut SnapshotReplay<'_>,
+    keys: &RefCell<HashSet<String>>,
+    distinct_expressions: &RefCell<HashSet<String>>,
+) -> Result<()> {
+    let prove_retained_distinct = !matches_live_source
+        && matches!(
+            Language::from_extension(
+                Path::new(file_path)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("")
+            ),
+            Language::TypeScript | Language::TypeScriptTsx
+        );
+    let mut fragments: Vec<_> = chunks
+        .iter()
+        .filter_map(|chunk| VerifiedFragment::from_indexed_text(chunk))
+        .collect();
+    if let Some(live) = live {
+        let (emitted, proof) = live.as_ref();
+        prove_live_function_rows(
+            emitted,
+            proof,
+            chunks,
+            &fragments,
+            matches_live_source,
+            &mut keys.borrow_mut(),
+            &mut distinct_expressions.borrow_mut(),
+        );
+    }
+    fragments.sort_unstable_by(|a, b| {
+        (
+            a.chunk.start_line,
+            a.chunk.end_line,
+            &a.chunk.kind,
+            &a.chunk.name,
+            a.source,
+        )
+            .cmp(&(
+                b.chunk.start_line,
+                b.chunk.end_line,
+                &b.chunk.kind,
+                &b.chunk.name,
+                b.source,
+            ))
+    });
+    let witnesses = budget.witnesses;
+    let mut by_start = HashMap::<_, Vec<_>>::new();
+    let mut by_end = HashMap::<_, Vec<_>>::new();
+    for (index, fragment) in fragments.iter().enumerate() {
+        if fragment.line_aligned() {
+            by_start
+                .entry(fragment.chunk.start_line)
+                .or_default()
+                .push(index);
+        }
+        by_end
+            .entry(fragment.chunk.end_line)
+            .or_default()
+            .push(fragment);
+    }
+    let _rows = budget.frame(
+        array_bytes(&fragments)
+            + fragments
+                .iter()
+                .map(|row| array_bytes(&row.lines))
+                .sum::<usize>()
+            + table_bytes::<(u32, Vec<usize>)>(by_start.capacity())
+            + by_start.values().map(array_bytes).sum::<usize>()
+            + table_bytes::<(u32, Vec<&VerifiedFragment<'_>>)>(by_end.capacity())
+            + by_end.values().map(array_bytes).sum::<usize>(),
+    );
+    let mut needs_covering_input = false;
+    'anchors: for (index, first) in fragments.iter().enumerate() {
+        let chunk = first.chunk;
+        let first_key = chunk.key();
+        let mut frame = budget.frame(first_key.capacity());
+        let siblings = by_end.get(&chunk.start_line).map_or(&[][..], Vec::as_slice);
+        let already_proven = keys.borrow().contains(&first_key);
+        let has_indexed_opening = first.has_indexed_opening(siblings);
+        if (already_proven && (matches_live_source || first.lines.len() != SPLIT_WINDOW_LINES))
+            || (!has_indexed_opening && witnesses.is_empty())
+        {
+            continue;
+        }
+        let replay = WrapperReplay {
+            file_path,
+            first,
+            merged: !first.line_aligned(),
+            has_indexed_opening,
+            witnesses,
+        };
+        if replay.merged {
+            if !already_proven {
+                if prove_merged_source(&replay, std::slice::from_ref(&first_key), budget).await? {
+                    keys.borrow_mut().insert(first_key);
+                } else {
+                    needs_covering_input = true;
+                }
+            }
+            continue;
+        }
+        if !matches!(
+            chunk.kind.as_str(),
+            "export_statement" | "decorated_definition"
+        ) {
+            continue;
+        }
+        if prove_retained_distinct
+            && has_indexed_opening
+            && chunk.kind == "export_statement"
+            && chunk.name.is_some()
+        {
+            // A complete, independently hash-verified export can also prove
+            // a distinct nested expression without live source. Never infer
+            // the relationship from two different hashes alone.
+            if let Some(same_end) = by_end.get(&chunk.end_line) {
+                if same_end
+                    .iter()
+                    .any(|row| same_span_named_expression(chunk, row.chunk))
+                    && budget.charge([1, first.source.len(), 0]).await
+                {
+                    let (emitted, proof) =
+                        parse_function_wrapper_chunks(file_path, first.source, true)?;
+                    let offset = chunk.start_line - 1;
+                    for wrapper in &proof.wrappers {
+                        let rows = wrapper.final_rows(&proof);
+                        if rows.start() == rows.end()
+                            && emitted_row_key(&emitted[*rows.start()], offset) == first_key
+                        {
+                            prove_distinct_expressions(
+                                wrapper,
+                                &proof,
+                                chunk,
+                                |index| {
+                                    let key = emitted_row_key(&emitted[index], offset);
+                                    same_end
+                                        .iter()
+                                        .find(|row| row.chunk.key() == key)
+                                        .map(|row| row.chunk)
+                                },
+                                &mut distinct_expressions.borrow_mut(),
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !already_proven
+            && replay
+                .proves_windows(first.source, std::slice::from_ref(&first_key), budget)
+                .await?
+        {
+            keys.borrow_mut().insert(first_key);
+            continue;
+        }
+        needs_covering_input |= !already_proven;
+
+        // Reconstruct only contiguous original windows. A gap (including
+        // an opening window skipped by the minimum size) supplies no bytes.
+        let mut current = index;
+        let mut rest = Vec::new();
+        while fragments[current].lines.len() == SPLIT_WINDOW_LINES {
+            let window = &fragments[current];
+            let next_line = window.chunk.start_line + SPLIT_STEP_LINES as u32;
+            let Some(options) = by_start.get(&next_line) else {
+                break;
+            };
+            let mut matching = options
+                .iter()
+                .copied()
+                .filter(|&next| window.is_followed_by_window(&fragments[next]));
+            let Some(next) = matching.next() else {
+                break;
+            };
+            if matching.next().is_some() {
+                continue 'anchors;
+            }
+            rest.push(next);
+            current = next;
+        }
+        if rest.is_empty() {
+            continue;
+        }
+        let mut source = first.source.to_owned();
+        let mut expected = Vec::with_capacity(rest.len() + 1);
+        expected.push(first_key);
+        for next in rest {
+            let next = &fragments[next];
+            for line in &next.lines[OVERLAP_LINES..] {
+                source.push('\n');
+                source.push_str(line);
+            }
+            expected.push(next.chunk.key());
+        }
+        frame.set(
+            source.capacity()
+                + array_bytes(&expected)
+                + expected.iter().map(String::capacity).sum::<usize>(),
+        );
+        if replay.proves_windows(&source, &expected, budget).await? {
+            keys.borrow_mut().extend(expected);
+        }
+    }
+    if needs_covering_input && fragments.len() == chunks.len() {
+        prove_covering_input(file_path, &fragments, &by_start, budget, keys).await?;
+    }
+    Ok(())
+}
+
+fn prove_live_function_rows(
+    emitted: &[CodeChunk],
+    proof: &FunctionProvenance,
+    chunks: &[&crate::IndexedFunctionChunk],
+    retained: &[VerifiedFragment<'_>],
+    matches_live_source: bool,
+    keys: &mut HashSet<String>,
+    distinct_expressions: &mut HashSet<String>,
+) {
+    if proof.wrappers.is_empty() {
+        return;
+    }
+    let indexed: HashMap<_, _> = chunks.iter().map(|row| (row.key(), row)).collect();
+    let matched: Vec<_> = emitted
+        .iter()
+        .map(|row| VerifiedFragment::new(indexed.get(&emitted_row_key(row, 0))?, &row.content))
+        .collect();
+    let mut by_end = HashMap::<_, Vec<_>>::new();
+    for row in retained.iter().chain(matched.iter().flatten()) {
+        by_end.entry(row.chunk.end_line).or_default().push(row);
+    }
+    for wrapper in &proof.wrappers {
+        let span = wrapper.final_rows(proof);
+        let start = *span.start();
+        let Some(header) = wrapper.header_last_fragment else {
+            // No surviving opening: trust only an authenticated original
+            // parser input and re-emit the exact indexed continuation rows.
+            if matches_live_source {
+                keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));
+            }
+            continue;
+        };
+        let header = proof.final_chunk_indices[header];
+        let Some(first) = &matched[start] else {
+            continue;
+        };
+        let siblings = by_end
+            .get(&first.chunk.start_line)
+            .map_or(&[][..], Vec::as_slice);
+        // Without exact indexed parser input, live bytes can establish the
+        // header, but cannot supply an omitted indexed opening.
+        if (matches_live_source
+            || (first.has_indexed_opening(siblings) && wrapper.has_opening_inside_row(first, 0)))
+            && matched[start..=header].iter().all(Option::is_some)
+        {
+            keys.extend(matched[span].iter().flatten().map(|row| row.chunk.key()));
+            prove_distinct_expressions(
+                wrapper,
+                proof,
+                first.chunk,
+                |index| matched[index].as_ref().map(|row| row.chunk),
+                distinct_expressions,
+            );
+        }
+    }
+}
+
+fn parse_file_chunks(
+    file_path: &str,
+    content: &str,
+    lines_per_chunk: usize,
+    function_wrappers: Option<&mut FunctionProvenance>,
 ) -> Result<Vec<CodeChunk>> {
     let ext = Path::new(file_path)
         .extension()
@@ -74,8 +1998,21 @@ pub fn parse_file_internal(
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
+    if function_wrappers
+        .as_ref()
+        .is_some_and(|proof| proof.require_complete_syntax)
+        && tree.root_node().has_error()
+    {
+        return Ok(Vec::new());
+    }
 
-    extract_chunks(&tree, content, &language, lines_per_chunk)
+    extract_chunks(
+        &tree,
+        content,
+        &language,
+        lines_per_chunk,
+        function_wrappers,
+    )
 }
 
 pub fn parse_file_as_text_internal(
@@ -215,7 +2152,7 @@ fn parse_file_with_symbols_internal(
     let tree = parser
         .parse(content, None)
         .ok_or_else(|| anyhow!("Failed to parse file: {}", file_path))?;
-    let chunks = extract_chunks(&tree, content, &language, lines_per_chunk)?;
+    let chunks = extract_chunks(&tree, content, &language, lines_per_chunk, None)?;
     let symbols = extract_symbols(&tree, content, &language);
     let include_constructor_owners = test_syntax.is_some();
     if let Some(syntax) = test_syntax {
@@ -398,18 +2335,30 @@ fn extract_chunks(
     source: &str,
     language: &Language,
     lines_per_chunk: usize,
+    mut function_wrappers: Option<&mut FunctionProvenance>,
 ) -> Result<Vec<CodeChunk>> {
     let mut chunks = Vec::new();
     let root = tree.root_node();
     let mut cursor = root.walk();
 
-    extract_semantic_nodes(&mut cursor, source, language, &mut chunks, 0, false);
+    extract_semantic_nodes(
+        &mut cursor,
+        source,
+        language,
+        &mut chunks,
+        0,
+        false,
+        function_wrappers.as_mut().map(|proof| &mut proof.wrappers),
+    );
 
     if chunks.is_empty() {
         return Ok(chunk_by_lines(source, language, lines_per_chunk));
     }
 
-    merge_small_chunks(&mut chunks);
+    merge_small_chunks(
+        &mut chunks,
+        function_wrappers.map(|proof| &mut proof.final_chunk_indices),
+    );
     if *language == Language::Swift {
         deduplicate_chunks_by_span_and_content(&mut chunks);
     }
@@ -439,6 +2388,36 @@ fn deduplicate_chunks_by_span_and_content(chunks: &mut Vec<CodeChunk>) {
     });
 }
 
+fn function_wrapper_header_end(
+    node: tree_sitter::Node<'_>,
+    language: &Language,
+) -> Option<ChunkStart> {
+    let declaration = match node.kind() {
+        "export_statement" => node
+            .child_by_field_name("declaration")
+            .or_else(|| node.child_by_field_name("value")),
+        "decorated_definition" => node.child_by_field_name("definition"),
+        "function_definition" if *language == Language::Python => Some(node),
+        _ => return None,
+    }?;
+    if !matches!(
+        declaration.kind(),
+        "function_declaration"
+            | "function_definition"
+            | "function_expression"
+            | "function"
+            | "generator_function_declaration"
+            | "generator_function"
+            | "arrow_function"
+    ) {
+        return None;
+    }
+    let end = declaration
+        .child_by_field_name("body")
+        .map_or_else(|| declaration.end_position(), |body| body.start_position());
+    Some((end.row as u32 + 1, end.column as u32))
+}
+
 fn extract_semantic_nodes(
     cursor: &mut tree_sitter::TreeCursor,
     source: &str,
@@ -446,6 +2425,7 @@ fn extract_semantic_nodes(
     chunks: &mut Vec<CodeChunk>,
     depth: usize,
     named_expressions_only: bool,
+    mut function_wrappers: Option<&mut Vec<FunctionWrapper>>,
 ) {
     #[cfg(debug_assertions)]
     let start = Instant::now();
@@ -467,6 +2447,7 @@ fn extract_semantic_nodes(
     loop {
         let node = cursor.node();
         let node_type = node.kind();
+        let mut enclosing_export = None;
 
         let is_semantic =
             is_semantic_node(node_type, language) || is_kotlin_property_parameter(node, language);
@@ -551,11 +2532,63 @@ fn extract_semantic_nodes(
                     name,
                     language: language.as_str().to_string(),
                 };
+                let first = chunks.len();
 
                 if content.len() <= MAX_CHUNK_SIZE {
                     chunks.push(chunk);
                 } else {
                     split_large_chunk(chunk, chunks);
+                }
+                // Query-only provenance: retain original wrapper identity through
+                // splitting, then match the syntax-bearing prefix after merging.
+                if let Some(wrappers) = function_wrappers.as_deref_mut() {
+                    if let Some(header_end) = function_wrapper_header_end(node, language) {
+                        // Track whether retained bytes cover the original opening.
+                        // An authenticated original parse can prove rows even
+                        // when splitting dropped that opening completely.
+                        let mut covered = (start_line, start_col);
+                        let header_last_fragment = chunks[first..]
+                            .iter()
+                            .enumerate()
+                            .take_while(|(_, fragment)| {
+                                if (fragment.start_line, fragment.start_col) > covered {
+                                    return false;
+                                }
+                                covered = (fragment.end_line, fragment.end_col);
+                                true
+                            })
+                            .find(|(_, fragment)| {
+                                (fragment.end_line, fragment.end_col) >= header_end
+                            })
+                            .map(|(offset, _)| first + offset);
+                        if first < chunks.len()
+                            && (header_last_fragment.is_some()
+                                || (node_type == "export_statement" && !node.has_error()))
+                        {
+                            let end = chunks.len();
+                            if matches!(language, Language::TypeScript | Language::TypeScriptTsx)
+                                && !node.has_error()
+                                && node
+                                    .child_by_field_name("declaration")
+                                    .is_some_and(|child| {
+                                        matches!(
+                                            child.kind(),
+                                            "function_declaration"
+                                                | "generator_function_declaration"
+                                        )
+                                    })
+                            {
+                                enclosing_export = Some((wrappers.len(), end));
+                            }
+                            wrappers.push(FunctionWrapper {
+                                header_last_fragment,
+                                fragments: first..end,
+                                opening_lines: (start_line, chunks[first].end_line),
+                                whole_input: start_byte == 0 && end_byte == source.len(),
+                                nested_expressions: end..end,
+                            });
+                        }
+                    }
                 }
             }
         }
@@ -594,8 +2627,13 @@ fn extract_semantic_nodes(
                 chunks,
                 depth + 1,
                 named_expressions_only || (find_nested_expressions && !should_descend),
+                function_wrappers.as_deref_mut(),
             );
             cursor.goto_parent();
+        }
+        if let Some((index, start)) = enclosing_export {
+            function_wrappers.as_deref_mut().expect("recorded wrapper")[index].nested_expressions =
+                start..chunks.len();
         }
 
         if !cursor.goto_next_sibling() {
@@ -1485,12 +3523,8 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
         return;
     }
 
-    let lines_per_chunk = TARGET_CHUNK_SIZE / 40;
-    let step_size = if lines_per_chunk > OVERLAP_LINES {
-        lines_per_chunk - OVERLAP_LINES
-    } else {
-        lines_per_chunk
-    };
+    let lines_per_chunk = SPLIT_WINDOW_LINES;
+    let step_size = SPLIT_STEP_LINES;
     let mut start = 0;
 
     while start < total_lines {
@@ -1521,7 +3555,16 @@ fn split_large_chunk(chunk: CodeChunk, chunks: &mut Vec<CodeChunk>) {
     }
 }
 
-fn merge_small_chunks(chunks: &mut Vec<CodeChunk>) {
+fn merge_small_chunks(
+    chunks: &mut Vec<CodeChunk>,
+    mut final_chunk_indices: Option<&mut Vec<usize>>,
+) {
+    if let Some(indices) = final_chunk_indices.as_deref_mut() {
+        indices.reserve(chunks.len());
+        if chunks.len() == 1 {
+            indices.push(0);
+        }
+    }
     if chunks.len() < 2 {
         return;
     }
@@ -1531,6 +3574,9 @@ fn merge_small_chunks(chunks: &mut Vec<CodeChunk>) {
 
     for chunk in chunks.drain(..) {
         let Some(mut cur) = current.take() else {
+            if let Some(indices) = final_chunk_indices.as_deref_mut() {
+                indices.push(0);
+            }
             current = Some(chunk);
             continue;
         };
@@ -1568,6 +3614,9 @@ fn merge_small_chunks(chunks: &mut Vec<CodeChunk>) {
         } else {
             merged.push(cur);
             current = Some(chunk);
+        }
+        if let Some(indices) = final_chunk_indices.as_deref_mut() {
+            indices.push(merged.len());
         }
     }
 

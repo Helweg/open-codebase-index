@@ -79,6 +79,45 @@ pub fn parse_files(
     .map_err(|e| Error::from_reason(e.to_string()))
 }
 
+#[napi(object)]
+pub struct IndexedFunctionChunk {
+    pub kind: String,
+    pub name: Option<String>,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub hash: String,
+    pub source: Option<String>,
+    pub embedding_text: Option<String>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionWitness {
+    pub id: String,
+    pub prefix: String,
+    pub start_line: u32,
+    pub end_line: u32,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionSnapshot {
+    pub rows: Vec<u32>,
+    pub witnesses: Vec<IndexedFunctionWitness>,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionReplayInput {
+    pub file_path: String,
+    pub chunks: Vec<IndexedFunctionChunk>,
+    pub snapshot: IndexedFunctionSnapshot,
+}
+
+#[napi(object)]
+pub struct IndexedFunctionProof {
+    pub keys: Vec<String>,
+    pub distinct_expressions: Vec<String>,
+    pub replay_budget_exhausted: bool,
+}
+
 #[napi]
 pub fn hash_content(content: String) -> String {
     hasher::xxhash_content(&content)

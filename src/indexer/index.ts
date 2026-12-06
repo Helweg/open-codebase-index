@@ -56,6 +56,7 @@ import {
   rankSemanticOnlyResults,
   type RankedCandidate,
 } from "./search-ranking.js";
+import { FunctionWrapperFilter, matchesChunkType, readRegularSource } from "./function-filter.js";
 export {
   applyCommunityBoost,
   fuseResultsRrf,
@@ -67,6 +68,7 @@ export {
 import { inferExactSymbolFromQuery } from "../tools/symbol-inference.js";
 import { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
 export { CALL_GRAPH_SYMBOL_CHUNK_TYPES } from "./call-graph-constants.js";
+import { indexedSymbolId } from "./indexed-symbol-id.js";
 import {
   buildDeterministicIdentifierPass,
   buildIdentifierDefinitionLane,
@@ -1251,20 +1253,27 @@ export function selectIndexableChunks<T extends { chunkType: string; documentLoc
   return selectChunksWithFileCoverage(indexableChunks, limit);
 }
 
+function matchesSearchPathFilters(
+  filePath: string,
+  options: Pick<SearchFilterOptions, "fileType" | "directory"> | undefined,
+  projectRoot: string,
+): boolean {
+  if (options?.fileType && !matchesFinalFileExtension(filePath, options.fileType)) {
+    return false;
+  }
+  return !options?.directory || isPathInCanonicalDirectory(filePath, options.directory, projectRoot);
+}
+
 function matchesHardSearchFilters(
   candidate: RankedCandidate,
   options: SearchFilterOptions | undefined,
   projectRoot: string,
 ): boolean {
-  if (options?.fileType && !matchesFinalFileExtension(candidate.metadata.filePath, options.fileType)) {
+  if (!matchesSearchPathFilters(candidate.metadata.filePath, options, projectRoot)) {
     return false;
   }
 
-  if (options?.directory && !isPathInCanonicalDirectory(candidate.metadata.filePath, options.directory, projectRoot)) {
-    return false;
-  }
-
-  if (options?.chunkType && candidate.metadata.chunkType !== options.chunkType) {
+  if (options?.chunkType && !matchesChunkType(candidate.metadata, options.chunkType)) {
     return false;
   }
 
@@ -1520,14 +1529,8 @@ export class Indexer {
     return parsed.symbols
       .filter((parsedSymbol) => CALL_GRAPH_SYMBOL_CHUNK_TYPES.has(parsedSymbol.kind))
       .map((parsedSymbol) => {
-        // Keep the existing shared declaration ID format across languages.
-        // The namespace is historical; it does not select a resolver.
-        const symbolId = `sym_${hashContent(
-          `structural-js:shared:${parsed.path}:${parsedSymbol.name}:${parsedSymbol.kind}:`
-          + `${parsedSymbol.startLine}:${parsedSymbol.startCol}:${parsedSymbol.endLine}:${parsedSymbol.endCol}:${parsed.hash}`,
-        )}`;
         return {
-          id: symbolId,
+          id: indexedSymbolId(parsed.path, parsedSymbol, parsed.hash),
           filePath: parsed.path,
           name: parsedSymbol.name,
           kind: parsedSymbol.kind,
@@ -3191,6 +3194,7 @@ export class Indexer {
     options?: {
       definitionIntent?: boolean;
       hasIdentifierHints?: boolean;
+      requireRegularSource?: boolean;
       signal?: AbortSignal;
       setPhase?: (phase: string) => void | Promise<void>;
       heartbeat?: () => void | Promise<void>;
@@ -3253,7 +3257,7 @@ export class Indexer {
         const documents = await Promise.all(
           bandCandidates.map(async (candidate) => ({
             id: candidate.id,
-            text: await this.createRerankerDocumentText(candidate, markupContentCache),
+            text: await this.createRerankerDocumentText(candidate, markupContentCache, options?.requireRegularSource),
           }))
         );
         const rankedIds = await this.callExternalReranker(
@@ -3384,11 +3388,13 @@ export class Indexer {
     filePath: string,
     contextLines: number,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<{ content: string; startLine: number; endLine: number }> {
     if (isMarkupFilePath(filePath)) {
       let pending = markupContentCache.get(filePath);
       if (!pending) {
-        pending = fsPromises.readFile(filePath, "utf-8").then((content) => {
+        const source = requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8");
+        pending = source.then((content) => {
           const [parsed] = parseFiles(
             [{ path: filePath, content }],
             this.config.indexing.linesPerChunk,
@@ -3414,7 +3420,7 @@ export class Indexer {
       return { content, startLine: metadata.startLine, endLine: metadata.endLine };
     }
 
-    const source = await fsPromises.readFile(filePath, "utf-8");
+    const source = await (requireRegularSource ? readRegularSource(filePath) : fsPromises.readFile(filePath, "utf-8"));
     const hasTerminalNewline = source.endsWith("\n");
     const lines = source.split("\n");
     if (hasTerminalNewline) lines.pop();
@@ -3431,6 +3437,7 @@ export class Indexer {
   private async createRerankerDocumentText(
     candidate: RankedCandidate,
     markupContentCache: MarkupChunkContentCache,
+    requireRegularSource = false,
   ): Promise<string> {
     const parts = [
       `path: ${candidate.metadata.filePath}`,
@@ -3459,6 +3466,7 @@ export class Indexer {
           this.toMaterializedFilePath(candidate.metadata.filePath),
           0,
           markupContentCache,
+          requireRegularSource,
         );
         const snippet = content.trim();
         parts.push("snippet:");
@@ -6418,8 +6426,20 @@ export class Indexer {
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
-    const scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
-    const scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    const functionWrappers = options?.chunkType === "function"
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        )
+      : undefined;
+    let scopedSemanticCandidates = semanticCandidates.filter(isAllowedCandidate);
+    let scopedKeywordCandidates = keywordCandidates.filter(isAllowedCandidate);
+    if (functionWrappers) {
+      [scopedSemanticCandidates, scopedKeywordCandidates] =
+        await functionWrappers.filterLanes(scopedSemanticCandidates, scopedKeywordCandidates);
+    }
 
     if (this.config.scope !== "global" && branchChunkIds && !hasInitializedBranchCatalog) {
       this.logger.search("warn", "Branch prefilter skipped because branch catalog is empty", {
@@ -6438,9 +6458,11 @@ export class Indexer {
       limit: maxResults,
       hybridWeight: rankingHybridWeight,
       prioritizeSourcePaths,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
     });
     const rerankedCombined = await this.rerankCandidatesWithApi(query, combined, {
       definitionIntent: options?.definitionIntent === true,
+      requireRegularSource: functionWrappers !== undefined,
       hasIdentifierHints: identifierHints.length > 0,
       signal: options?.signal,
       setPhase: options?.setPhase,
@@ -6457,7 +6479,7 @@ export class Indexer {
     ) && (
       !sourceIntent || identifierHints.length === 0 || explicitIdentifierLookup
     );
-    const rescued = promoteIdentifierMatches(
+    let rescued = promoteIdentifierMatches(
       query,
       rerankedCombined,
       scopedSemanticCandidates,
@@ -6469,15 +6491,15 @@ export class Indexer {
 
     const union = unionCandidates(scopedSemanticCandidates, scopedKeywordCandidates);
 
-    const deterministicIdentifierLane = prioritizeIdentifierLanes
+    let deterministicIdentifierLane = prioritizeIdentifierLanes
       ? buildDeterministicIdentifierPass(query, union, maxResults, sourceIntent)
       : [];
 
-    const identifierLane = prioritizeIdentifierLanes
+    let identifierLane = prioritizeIdentifierLanes
       ? buildIdentifierDefinitionLane(query, union, maxResults, sourceIntent)
       : [];
 
-    const symbolLane = prioritizeIdentifierLanes
+    let symbolLane = prioritizeIdentifierLanes
       ? buildSymbolDefinitionLane(
           query,
           database,
@@ -6492,6 +6514,29 @@ export class Indexer {
           ),
         )
       : [];
+
+    const minScore = this.config.search.minScore;
+    const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      matchesSearchFilters(candidate, options, minScore, this.projectRoot);
+    // Identifier lanes can restore a suppressed row, and with deterministic
+    // reranking disabled even the source-intent hybrid lane can carry both.
+    const deduplicateIdentifierLanes = identifierHints.length > 0 &&
+      (explicitIdentifierLookup || (sourceIntent && rerankTopN === 0));
+    if (functionWrappers && deduplicateIdentifierLanes) {
+      const identifierLanes = options?.definitionIntent === true
+        ? [symbolLane, deterministicIdentifierLane, identifierLane, rescued]
+        : [deterministicIdentifierLane, identifierLane, symbolLane, rescued];
+      const suppressed = await functionWrappers.excludeIdentifierDuplicates(
+        identifierHints, rerankedCombined, identifierLanes, passesFinalFilters,
+      );
+      if (suppressed) {
+        const keepBaseline = ({ id }: RankedCandidate): boolean => !suppressed.has(id);
+        deterministicIdentifierLane = deterministicIdentifierLane.filter(keepBaseline);
+        identifierLane = identifierLane.filter(keepBaseline);
+        symbolLane = symbolLane.filter(keepBaseline);
+        rescued = rescued.filter(keepBaseline);
+      }
+    }
 
     const prePrimaryLane = mergeTieredResults(deterministicIdentifierLane, identifierLane, maxResults * 4);
     // An explicit definition lookup can resolve to a symbol whose declaration
@@ -6510,10 +6555,8 @@ export class Indexer {
       ? fuseResultsRrf(primaryLane, rescued, rrfK, maxResults * 4, true)
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
-
-    const baseFiltered = tiered.filter((r) =>
-      matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot)
-    );
+    let baseFiltered = tiered.filter(passesFinalFilters);
+    if (functionWrappers) baseFiltered = await functionWrappers.filter(baseFiltered);
 
     let communityRanked = baseFiltered;
     if (this.config.search.communityBoost > 0) {
@@ -6536,26 +6579,33 @@ export class Indexer {
         });
       }
     }
-
-    // Source-path preference must retain text-fallback blocks. Declaration-only
-    // eligibility belongs to explicit identifier lookups, not conceptual lanes.
-    const implementationOnly = communityRanked.filter((r) =>
+    const isImplementationResult = (r: RankedCandidate): boolean =>
       isLikelyImplementationPath(r.metadata.filePath) &&
-      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType))
-    );
+      (!explicitIdentifierLookup || isImplementationChunkType(r.metadata.chunkType));
+    const implementationOnly = communityRanked.filter(isImplementationResult);
+    const preferImplementation = sourceIntent && hasCodeHints && implementationOnly.length > 0;
+    const filtered = (preferImplementation ? implementationOnly : communityRanked).slice(0, maxResults);
 
-    const filtered = (sourceIntent && hasCodeHints && implementationOnly.length > 0
-      ? implementationOnly
-      : communityRanked
-    ).slice(0, maxResults);
-
-    const identifierFallback = (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0)
-      ? buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
-        .filter((r) => matchesSearchFilters(r, options, this.config.search.minScore, this.projectRoot))
-        .slice(0, maxResults)
-      : [];
+    let identifierFallback: RankedCandidate[] = [];
+    if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
+      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
+        .filter(passesFinalFilters);
+      if (functionWrappers) {
+        // This fresh DB lane has not gone through hybrid duplicate handling.
+        const suppressed = sourceIntent || explicitIdentifierLookup
+          ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters, true)
+          : undefined;
+        const baseline = suppressed ? candidates.filter(({ id }) => !suppressed.has(id)) : candidates;
+        identifierFallback = (await functionWrappers.filter(baseline)).slice(0, maxResults);
+      } else {
+        identifierFallback = candidates.slice(0, maxResults);
+      }
+    }
 
     const finalResults = filtered.length > 0 ? filtered : identifierFallback;
+    functionWrappers?.appendDistinctPartners(finalResults, maxResults, (candidate) =>
+      passesFinalFilters(candidate) && (!preferImplementation || isImplementationResult(candidate)),
+    );
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -6605,6 +6655,7 @@ export class Indexer {
               resolvedFilePath,
               options?.contextLines ?? this.config.search.contextLines,
               markupContentCache,
+              functionWrappers !== undefined,
             );
             content = snippet.content;
             contextStartLine = snippet.startLine;
@@ -7495,15 +7546,9 @@ export class Indexer {
       });
     }
 
-    const rerankTopN = this.config.search.rerankTopN;
+    const functionOnly = options?.chunkType === "function";
 
-    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
-      rerankTopN,
-      limit,
-      prioritizeSourcePaths: false,
-    });
-
-    const filtered = ranked.filter((r) => {
+    const isAllowedCandidate = (r: RankedCandidate): boolean => {
       if (r.score < this.config.search.minScore) return false;
 
       if (excludedStoredFile) {
@@ -7511,7 +7556,31 @@ export class Indexer {
       }
 
       return matchesHardSearchFilters(r, options, this.projectRoot);
-    }).slice(0, limit);
+    };
+
+    const functionWrappers = functionOnly
+      ? new FunctionWrapperFilter(
+          (filePath) => this.toMaterializedFilePath(filePath),
+          database,
+          shouldPrefilterByBranch ? this.getBranchCatalogKeys() : undefined,
+          this.logger,
+        )
+      : undefined;
+    // Prove only candidates that could pass the final filter, but rank the
+    // original pool, including ineligible rows.
+    const eligible = functionWrappers && new Set(
+      (await functionWrappers.filter(semanticCandidates.filter(isAllowedCandidate))).map(({ id }) => id),
+    );
+    const ranked = rankSemanticOnlyResults(code, semanticCandidates, {
+      rerankTopN: this.config.search.rerankTopN,
+      limit,
+      prioritizeSourcePaths: false,
+      onSoleDuplicate: functionWrappers?.onSoleDuplicate,
+    });
+    const filtered = ranked.filter(eligible ? ({ id }) => eligible.has(id) : isAllowedCandidate).slice(0, limit);
+    if (eligible) {
+      functionWrappers?.appendDistinctPartners(filtered, limit, ({ id }) => eligible.has(id));
+    }
 
     const totalSearchMs = performance.now() - searchStartTime;
     this.logger.recordSearch(totalSearchMs, {
@@ -7544,6 +7613,7 @@ export class Indexer {
               resolvedFilePath,
               0,
               markupContentCache,
+              functionOnly,
             );
             content = snippet.content;
           } catch {
