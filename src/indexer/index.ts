@@ -6518,7 +6518,10 @@ export class Indexer {
     const minScore = this.config.search.minScore;
     const passesFinalFilters = (candidate: RankedCandidate): boolean =>
       matchesSearchFilters(candidate, options, minScore, this.projectRoot);
-    const deduplicateIdentifierLanes = explicitIdentifierLookup && rerankTopN > 0 && identifierHints.length > 0;
+    // Identifier lanes can restore a suppressed row, and with deterministic
+    // reranking disabled even the source-intent hybrid lane can carry both.
+    const deduplicateIdentifierLanes = identifierHints.length > 0 &&
+      (explicitIdentifierLookup || (sourceIntent && rerankTopN === 0));
     if (functionWrappers && deduplicateIdentifierLanes) {
       const identifierLanes = options?.definitionIntent === true
         ? [symbolLane, deterministicIdentifierLane, identifierLane, rescued]
@@ -6588,7 +6591,8 @@ export class Indexer {
       const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
         .filter(passesFinalFilters);
       if (functionWrappers) {
-        const suppressed = deduplicateIdentifierLanes
+        // This fresh DB lane has not gone through hybrid duplicate handling.
+        const suppressed = sourceIntent || explicitIdentifierLookup
           ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters)
           : undefined;
         const baseline = suppressed ? candidates.filter(({ id }) => !suppressed.has(id)) : candidates;

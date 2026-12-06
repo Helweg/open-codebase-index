@@ -447,27 +447,36 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     }
   });
 
-  it("does not let an exact-name partner displace an unrelated function at a full limit", async () => {
-    const query = "sharedLookup";
+  it.each([
+    { mode: "exact lookup", query: "sharedLookup", rerankTopN: 1, definitionIntents: [false, true], minScore: 0 },
+    { mode: "source intent with a symbol hint", query: "implementation of sharedLookup retry policy", rerankTopN: 1, definitionIntents: [false], minScore: 0 },
+    { mode: "source intent with symbol fallback", query: "implementation of sharedLookup and unrelatedLookup in app/indexer/collision.ts", rerankTopN: 1, definitionIntents: [false], minScore: 0.97 },
+    { mode: "exact lookup with reranking disabled", query: "sharedLookup", rerankTopN: 0, definitionIntents: [false, true], minScore: 0 },
+    { mode: "source intent with reranking disabled", query: "implementation of sharedLookup retry policy", rerankTopN: 0, definitionIntents: [false], minScore: 0 },
+  ])("does not let a same-name partner displace an unrelated function: $mode", async ({ mode, query, rerankTopN, definitionIntents, minScore }) => {
+    const usesSymbolFallback = minScore > 0;
+    const embeddingQuery = query.split(" in ")[0];
     const target = path.join(tempDir, "app/indexer/collision.ts");
+    // Both paths match the fallback's path hint; only its primary symbol gets the top score.
+    const otherFile = usesSymbolFallback ? "collision.ts.other.ts" : "other.ts";
     fs.writeFileSync(target, 'export function sharedLookup() { return "ordinary binding body"; }\n');
-    fs.writeFileSync(path.join(tempDir, "app/indexer/other.ts"),
+    fs.writeFileSync(path.join(tempDir, "app/indexer", otherFile),
       'function unrelatedLookup() { return "independent evidence"; }\n');
     fetchSpy.mockImplementation(async (_url, init) => {
       const { input } = JSON.parse(String(init?.body)) as { input: string[] };
       return Response.json({ data: input.map((text) => ({
-        embedding: text === query || text.includes("export function") ? [1, 0, 0, 0]
+        embedding: text === embeddingQuery ? [1, 0, 0, 0]
           : text.includes("export default") ? [0.6, 0.8, 0, 0]
-            : text.includes("ordinary binding body") ? [1, 0, 0, 0]
-              : text.includes("private binding body") ? [0.96, 0.28, 0, 0] : [0.8, 0.6, 0, 0],
+            : !usesSymbolFallback && (text.includes("export function") || text.includes("ordinary binding body")) ? [1, 0, 0, 0]
+              : text.includes("sharedLookup") ? [0.96, 0.28, 0, 0] : [0.8, 0.6, 0, 0],
       })) });
     });
     const config = parseConfig({
       embeddingProvider: "custom",
       customProvider: { baseUrl: "https://embeddings.test/v1", model: "fixture", dimensions: 4, requestIntervalMs: 0 },
-      include: ["app/indexer/collision.ts", "app/indexer/other.ts"],
+      include: ["app/indexer/collision.ts", `app/indexer/${otherFile}`],
       indexing: { watchFiles: false, autoIndex: false, requireProjectMarker: false },
-      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN: 1, minScore: 0, includeContext: false },
+      search: { fusionStrategy: "weighted", hybridWeight: 0, rerankTopN, minScore, includeContext: false },
     });
     const indexer = new Indexer(tempDir, config, "opencode");
     _indexers.push(indexer);
@@ -475,47 +484,58 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
 
     const search = (limit: number, definitionIntent: boolean, chunkType?: string) =>
       indexer.search(query, limit, { filterByBranch: false, metadataOnly: true, chunkType, definitionIntent });
-    const control = await Promise.all([false, true].map((definitionIntent) =>
+    const control = await Promise.all(definitionIntents.map((definitionIntent) =>
       search(2, definitionIntent, "function")));
     for (const baseline of control) {
       expect(baseline.map(({ name, chunkType }) => [name, chunkType]))
-        .toEqual([[query, "export_statement"], ["unrelatedLookup", "function_declaration"]]);
+        .toEqual([["sharedLookup", "export_statement"], ["unrelatedLookup", "function_declaration"]]);
     }
 
     fs.writeFileSync(target,
       'export function sharedLookup() { const run = function sharedLookup() { return "private binding body"; }; return run(); }\n');
     await indexer.index();
-    for (const definitionIntent of [false, true]) {
-      const [winner, unrelated] = control[Number(definitionIntent)];
+    for (const [index, definitionIntent] of definitionIntents.entries()) {
       const full = await search(2, definitionIntent, "function");
-      expect.soft(full).toEqual([winner, unrelated]);
-      expect.soft(await search(2.5, definitionIntent, "function")).toEqual([winner, unrelated]);
-      expect.soft(await search(3, definitionIntent, "function")).toEqual([
-        winner,
-        unrelated,
-        expect.objectContaining({ name: query, chunkType: "function" }),
-      ]);
+      if (usesSymbolFallback) {
+        // The two primary-symbol representations tie above the independent DB hit.
+        expect.soft(full[0]).toEqual(expect.objectContaining({ name: "sharedLookup", score: 1 }));
+        expect.soft(full[1]).toEqual(control[index][1]);
+      } else {
+        expect.soft(full).toEqual(control[index]);
+      }
+      expect.soft(await search(2.5, definitionIntent, "function")).toEqual(full);
+      const spare = await search(3, definitionIntent, "function");
+      expect.soft(spare.slice(0, 2)).toEqual(full);
+      expect.soft(spare[2]).toEqual(expect.objectContaining({
+        name: "sharedLookup",
+        chunkType: full.find(({ name }) => name === "sharedLookup")?.chunkType === "export_statement"
+          ? "function" : "export_statement",
+      }));
     }
 
     const similar = (limit: number, chunkType?: string) =>
       indexer.findSimilar(query, limit, { filterByBranch: false, chunkType });
-    const baseline = await similar(2);
-    expect(baseline.map(({ name }) => name)).toEqual([query, "unrelatedLookup"]);
-    expect(await similar(2, "function")).toEqual(baseline);
-    expect(await similar(2.5, "function")).toEqual(baseline);
-    expect(await similar(3, "function")).toEqual([
-      ...baseline,
-      expect.objectContaining({ name: query, chunkType: "function" }),
-    ]);
+    if (mode === "exact lookup") {
+      const baseline = await similar(2);
+      expect(baseline.map(({ name }) => name)).toEqual([query, "unrelatedLookup"]);
+      expect(await similar(2, "function")).toEqual(baseline);
+      expect(await similar(2.5, "function")).toEqual(baseline);
+      expect(await similar(3, "function")).toEqual([
+        ...baseline,
+        expect.objectContaining({ name: query, chunkType: "function" }),
+      ]);
+    }
 
     fs.writeFileSync(target, 'export default (function sharedLookup() { return "ordinary binding body"; });\n');
     await indexer.index();
-    for (const definitionIntent of [false, true]) {
+    for (const [index, definitionIntent] of definitionIntents.entries()) {
       const hits = await search(3, definitionIntent, "function");
-      expect(hits.map(({ filePath }) => path.basename(filePath))).toEqual(["collision.ts", "other.ts"]);
-      expect(hits[1]).toEqual(control[Number(definitionIntent)][1]);
+      const files = hits.map(({ filePath }) => path.basename(filePath));
+      expect.soft(usesSymbolFallback ? files.sort() : files).toEqual(["collision.ts", otherFile]);
+      expect.soft(usesSymbolFallback ? hits.find(({ name }) => name === "unrelatedLookup") : hits[1])
+        .toEqual(control[index][1]);
     }
-    expect(await similar(3, "function")).toEqual(await similar(2));
+    if (mode === "exact lookup") expect(await similar(3, "function")).toEqual(await similar(2));
   });
 
   it.each(["diversity", "conceptual RRF", "external reranker"] as const)(
