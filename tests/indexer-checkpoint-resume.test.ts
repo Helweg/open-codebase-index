@@ -695,6 +695,8 @@ describe("indexer checkpoint resume", () => {
     const retry = await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).retryFailedBatches();
     expect(retry.remaining).toBe(0);
     expect(db.getMetadata(`index.forceReembed.${projectAHash}`)).toBe("true");
+    expect(db.getMetadata(`index.embeddingStrategyVersion.${projectAHash}`)).toBeNull();
+    expect(db.getMetadata(`index.migrationFinalized.${projectAHash}`)).toBeNull();
 
     // A full run completes the migration and clears the flag.
     const stats = await createGlobalIndexer(projectDir, "checkpoint-test-model", kbDir).index();
