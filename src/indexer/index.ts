@@ -4450,23 +4450,34 @@ export class Indexer {
   }
 
   private saveIndexMetadata(provider: ConfiguredProviderInfo | null): void {
-    if (!this.database) return;
+    const database = this.database;
+    if (!database) return;
+    this.saveIndexCompatibilityMetadata(database, provider);
+    this.saveIndexCompletionMetadata(database, provider);
+  }
 
+  private saveIndexCompatibilityMetadata(database: Database, provider: ConfiguredProviderInfo | null): void {
+    database.setMetadata("index.version", INDEX_METADATA_VERSION);
+    database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
+    if (provider !== null) {
+      database.setMetadata("index.embeddingProvider", provider.provider);
+      database.setMetadata("index.embeddingModel", provider.modelInfo.model);
+      database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
+    }
+  }
+
+  private saveIndexCompletionMetadata(
+    database: Database,
+    provider: ConfiguredProviderInfo | null,
+    projectStrategyPublished = false,
+  ): void {
     const now = new Date().toISOString();
-    const existingCreatedAt = this.database.getMetadata("index.createdAt");
+    const existingCreatedAt = database.getMetadata("index.createdAt");
     const completeProjectEmbeddingStrategyReset = provider !== null && !this.hasProjectForceReembedPending();
 
-    this.database.setMetadata("index.version", INDEX_METADATA_VERSION);
-    this.database.setMetadata("index.pathStorageVersion", this.getExpectedPathStorageVersion());
-    // Keep the write order: after commit, a failed statement leaves earlier writes durable.
-    if (provider !== null) {
-      this.database.setMetadata("index.embeddingProvider", provider.provider);
-      this.database.setMetadata("index.embeddingModel", provider.modelInfo.model);
-      this.database.setMetadata("index.embeddingDimensions", provider.modelInfo.dimensions.toString());
-    }
-    this.database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
+    database.setMetadata(this.getCallGraphResolutionMetadataKey(), CALL_GRAPH_RESOLUTION_VERSION);
     if (this.localModuleResolutionConfigHash !== null) {
-      this.database.setMetadata(
+      database.setMetadata(
         this.getLocalModuleResolutionConfigMetadataKey(),
         this.localModuleResolutionConfigHash,
       );
@@ -4475,20 +4486,20 @@ export class Indexer {
     if (provider !== null) {
       if (this.config.scope === "global") {
         if (completeProjectEmbeddingStrategyReset) {
-          this.database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+          database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
         }
-        this.database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
+        database.setMetadata(this.getLegacyMigrationMetadataKey(), "done");
         if (completeProjectEmbeddingStrategyReset) {
-          this.database.deleteMetadata(this.getProjectForceReembedMetadataKey());
+          database.deleteMetadata(this.getProjectForceReembedMetadataKey());
         }
-      } else {
-        this.database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
+      } else if (!projectStrategyPublished) {
+        database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
       }
     }
-    this.database.setMetadata("index.updatedAt", now);
+    database.setMetadata("index.updatedAt", now);
 
     if (!existingCreatedAt) {
-      this.database.setMetadata("index.createdAt", now);
+      database.setMetadata("index.createdAt", now);
     }
   }
 
@@ -5990,6 +6001,18 @@ export class Indexer {
       if (forceScopedReembed) {
         for (const chunkId of failedForcedChunkIds) currentChunkIds.delete(chunkId);
       }
+
+      const hybridProvider = isStructural
+        ? null
+        : requireLoadedCapability(configuredProviderInfo, "embedding provider configuration");
+      const publishProjectStrategy = hybridProvider !== null && this.config.scope === "project" && !forceScopedReembed;
+      if (hybridProvider !== null) {
+        // Catalog readers validate this record against the same committed SQLite state.
+        this.saveIndexCompatibilityMetadata(database, hybridProvider);
+      }
+      if (publishProjectStrategy) {
+        database.setMetadata("index.embeddingStrategyVersion", EMBEDDING_STRATEGY_VERSION);
+      }
       this.replaceBranchCatalog(
         store,
         invertedIndex,
@@ -6043,8 +6066,8 @@ export class Indexer {
       }
       saveBranchMigrationVersions(database, migrationSuffix);
       this.saveBranchCommit(database, indexedCommit);
-      if (isStructural) this.saveIndexMetadata(null);
-      else this.saveIndexMetadata(requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
+      if (hybridProvider === null) this.saveIndexMetadata(null);
+      else this.saveIndexCompletionMetadata(database, hybridProvider, publishProjectStrategy);
       this.indexCompatibility = { compatible: true };
 
       this.logger.recordIndexingEnd();

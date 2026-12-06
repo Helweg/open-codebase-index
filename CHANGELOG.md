@@ -23,6 +23,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Call paths**: Report only chains supported by resolved calls in the branch call graph. Unresolved call sites remain available as direct evidence.
 - **Evaluation CI**: Enforce retrieval budgets on ready structural indexes without embeddings, and report empty or unusable active branch catalogs before evaluation.
 - **Hybrid index model changes**: Allow ordinary indexing to adopt a different model from the same provider when the entire store is empty. If existing data in any project or branch blocks the change, retain it without running startup garbage collection.
+- **Hybrid index crash recovery**: Publish compatibility metadata with the branch catalog so committed project and shared global indexes reopen without rebuilding.
 
 ## [0.40.2] - 2026-11-25
 

@@ -168,19 +168,19 @@ describe("persisted index metadata", () => {
     expect(readBranchCatalog()).toEqual(before.catalog);
   });
 
-  it("keeps the committed symbol and only the metadata prefix when a post-commit model write fails", async () => {
+  it("rolls back metadata and branch catalog when a nonempty update's model write fails", async () => {
     await seedModelWriteFailure();
-    const before = readMetadata("hybrid");
-    writeSource("committedMetadataSymbol");
+    const before = { metadata: readMetadata("hybrid"), catalog: readBranchCatalog() };
+    writeSource("attemptedMetadataSymbol");
     const phases: string[] = [];
 
     await expect(index("hybrid", "project", ({ phase }) => { phases.push(phase); })).rejects.toThrow(ABORT_MESSAGE);
 
-    expect(embeddingInputs).toEqual([expect.stringContaining("committedMetadataSymbol")]);
+    expect(embeddingInputs).toEqual([expect.stringContaining("attemptedMetadataSymbol")]);
     expect(phases).toContain("storing");
     expect(phases).not.toContain("complete");
-    expect(readBranchCatalog().symbols.map(({ name }) => name)).toEqual(["committedMetadataSymbol"]);
-    expect(readMetadata("hybrid")).toEqual({ ...before, "index.version": "1", "index.embeddingProvider": "custom" });
+    expect(readBranchCatalog()).toEqual(before.catalog);
+    expect(readMetadata("hybrid")).toEqual(before.metadata);
   });
 
   function expectTimestamps(mode: Mode, created: string, updated: string): void {
