@@ -13,8 +13,9 @@ testing = []
 crate-type = ["cdylib"]
 
 [dependencies]
-napi = { version = "2.16", default-features = false, features = ["napi9", "async", "serde-json"] }
+napi = { version = "2.16", default-features = false, features = ["napi9", "async", "serde-json", "compat-mode"] }
 napi-derive = "2.16"
+libloading = "=0.8.9"
 
 tree-sitter = "0.26.8"
 tree-sitter-typescript = "0.23"

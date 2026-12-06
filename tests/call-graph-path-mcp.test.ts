@@ -1019,6 +1019,50 @@ it.each([
   }
 });
 
+it("rejects foreign replay receivers without changing a live session", () => {
+  const Replay = native.IndexedFunctionReplay;
+  const replay = new Replay();
+  replay.queue("empty.ts", [], []);
+  expect(() => Replay()).toThrow();
+  const foreign = Object.create(Replay.prototype);
+  for (const [method, args] of [
+    ["queue", ["empty.ts", [], []]],
+    ["finish", [() => undefined]],
+    ["pendingBytes", []],
+    ["pendingHighWater", []],
+    ["discard", []],
+  ] as const) {
+    expect(() => Reflect.apply(Replay.prototype[method], foreign, args)).toThrow();
+  }
+  expect(replay.finish(() => undefined)).toEqual([
+    { keys: [], distinctExpressions: [], replayBudgetExhausted: false },
+  ]);
+});
+
+it("keeps the replay busy during effectful queue conversion and preserves conversion errors", () => {
+  const replay = new native.IndexedFunctionReplay();
+  replay.queue("already-queued.ts", [], []);
+  const failure = new Error("snapshot accessor failed");
+  let observed: unknown;
+  try {
+    replay.queue("bad.ts", [], [{
+      get rows() {
+        expect(() => replay.discard()).toThrow(/busy/i);
+        throw failure;
+      },
+      witnesses: [],
+    }]);
+  } catch (error) {
+    observed = error;
+  }
+  expect(observed).toBe(failure);
+  expect(replay.finish(() => undefined)).toEqual([]);
+  replay.queue("reused.ts", [], []);
+  expect(replay.finish(() => undefined)).toEqual([
+    { keys: [], distinctExpressions: [], replayBudgetExhausted: false },
+  ]);
+});
+
 it("bounds a large paused replay batch and reloads denied proofs after later first passes", () => {
   const { early, later } = replaySchedulingFixtures(12);
   const inputs = [...early, later].map(({ file, source: fixtureSource }, index) => {
@@ -1061,6 +1105,13 @@ it("bounds a large paused replay batch and reloads denied proofs after later fir
   const proofs = replay.finish((file: number, snapshot: number) => {
     expect(snapshot).toBe(0);
     const { filePath, chunks, snapshot: indexedSnapshot } = inputs[file];
+    expect(() => replay.pendingBytes()).toThrow(/busy/i);
+    expect(() => replay.finish(() => undefined)).toThrow(/busy/i);
+    const independent = new native.IndexedFunctionReplay();
+    independent.queue("independent.ts", [], []);
+    expect(independent.finish(() => undefined)).toEqual([
+      { keys: [], distinctExpressions: [], replayBudgetExhausted: false },
+    ]);
     reloaded.push(filePath);
     return { filePath, chunks, snapshot: indexedSnapshot };
   });
@@ -1079,8 +1130,22 @@ it("bounds a large paused replay batch and reloads denied proofs after later fir
     abandoned.queue(filePath, padded, [snapshot]);
   }
   expect(abandoned.pendingBytes()).toBeGreaterThan(0);
-  expect(() => abandoned.finish(() => { throw new Error("reload failed"); })).toThrow("reload failed");
+  const abandonedHighWater = abandoned.pendingHighWater();
+  const failure = { message: "reload failed" };
+  let observed: unknown;
+  try {
+    abandoned.finish(() => { throw failure; });
+  } catch (error) {
+    observed = error;
+  }
+  expect(observed).toBe(failure);
   expect(abandoned.pendingBytes()).toBe(0);
+  expect(abandoned.pendingHighWater()).toBe(abandonedHighWater);
+  expect(abandoned.finish(() => undefined)).toEqual([]);
+  abandoned.queue(inputs[0].filePath, inputs[0].padded, [inputs[0].snapshot]);
+  expect(abandoned.finish(() => undefined)).toEqual([
+    { keys: [], distinctExpressions: [], replayBudgetExhausted: false },
+  ]);
   const { filePath, padded, snapshot } = inputs[1];
   abandoned.queue(filePath, padded, [snapshot]);
   expect(abandoned.pendingBytes()).toBeGreaterThan(0);
