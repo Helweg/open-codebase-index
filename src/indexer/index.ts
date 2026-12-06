@@ -6527,7 +6527,7 @@ export class Indexer {
         ? [symbolLane, deterministicIdentifierLane, identifierLane, rescued]
         : [deterministicIdentifierLane, identifierLane, symbolLane, rescued];
       const suppressed = await functionWrappers.excludeIdentifierDuplicates(
-        identifierHints, rerankedCombined, identifierLanes, passesFinalFilters,
+        identifierHints, rerankedCombined, identifierLanes, passesFinalFilters, true,
       );
       if (suppressed) {
         const keepBaseline = ({ id }: RankedCandidate): boolean => !suppressed.has(id);
