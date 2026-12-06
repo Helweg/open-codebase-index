@@ -1,0 +1,111 @@
+name: '#576 packed native portability (artifact only)'
+
+on:
+  push:
+    branches: [ocbi-576-portability-e2704]
+
+permissions:
+  contents: read
+
+jobs:
+  portability:
+    if: github.repository_id == '1133611462' && github.ref == 'refs/heads/ocbi-576-portability-e2704'
+    name: ${{ matrix.target }} (${{ matrix.required && 'required' || 'best effort' }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    continue-on-error: ${{ !matrix.required }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: windows-2025
+            target: win32-x64
+            rust: x86_64-pc-windows-msvc
+            required: true
+          - runner: macos-15-intel
+            target: darwin-x64
+            rust: x86_64-apple-darwin
+            required: true
+          - runner: ubuntu-24.04-arm
+            target: linux-arm64
+            rust: aarch64-unknown-linux-gnu
+            required: true
+          - runner: windows-11-arm
+            target: win32-arm64
+            rust: aarch64-pc-windows-msvc
+            required: false
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: 0ae5b06d339345d112c81378b209e08bd376ca97
+      PROOF_TARGET: ${{ matrix.target }}
+      RUST_TARGET: ${{ matrix.rust }}
+      RUSTUP_TOOLCHAIN: stable-${{ matrix.rust }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          path: verification
+          sparse-checkout: .github/ocbi-576
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: 0ae5b06d339345d112c81378b209e08bd376ca97
+          path: candidate
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020
+        with:
+          node-version: '24.22.3'
+          package-manager-cache: false
+      - name: Pin harness and source before executing
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
+          test "$(git -C verification rev-parse HEAD)" = "$GITHUB_SHA"
+          test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
+          test -z "$(git -C candidate status --porcelain)"
+          mkdir receipts
+          printf '%s  %s\n' \
+            '17e909c85c05d12be347f19c7c3b46d6c467a708a0e6832da6ceba223ce7c85c' verification/.github/ocbi-576/observe.cjs \
+            'd39b6198009244d281a52693a907964096e5a5de1a8f82f0b0bc117022134a62' verification/.github/ocbi-576/portability.mjs > receipts/harness.sha256
+          "${digest[@]}" -c receipts/harness.sha256
+          node --check verification/.github/ocbi-576/observe.cjs
+          node --check verification/.github/ocbi-576/portability.mjs
+          "${digest[@]}" candidate/{package.json,package-lock.json,native/Cargo.toml,native/Cargo.lock} > receipts/source.sha256
+          printf 'repository=%s\nverification=%s\ncandidate=%s\nrunner=%s/%s\ntarget=%s\n' \
+            "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$CANDIDATE" "$RUNNER_OS" "$RUNNER_ARCH" "$RUST_TARGET" > receipts/build.txt
+          node -e 'if (process.platform + "-" + process.arch !== process.env.PROOF_TARGET) process.exit(1)'
+          case "$PROOF_TARGET/$RUNNER_ARCH" in *-x64/X64|*-arm64/ARM64) ;; *) exit 1 ;; esac
+      - name: Build exact candidate without lifecycle hooks
+        working-directory: candidate
+        run: |
+          set -euo pipefail
+          if command -v sha256sum >/dev/null; then digest=(sha256sum); else digest=(shasum -a 256); fi
+          rustup toolchain install "$RUSTUP_TOOLCHAIN" --profile minimal
+          {
+            node --version
+            npm --version
+            rustc -vV
+            cargo -V
+            cargo tree --locked --manifest-path native/Cargo.toml --target "$RUST_TARGET" -e features -i napi
+          } 2>&1 | tee -a ../receipts/build.txt
+          npm ci --ignore-scripts
+          (cd native; node ../node_modules/@napi-rs/cli/cli.mjs build --release --platform --target "$RUST_TARGET" -- --locked) 2>&1 | tee -a ../receipts/build.txt
+          npm run build:ts 2>&1 | tee -a ../receipts/build.txt
+          (cd ..; "${digest[@]}" -c receipts/source.sha256)
+          "${digest[@]}" native/*.node | tee -a ../receipts/build.txt
+      - name: Install both packed identities and run benign functionality on Node 22.22.0
+        working-directory: candidate
+        run: node ../verification/.github/ocbi-576/portability.mjs ../receipts/consumer source "$PROOF_TARGET" "$RUST_TARGET"
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
+        if: always()
+        with:
+          name: ocbi-576-portability-${{ matrix.target }}
+          path: |
+            receipts/build.txt
+            receipts/*.sha256
+            receipts/consumer/*.json
+            receipts/consumer/*.jsonl
+          if-no-files-found: error
+          retention-days: 7
