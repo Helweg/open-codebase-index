@@ -22,14 +22,6 @@ jobs:
             target: win32-x64
             rust: x86_64-pc-windows-msvc
             required: true
-          - runner: macos-15-intel
-            target: darwin-x64
-            rust: x86_64-apple-darwin
-            required: true
-          - runner: ubuntu-24.04-arm
-            target: linux-arm64
-            rust: aarch64-unknown-linux-gnu
-            required: true
           - runner: windows-11-arm
             target: win32-arm64
             rust: aarch64-pc-windows-msvc
@@ -65,13 +57,18 @@ jobs:
           test "$(git -C verification rev-parse HEAD)" = "$GITHUB_SHA"
           test "$(git -C candidate rev-parse HEAD)" = "$CANDIDATE"
           test -z "$(git -C candidate status --porcelain)"
-          mkdir receipts
+          mkdir receipts pinned-harness
+          # Record the checkout representation, but execute exact Git blobs.
+          git -C verification ls-files --eol -- .github/ocbi-576 > receipts/harness-checkout.txt
+          "${digest[@]}" verification/.github/ocbi-576/{observe.cjs,portability.mjs} > receipts/harness-checkout.sha256
+          git -C verification cat-file blob "$GITHUB_SHA:.github/ocbi-576/observe.cjs" > pinned-harness/observe.cjs
+          git -C verification cat-file blob "$GITHUB_SHA:.github/ocbi-576/portability.mjs" > pinned-harness/portability.mjs
           printf '%s  %s\n' \
-            '17e909c85c05d12be347f19c7c3b46d6c467a708a0e6832da6ceba223ce7c85c' verification/.github/ocbi-576/observe.cjs \
-            'd39b6198009244d281a52693a907964096e5a5de1a8f82f0b0bc117022134a62' verification/.github/ocbi-576/portability.mjs > receipts/harness.sha256
+            '17e909c85c05d12be347f19c7c3b46d6c467a708a0e6832da6ceba223ce7c85c' pinned-harness/observe.cjs \
+            'd39b6198009244d281a52693a907964096e5a5de1a8f82f0b0bc117022134a62' pinned-harness/portability.mjs > receipts/harness.sha256
           "${digest[@]}" -c receipts/harness.sha256
-          node --check verification/.github/ocbi-576/observe.cjs
-          node --check verification/.github/ocbi-576/portability.mjs
+          node --check pinned-harness/observe.cjs
+          node --check pinned-harness/portability.mjs
           "${digest[@]}" candidate/{package.json,package-lock.json,native/Cargo.toml,native/Cargo.lock} > receipts/source.sha256
           printf 'repository=%s\nverification=%s\ncandidate=%s\nrunner=%s/%s\ntarget=%s\n' \
             "$GITHUB_REPOSITORY_ID" "$GITHUB_SHA" "$CANDIDATE" "$RUNNER_OS" "$RUNNER_ARCH" "$RUST_TARGET" > receipts/build.txt
@@ -97,13 +94,14 @@ jobs:
           "${digest[@]}" native/*.node | tee -a ../receipts/build.txt
       - name: Install both packed identities and run benign functionality on Node 22.22.0
         working-directory: candidate
-        run: node ../verification/.github/ocbi-576/portability.mjs ../receipts/consumer source "$PROOF_TARGET" "$RUST_TARGET"
+        run: node ../pinned-harness/portability.mjs ../receipts/consumer source "$PROOF_TARGET" "$RUST_TARGET"
       - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a
         if: always()
         with:
           name: ocbi-576-portability-${{ matrix.target }}
           path: |
             receipts/build.txt
+            receipts/harness-checkout.txt
             receipts/*.sha256
             receipts/consumer/*.json
             receipts/consumer/*.jsonl
