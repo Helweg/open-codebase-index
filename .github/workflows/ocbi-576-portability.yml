@@ -64,7 +64,7 @@ jobs:
           git -C verification cat-file blob "$GITHUB_SHA:.github/ocbi-576/observe.cjs" > pinned-harness/observe.cjs
           git -C verification cat-file blob "$GITHUB_SHA:.github/ocbi-576/portability.mjs" > pinned-harness/portability.mjs
           printf '%s  %s\n' \
-            '17e909c85c05d12be347f19c7c3b46d6c467a708a0e6832da6ceba223ce7c85c' pinned-harness/observe.cjs \
+            '46bedeca1f5dc302d37b114aa7475fe514a99db231692065a0cc3327a663dd52' pinned-harness/observe.cjs \
             'd39b6198009244d281a52693a907964096e5a5de1a8f82f0b0bc117022134a62' pinned-harness/portability.mjs > receipts/harness.sha256
           "${digest[@]}" -c receipts/harness.sha256
           node --check pinned-harness/observe.cjs

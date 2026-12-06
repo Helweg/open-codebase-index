@@ -16,13 +16,16 @@ const trace = (record) => appendFileSync(process.env.PROOF_TRACE, `${JSON.string
 const entry = process.argv[1] && realpathSync(process.argv[1]);
 trace({ event: 'node', entry, entrySha: entry && hash(entry), argv: process.argv.slice(2) });
 
+// The Windows CommonJS loader passes a verbatim path. Use the OS resolver, not the JS path walker.
+const resolveAddon = process.platform === 'win32' ? realpathSync.native : realpathSync;
 const dlopen = process.dlopen;
 process.dlopen = function (module, filename, ...args) {
-  const addon = realpathSync(filename);
-  assert.equal(addon, process.env.PROOF_ADDON);
-  const addonSha = hash(addon);
+  const addon = process.env.PROOF_ADDON;
+  const canonicalAddon = resolveAddon(filename);
+  assert.equal(canonicalAddon, resolveAddon(addon));
+  const addonSha = hash(filename);
   assert.equal(addonSha, process.env.PROOF_ADDON_SHA);
   const result = dlopen.call(this, module, filename, ...args);
-  trace({ event: 'loaded', addon, addonSha });
+  trace({ event: 'loaded', addon, canonicalAddon, loaderFilename: filename, addonSha });
   return result;
 };
