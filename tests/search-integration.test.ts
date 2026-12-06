@@ -538,6 +538,87 @@ export function rerankResults(query: string) { return rankHybridResults(query); 
     if (mode === "exact lookup") expect(await similar(3, "function")).toEqual(await similar(2));
   });
 
+  it("defers a same-range symbol-only partner until DB fallback has a spare slot", async () => {
+    const target = "app/indexer/collision.ts";
+    const other = "app/indexer/collision.ts.other.ts";
+    const query = `implementation of sharedLookup and unrelatedLookup in ${target}`;
+    // Both definitions are in the middle of capped files, outside retained chunks.
+    const cappedSource = (definition: string, salt: number) => Array.from({ length: 30 }, (_, index) =>
+      index === 15 ? definition
+        : `export function filler${salt}_${index}() {\n  const value = ${index};\n  return value;\n}`,
+    ).join("\n\n") + "\n";
+    const writeTarget = (definition: string) =>
+      fs.writeFileSync(path.join(tempDir, target), cappedSource(definition, 0));
+    fs.writeFileSync(path.join(tempDir, other), cappedSource(
+      'function unrelatedLookup() { return "independent evidence"; }', 2,
+    ));
+    const config = parseConfig({
+      include: [target, other],
+      indexing: {
+        mode: "structural", watchFiles: false, autoIndex: false, requireProjectMarker: false,
+        maxChunksPerFile: 2, fallbackToTextOnMaxChunks: true,
+      },
+      search: { fusionStrategy: "rrf", rerankTopN: 1, minScore: 0.97, includeContext: false },
+    });
+    const indexer = new Indexer(tempDir, config, "opencode");
+    _indexers.push(indexer);
+    const search = (limit: number, chunkType: string | null = "function", trace?: (trace: SearchTrace) => void) =>
+      indexer.search(query, limit, {
+        filterByBranch: false, metadataOnly: true, chunkType: chunkType ?? undefined, trace,
+      });
+    const withExpression = (name: string) =>
+      `export function sharedLookup() { const run = function ${name}() { return "private binding body"; }; return run(); }`;
+
+    writeTarget(withExpression("independent"));
+    await indexer.index();
+    const baseline = await search(2);
+    expect(baseline.map(({ name, chunkType }) => [name, chunkType])).toEqual([
+      ["sharedLookup", "function_declaration"], ["unrelatedLookup", "function_declaration"],
+    ]);
+
+    writeTarget(withExpression("sharedLookup"));
+    await indexer.index();
+    const traces: SearchTrace[] = [];
+    const unfiltered = await search(3, null, (trace) => traces.push(trace));
+    expect(traces[0]?.tieredCandidates).toEqual([]);
+    expect(unfiltered.map(({ name, chunkType }) => [name, chunkType])).toEqual([
+      ["sharedLookup", "function_declaration"], ["sharedLookup", "function"],
+      ["unrelatedLookup", "function_declaration"],
+    ]);
+    const db = new Database(path.join((await indexer.getStatus()).indexPath, "codebase.db"));
+    try {
+      const rows = db.getSymbolsByName("sharedLookup");
+      expect(rows).toHaveLength(2);
+      expect(new Set(rows.map(({ filePath, startLine, endLine }) => `${filePath}:${startLine}:${endLine}`)).size).toBe(1);
+      expect(traces[0]?.finalCandidates.slice(0, 2).map(({ id }) => id).sort()).toEqual(rows.map(({ id }) => id).sort());
+      expect(db.getChunksByName("sharedLookup")).toEqual([]);
+    } finally {
+      db.close();
+    }
+    expect(await search(2, null)).toEqual(unfiltered.slice(0, 2));
+    expect.soft(await search(2)).toEqual(baseline);
+    expect.soft(await search(2.5)).toEqual(baseline);
+    expect.soft(await search(3)).toEqual([...baseline, unfiltered[1]]);
+
+    fs.appendFileSync(path.join(tempDir, target), "// Edited after indexing; symbol IDs cannot authenticate this input.\n");
+    expect(await search(2)).toEqual(unfiltered.slice(0, 2));
+
+    writeTarget('export default (function sharedLookup() { return "private binding body"; });');
+    await indexer.index();
+    const alias = await search(3);
+    expect(alias).toEqual(await search(3, null));
+    expect(alias.map(({ name, chunkType }) => [name, chunkType])).toEqual([
+      ["sharedLookup", "function"], ["unrelatedLookup", "function_declaration"],
+    ]);
+
+    writeTarget('function sharedLookup() { return 1; } const run = function sharedLookup() { return 2; };');
+    await indexer.index();
+    const independent = await search(3, null);
+    expect(independent.filter(({ name }) => name === "sharedLookup").map(({ chunkType }) => chunkType).sort())
+      .toEqual(["function", "function_declaration"]);
+    expect(await search(3)).toEqual(independent);
+  });
+
   it.each(["diversity", "conceptual RRF", "external reranker"] as const)(
     "keeps baseline %s with an authenticated collision",
     async (mode) => {

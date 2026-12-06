@@ -5,7 +5,8 @@ import type { Logger } from "../utils/logger.js";
 import { constants } from "node:fs";
 import { open } from "node:fs/promises";
 import { native } from "../native/binding.js";
-import { indexedSymbolIdPrefix } from "./indexed-symbol-id.js";
+import { hashContent } from "../native/parsing.js";
+import { indexedSymbolId, indexedSymbolIdPrefix } from "./indexed-symbol-id.js";
 
 // A merged chunk keeps its leading kind. Only the Python and JS/TS kinds
 // that can retain a wrapper's fragments need provisional source verification.
@@ -128,6 +129,7 @@ export class FunctionWrapperFilter {
   private readonly keysByFile = new Map<string, ReadonlySet<string>>();
   private readonly distinctByFile = new Map<string, ReadonlySet<string>>();
   private readonly symbolsByFile = new Map<string, Map<string, SymbolData[]>>();
+  private symbolSourceHashes?: Map<string, string | undefined>;
   private distinctPartners?: Array<{ winner: RankedCandidate; duplicate: RankedCandidate }>;
   private readonly replay = new native.IndexedFunctionReplay();
 
@@ -238,11 +240,41 @@ export class FunctionWrapperFilter {
     }
   };
 
+  private async isDistinctSymbolPair(first: RankedCandidate, second: RankedCandidate): Promise<boolean> {
+    const firstKind: string = first.metadata.chunkType;
+    const declaration = firstKind === "function_declaration" ? first : second;
+    const expression = declaration === first ? second : first;
+    const declarationKind: string = declaration.metadata.chunkType;
+    if (declarationKind !== "function_declaration" || expression.metadata.chunkType !== "function"
+      || declaration.metadata.language !== expression.metadata.language) return false;
+
+    const { filePath, name } = declaration.metadata;
+    if (!name) return false;
+    const rows = this.database.getSymbolsByName(name);
+    const outer = rows.find(({ id }) => id === declaration.id);
+    const inner = rows.find(({ id }) => id === expression.id);
+    // Both rows share the file and line range. Strict column containment
+    // excludes siblings and the coincident bounds of an expression alias.
+    if (!outer || !inner || outer.startCol >= inner.startCol || outer.endCol <= inner.endCol) return false;
+
+    // Branch membership alone does not bind both symbol rows to the same
+    // parser input: index checkpoints can expose old and staged IDs together.
+    const hashes = this.symbolSourceHashes ??= new Map();
+    if (!hashes.has(filePath)) {
+      const { source } = await loadSource(this.resolveSourcePath(filePath));
+      hashes.set(filePath, source === undefined ? undefined : hashContent(source));
+    }
+    const hash = hashes.get(filePath);
+    return hash !== undefined && indexedSymbolId(filePath, outer, hash) === outer.id
+      && indexedSymbolId(filePath, inner, hash) === inner.id;
+  }
+
   async excludeIdentifierDuplicates(
     identifiers: readonly string[],
     baseline: readonly RankedCandidate[],
     lanes: readonly RankedCandidate[][],
     isEligible: (candidate: RankedCandidate) => boolean,
+    reconcileSymbolOnly = false,
   ): Promise<ReadonlySet<string> | undefined> {
     // Identifier lanes can look up a chunk by name after the hybrid reranker
     // suppressed it. Reconcile only the same-range export/expression collision
@@ -253,8 +285,10 @@ export class FunctionWrapperFilter {
         const { id, metadata } = candidate;
         const { filePath, name, startLine, endLine } = metadata;
         const kind: string = metadata.chunkType;
-        if ((kind !== "export_statement" && kind !== "function") || !name
-          || !identifiers.includes(name.toLowerCase())) continue;
+        const symbolDeclaration = reconcileSymbolOnly && kind === "function_declaration"
+          && id === metadata.hash && isJavaScriptFamily(metadata.language);
+        if ((kind !== "function" && kind !== "export_statement" && !symbolDeclaration)
+          || !name || !identifiers.includes(name.toLowerCase())) continue;
         const key = `${filePath}\0${startLine}:${endLine}:${name}`;
         let group = groups.get(key);
         if (!group) groups.set(key, group = new Map());
@@ -264,20 +298,29 @@ export class FunctionWrapperFilter {
 
     const collisions: RankedCandidate[][] = [];
     const exports: RankedCandidate[] = [];
+    let suppressed: Set<string> | undefined;
     for (const group of groups.values()) {
       if (group.size < 2) continue;
       const candidates = [...group.values()].filter(isEligible);
+      if (reconcileSymbolOnly && candidates.length === 2
+        && candidates.every(({ id, metadata }) => id === metadata.hash && isJavaScriptFamily(metadata.language))
+        && await this.isDistinctSymbolPair(candidates[0], candidates[1])) {
+        const [winner, duplicate] = candidates;
+        (suppressed ??= new Set()).add(duplicate.id);
+        (this.distinctPartners ??= []).push({ winner, duplicate });
+        continue;
+      }
       if (!candidates.some(({ metadata }) => metadata.chunkType === "function")) continue;
       const wrappers = candidates.filter(({ metadata }) => (metadata.chunkType as string) === "export_statement");
       if (wrappers.length === 0) continue;
       collisions.push(candidates);
       exports.push(...wrappers);
     }
-    if (exports.length === 0) return undefined;
+    if (exports.length === 0) return suppressed;
     const eligibleExports = new Set((await this.filter(exports)).map(({ id }) => id));
-    if (eligibleExports.size === 0) return undefined;
+    if (eligibleExports.size === 0) return suppressed;
     const baselineIds = new Set(baseline.map(({ id }) => id));
-    const suppressed = new Set<string>();
+    suppressed ??= new Set();
     for (const candidates of collisions) {
       if (!candidates.some(({ id }) => eligibleExports.has(id))) continue;
       const eligible = candidates.filter(({ id, metadata }) => metadata.chunkType === "function" || eligibleExports.has(id));

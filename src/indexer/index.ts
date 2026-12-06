@@ -6593,7 +6593,7 @@ export class Indexer {
       if (functionWrappers) {
         // This fresh DB lane has not gone through hybrid duplicate handling.
         const suppressed = sourceIntent || explicitIdentifierLookup
-          ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters)
+          ? await functionWrappers.excludeIdentifierDuplicates(identifierHints, [], [candidates], passesFinalFilters, true)
           : undefined;
         const baseline = suppressed ? candidates.filter(({ id }) => !suppressed.has(id)) : candidates;
         identifierFallback = (await functionWrappers.filter(baseline)).slice(0, maxResults);
