@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in Linux x64 isolated service and MCP stdio relay for catalog status, incremental indexing, and scoped search across Linux UIDs. Standalone commands keep their existing behavior.
+- Route `ocbi` and `cbi` catalog status, ordinary indexing, and scoped search to an explicitly selected Linux x64 isolated service without loading local configuration or falling back to a local index.
+- Opt-in native Pi and omp tools for the same three isolated operations, with fixed project binding and no local indexing or watching. An omp MCP-only launch can leave the native extension installed without enabling its tools or hooks.
+- Isolated status keeps `indexed` and `branchReadiness`; an unreadable catalog or an unavailable search embedding provider returns an error. Incomplete incremental indexing is reported with counts on all three routed surfaces.
+
 ### Fixed
 
 - **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. Preserve normal ranking; add a named TypeScript expression alongside its enclosing export only when indexed syntax proves they are distinct despite sharing a name and range and the result limit leaves a whole slot. Recover split export continuations whose opening window was dropped when the original parser input can be authenticated. Missing, stale, or oversized live source can still be recovered from hash-verified retained evidence, subject to the replay budget; ambiguous openings require exact parser input. Function-filtered live source and snippets are read only from regular files, up to 8 MiB.

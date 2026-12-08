@@ -23,6 +23,33 @@ describe("ocbi CLI (with cbi compatibility alias)", () => {
   });
 
   it.each([
+    ["status", "--isolated-socket=/run/ocbi/index.sock", /requires both/],
+    ["status", "--isolated-project=/repo", /requires both/],
+    ["status", "--check-freshness", /Unsupported isolated status argument: --check-freshness/],
+    ["status", "--project=/other", /Unsupported isolated status argument: --project/],
+    ["status", "--config=/local.json", /Unsupported isolated status argument: --config/],
+    ["status", "--host=codex", /Unsupported isolated status argument: --host/],
+    ["index", "--force", /Unsupported isolated index argument: --force/],
+    ["index", "--dry-run", /Unsupported isolated index argument: --dry-run/],
+    ["search", "--limit=13", /--limit must be an integer from 1 to 12/],
+    ["search", "--json", /Unsupported isolated search argument: --json/],
+    ["history", "status", /Isolated mode supports only/],
+    ["workspace", "status", /Isolated mode supports only/],
+  ] as const)("fails closed for %s %s with isolated routing", async (command, arg, error) => {
+    const binding = arg.startsWith("--isolated-")
+      ? []
+      : ["--isolated-project=/repo", "--isolated-socket=/run/ocbi/index.sock"];
+    const stdout: string[] = [];
+    const stderr: string[] = [];
+    expect(await runCbiCli(["node", "ocbi", command, arg, ...binding], "/repo", {
+      printStdout: (text) => stdout.push(text),
+      printStderr: (text) => stderr.push(text),
+    })).toBe(1);
+    expect(stdout).toEqual([]);
+    expect(stderr.join("\n")).toMatch(error);
+  });
+
+  it.each([
     ["search", "signalGate", "--check-freshness"],
     ["search", "signalGate", "--json"],
     ["definition", "signalGate", "--check-freshness"],

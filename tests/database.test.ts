@@ -393,6 +393,26 @@ describe("Database", () => {
       language: "typescript",
     };
 
+    it("detects only committed branch chunk memberships in a read-only connection", () => {
+      const reader = Database.openReadOnly(path.join(tempDir, "test.db"));
+      try {
+        expect(reader.hasBranchChunks()).toBe(false);
+        db.upsertChunk(testChunk);
+        expect(reader.hasBranchChunks()).toBe(false);
+
+        db.beginWriteTransaction();
+        db.addChunksToBranch("other-branch", [testChunk.chunkId]);
+        expect(reader.hasBranchChunks()).toBe(false);
+        db.commitWriteTransaction();
+
+        expect(reader.hasBranchChunks()).toBe(true);
+        db.clearBranch("other-branch");
+        expect(reader.hasBranchChunks()).toBe(false);
+      } finally {
+        reader.close();
+      }
+    });
+
     it("should add chunks to branch", () => {
       db.upsertChunk(testChunk);
       db.addChunksToBranch("main", ["chunk_abc123"]);

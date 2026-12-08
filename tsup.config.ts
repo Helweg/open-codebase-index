@@ -1,7 +1,7 @@
 import { defineConfig } from "tsup";
 
 export default defineConfig({
-  entry: ["src/index.ts", "src/cli.ts", "src/mcp-worker.ts", "src/history-worker.ts", "src/history-cli-worker.ts", "src/cbi.ts", "src/pi-extension.ts", "src/omp-extension.ts"],
+  entry: ["src/index.ts", "src/cli.ts", "src/mcp-worker.ts", "src/history-worker.ts", "src/history-cli-worker.ts", "src/cbi.ts", "src/pi-extension.ts", "src/omp-extension.ts", "src/isolated-service.ts", "src/isolated-relay.ts"],
   format: ["esm", "cjs"],
   dts: false,
   sourcemap: true,
