@@ -1317,9 +1317,11 @@ pub fn has_chunks_or_symbols(conn: &Connection) -> DbResult<bool> {
 }
 
 pub fn has_branch_chunks(conn: &Connection) -> DbResult<bool> {
-    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM branch_chunks)", [], |row| {
-        row.get(0)
-    })?)
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM branch_chunks)", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 pub fn get_chunk_count(conn: &Connection) -> DbResult<u64> {
