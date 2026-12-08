@@ -7,12 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in Linux x64 isolated service and MCP stdio relay for catalog status, incremental indexing, and scoped search across Linux UIDs. Standalone commands keep their existing behavior.
+- Route `ocbi` and `cbi` catalog status, ordinary indexing, and scoped search to an explicitly selected Linux x64 isolated service without loading local configuration or falling back to a local index.
+- Opt-in native Pi and omp tools for the same three isolated operations, with fixed project binding and no local indexing or watching. An omp MCP-only launch can leave the native extension installed without enabling its tools or hooks.
+- Isolated status keeps `indexed` and `branchReadiness`; an unreadable catalog or an unavailable search embedding provider returns an error. Incomplete incremental indexing is reported with counts on all three routed surfaces.
+
 ### Fixed
 
 - **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. Preserve normal ranking; add a named TypeScript expression alongside its enclosing export only when indexed syntax proves they are distinct despite sharing a name and range and the result limit leaves a whole slot. Recover split export continuations whose opening window was dropped when the original parser input can be authenticated. Missing, stale, or oversized live source can still be recovered from hash-verified retained evidence, subject to the replay budget; ambiguous openings require exact parser input. Function-filtered live source and snippets are read only from regular files, up to 8 MiB.
 - **Function search ranking**: Keep duplicate export/expression representations from replacing unrelated hits in identifier lookups, source-intent symbol fallback, and source-intent search with deterministic reranking disabled. Both tiered lookup and fallback defer a same-range symbol-only partner until a whole slot is available when both symbols match the exact parser input.
 - **Deleted-source function recovery**: Spend similarity replay only on candidates that meet the final score cutoff and search scope. Give eligible indexed snapshots a bounded first pass before resuming more expensive proofs, with separate bounds for pending memory and replay work. Within each snapshot, try legacy forward/reverse combinations before additional distinct orders of retained same-line statements.
 - **Native function replay**: Validate replay receivers before accessing native state and reject nested calls on the same replay instance without disturbing its in-flight work.
+- **Linux isolated service**: Check native peer socket identities, retain descriptor ownership across failed Node-API initialization, and avoid leaking native property metadata on each accepted connection. Listener paths must be primitive strings.
 - **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.0 and `minimatch` 11.0.8.
 - **PDF indexing**: Retry unchanged PDFs on the next indexing run after a temporary parser failure.
 - **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.

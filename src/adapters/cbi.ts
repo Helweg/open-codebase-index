@@ -1,6 +1,7 @@
 import { realpathSync } from "node:fs";
 import * as path from "node:path";
 import { fileURLToPath } from "node:url";
+import { z } from "zod";
 
 import type { HostMode } from "../config/host.js";
 import type { executeIndexStatus } from "../tools/execute-common.js";
@@ -9,6 +10,8 @@ import { parseHostMode } from "../config/host.js";
 import { loadConfigFile } from "../config/merger.js";
 import { parseConfig } from "../config/schema.js";
 import { resolveDefaultProjectRoot } from "../git/index.js";
+import { IsolatedClient } from "../isolated/client.js";
+import { formatIndexResult, indexResultSchema, statusResultSchema } from "../isolated/protocol.js";
 import type { WorkspaceStatusResult } from "../tools/workspace-status.js";
 import type { handleIndexCommand } from "./mcp/cli.js";
 import { redactSensitiveText } from "../utils/redact.js";
@@ -62,6 +65,10 @@ Commands:
   workspace status --repo NAME=PATH [--repo NAME=PATH ...] [--host <mode>] [--json]
                                   Show bounded multi-repository readiness
   history <sync|search|status|clear> Local-only opt-in GitHub issue/PR evidence
+
+Isolated Linux x64 (status, index, search only):
+  --isolated-socket <absolute path> --isolated-project <absolute path>
+  Run from the exact approved project root. Only status supports --json.
 
 Global options:
   --project <path>  Project root, default: containing Git checkout or current directory
@@ -187,10 +194,107 @@ function requirePositionals(args: CbiCommandArgs, command: string, count: number
   return args.positionals;
 }
 
+function isIsolatedSelector(arg: string): boolean {
+  const flag = arg.split("=", 1)[0];
+  return flag === "--isolated-socket" || flag === "--isolated-project";
+}
+
+async function runIsolatedCommand(command: string | undefined, args: string[], stdout: TextSink): Promise<void> {
+  if (command !== "status" && command !== "index" && command !== "search") {
+    throw new Error("Isolated mode supports only status, index, and search.");
+  }
+
+  let socket: string | undefined;
+  let project: string | undefined;
+  let query: string | undefined;
+  let limit = 5;
+  let json = false;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const flag = arg.split("=", 1)[0];
+    if (flag === "--isolated-socket" || flag === "--isolated-project") {
+      if ((flag === "--isolated-socket" ? socket : project) !== undefined) {
+        throw new Error(`${flag} must be specified only once.`);
+      }
+      const { value, consumed } = optionValue(args, index, flag.slice(2));
+      if (flag === "--isolated-socket") socket = value;
+      else project = value;
+      index += consumed;
+    } else if (command === "status" && arg === "--json") {
+      json = true;
+    } else if (command === "search" && flag === "--limit") {
+      const parsed = optionValue(args, index, "limit");
+      limit = Number(parsed.value);
+      if (!Number.isInteger(limit) || limit < 1 || limit > 12) throw new Error("--limit must be an integer from 1 to 12 in isolated mode.");
+      index += parsed.consumed;
+    } else if (command === "search" && !arg.startsWith("-") && query === undefined) {
+      query = arg;
+    } else {
+      throw new Error(`Unsupported isolated ${command} argument: ${arg}`);
+    }
+  }
+
+  if (!socket || !project) throw new Error("Isolated mode requires both --isolated-socket and --isolated-project.");
+  if (command === "search" && (!query || query.length > 2048)) {
+    throw new Error("Isolated search requires one non-empty query of at most 2048 characters.");
+  }
+
+  const client = new IsolatedClient(socket, project);
+  const signal = new AbortController().signal;
+  const count = z.number().int().nonnegative();
+  switch (command) {
+    case "status": {
+      const result = await client.call("index_status", {}, signal);
+      const status = statusResultSchema.safeParse(result);
+      if (!status.success) throw new Error("Isolated service returned an invalid status response.");
+      const { state, indexedChunks, branch } = status.data;
+      stdout(json ? JSON.stringify(status.data, null, 2) : [
+        "Source freshness: not checked",
+        `Current branch: ${branch}`,
+        `Active branch catalog state: ${state}`,
+        `Active branch catalog chunks: ${indexedChunks.toLocaleString()}`,
+      ].join("\n"));
+      return;
+    }
+    case "index": {
+      const result = await client.call("index_codebase", {}, signal);
+      const stats = indexResultSchema.safeParse(result);
+      if (!stats.success) throw new Error("Isolated indexing outcome is unknown: invalid service response. Check catalog status before deciding whether to index again.");
+      const summary = formatIndexResult(stats.data);
+      if (stats.data.outcome === "incomplete") throw new Error(summary);
+      stdout(summary);
+      return;
+    }
+    case "search": {
+      const result = await client.call("codebase_search", { query, limit }, signal);
+      const hits = z.array(z.object({
+        filePath: z.string(), startLine: count, endLine: count, score: z.number(), content: z.string(), name: z.string().optional(),
+      })).safeParse(result.results);
+      if (!hits.success) throw new Error("Isolated service returned an invalid search response.");
+      if (hits.data.length === 0) {
+        stdout("No matching code found. Try a different query or run `ocbi index` with the same isolated selectors.");
+        return;
+      }
+      const formatted = hits.data.map(({ name, filePath, startLine, endLine, score, content }, index) =>
+        `[${index + 1}] ${name ? `"${name}" in ` : ""}${filePath}:${startLine}-${endLine} (score: ${score.toFixed(2)})\n\`\`\`\n${content}\n\`\`\``);
+      stdout(`Found ${hits.data.length} results for "${query}":\n\n${formatted.join("\n\n")}`);
+    }
+  }
+}
+
 export async function runCbiCli(argv: string[], cwd: string, deps: CbiDeps = {}): Promise<number> {
   const stdout = deps.printStdout ?? ((text) => console.log(text));
   const stderr = deps.printStderr ?? ((text) => console.error(redactSensitiveText(text)));
   const command = argv[2];
+  if (argv.slice(2).some(isIsolatedSelector)) {
+    try {
+      await runIsolatedCommand(command, argv.slice(3), stdout);
+      return 0;
+    } catch (error) {
+      stderr(error instanceof Error ? error.message : String(error));
+      return 1;
+    }
+  }
   if (command === "history") return runHistoryCli(argv.slice(3), cwd, { printStdout: stdout, printStderr: stderr });
 
   if (!command || command === "help" || command === "--help" || command === "-h") {

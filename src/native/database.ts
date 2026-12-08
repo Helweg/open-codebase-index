@@ -268,6 +268,11 @@ export class Database {
     return this.inner.hasChunksOrSymbols();
   }
 
+  hasBranchChunks(): boolean {
+    this.throwIfClosed();
+    return this.inner.hasBranchChunks();
+  }
+
   getChunkCount(): number {
     this.throwIfClosed();
     return this.inner.getChunkCount();

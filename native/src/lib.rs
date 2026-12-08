@@ -11,6 +11,8 @@ mod inverted_index;
 mod markup;
 mod module_syntax;
 mod parser;
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+mod peer_socket;
 mod store;
 mod types;
 

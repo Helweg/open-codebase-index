@@ -4,86 +4,33 @@
 #![cfg_attr(test, allow(dead_code))]
 
 use std::cell::Cell;
-use std::ffi::{c_void, CString};
-use std::panic::{catch_unwind, AssertUnwindSafe};
-use std::ptr::{null, null_mut, NonNull};
+use std::ffi::c_void;
+use std::ptr::{null_mut, NonNull};
 use std::rc::Rc;
-use std::sync::LazyLock;
 
-#[cfg(unix)]
-use libloading::os::unix::Library;
-#[cfg(windows)]
-use libloading::os::windows::Library;
 use napi::bindgen_prelude::{FromNapiValue, ToNapiValue};
 use napi::{check_status, sys, Env, Error, JsObject, Property, Result, Status};
 
+use super::callback::{self, Call};
+use super::type_tag::{TagApi, TypeTag};
 use crate::{parser::FunctionReplay, IndexedFunctionReplayInput};
-
-// Stable Node-API v8 ABI, not exposed by the pinned napi-sys 2.x.
-#[repr(C)]
-struct TypeTag {
-    lower: u64,
-    upper: u64,
-}
 
 // Private to this adapter. Change the tag if the installed allocation type changes.
 static REPLAY_TAG: TypeTag = TypeTag {
     lower: 0x79a0_bbe4_2f88_4fbd,
     upper: 0x990c_c085_e6cd_1b23,
 };
-type TagObject =
-    unsafe extern "C" fn(sys::napi_env, sys::napi_value, *const TypeTag) -> sys::napi_status;
-type CheckTag = unsafe extern "C" fn(
-    sys::napi_env,
-    sys::napi_value,
-    *const TypeTag,
-    *mut bool,
-) -> sys::napi_status;
 
-struct TagApi {
-    _host: Library,
-    tag: TagObject,
-    check: CheckTag,
-}
-
-static TAG_API: LazyLock<std::result::Result<TagApi, libloading::Error>> =
-    LazyLock::new(TagApi::load);
-
-impl TagApi {
-    fn load() -> std::result::Result<Self, libloading::Error> {
-        // Look only in the running process, as napi-sys does on Windows.
-        #[cfg(windows)]
-        let host = Library::this()?;
-        #[cfg(unix)]
-        let host = unsafe {
-            use libloading::os::unix::{RTLD_LAZY, RTLD_LOCAL};
-            Library::open(None::<&std::ffi::OsStr>, RTLD_LAZY | RTLD_LOCAL)?
-        };
-        // SAFETY: signatures match js_native_api.h; the handle outlives both pointers.
-        let (tag, check) = unsafe {
-            (
-                *host.get::<TagObject>(b"napi_type_tag_object\0")?,
-                *host.get::<CheckTag>(b"napi_check_object_type_tag\0")?,
-            )
-        };
-        Ok(Self {
-            _host: host,
-            tag,
-            check,
-        })
-    }
-
-    fn get() -> Result<&'static Self> {
-        TAG_API.as_ref().map_err(|error| {
-            Error::from_reason(format!("cannot resolve Node-API replay type tags: {error}"))
-        })
-    }
+fn replay_tag_api() -> Result<&'static TagApi> {
+    TagApi::get().map_err(|error| {
+        Error::from_reason(format!("cannot resolve Node-API replay type tags: {error}"))
+    })
 }
 
 #[cfg_attr(not(test), napi_derive::module_exports)]
 fn register_replay(mut exports: JsObject, env: Env) -> Result<()> {
     // The compat hook runs per env; only the host symbol table is process-wide.
-    TagApi::get()?;
+    replay_tag_api()?;
     let constructor = env.define_class(
         "IndexedFunctionReplay",
         construct,
@@ -170,7 +117,7 @@ unsafe extern "C" fn construct(
                 "IndexedFunctionReplay requires new",
             ));
         }
-        let api = TagApi::get()?;
+        let api = replay_tag_api()?;
         handoff(
             Rc::new(Cell::new(Some(FunctionReplay::default()))),
             // SAFETY: only a fresh receiver can enter this branch. Branding does
@@ -186,12 +133,6 @@ unsafe extern "C" fn construct(
     })
 }
 
-struct Call<const N: usize> {
-    env: sys::napi_env,
-    this: sys::napi_value,
-    args: [sys::napi_value; N],
-}
-
 impl<const N: usize> Call<N> {
     fn slot(&self) -> Result<Rc<Slot>> {
         fn invalid() -> Error {
@@ -205,7 +146,7 @@ impl<const N: usize> Call<N> {
         }
         let mut matches = false;
         check_status!(unsafe {
-            (TagApi::get()?.check)(self.env, self.this, &REPLAY_TAG, &mut matches)
+            (replay_tag_api()?.check)(self.env, self.this, &REPLAY_TAG, &mut matches)
         })?;
         if !matches {
             return Err(invalid());
@@ -285,54 +226,18 @@ impl Drop for HandleScope {
     }
 }
 
-// Called only by Node-API entrypoints: env/info and every raw value obtained
-// here belong to the same live callback. No raw handle is stored on the replay.
 fn boundary<const N: usize>(
     env: sys::napi_env,
     info: sys::napi_callback_info,
     run: impl FnOnce(Call<N>) -> Result<sys::napi_value>,
 ) -> sys::napi_value {
-    let result = catch_unwind(AssertUnwindSafe(|| {
-        let mut call = Call {
-            env,
-            this: null_mut(),
-            args: [null_mut(); N],
-        };
-        let mut argc = N;
-        let argv = if N == 0 {
-            null_mut()
-        } else {
-            call.args.as_mut_ptr()
-        };
-        check_status!(unsafe {
-            sys::napi_get_cb_info(env, info, &mut argc, argv, &mut call.this, null_mut())
-        })?;
-        run(call)
-    }));
-    let error = match result {
-        Ok(Ok(value)) => return value,
-        Ok(Err(error)) => error,
-        Err(_) => Error::from_reason("IndexedFunctionReplay failed unexpectedly"),
-    };
-    let mut pending = false;
-    if unsafe { sys::napi_is_exception_pending(env, &mut pending) } == sys::Status::napi_ok
-        && !pending
-    {
-        let code = CString::new(error.status.as_ref()).ok();
-        let reason = CString::new(error.reason).ok();
-        unsafe {
-            sys::napi_throw_error(
-                env,
-                code.as_ref().map_or(null(), |code| code.as_ptr()),
-                reason
-                    .as_ref()
-                    .map_or(c"IndexedFunctionReplay failed".as_ptr(), |reason| {
-                        reason.as_ptr()
-                    }),
-            )
-        };
-    }
-    null_mut()
+    callback::boundary(
+        env,
+        info,
+        "IndexedFunctionReplay failed unexpectedly",
+        c"IndexedFunctionReplay failed",
+        run,
+    )
 }
 
 fn with_replay<const N: usize>(

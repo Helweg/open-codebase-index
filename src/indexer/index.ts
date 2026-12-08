@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -36,7 +36,7 @@ import {
 } from "../native/index.js";
 import type { ParsedFile, SymbolData, CallEdgeData, PathHopData, ReachabilityData, CommunityData, CommunityCouplingData, CentralityData } from "../native/index.js";
 import type { BranchCallSet } from "../native/types.js";
-import { getBranchOrDefault, getBaseBranch, isGitRepo } from "../git/index.js";
+import { getBranchOrDefault, getBaseBranch, isGitRepo, type ApprovedGitState } from "../git/index.js";
 import { isFullGitCommit, resolveLocalGitCommit, withMaterializedBranch } from "../git/branch-materialization.js";
 import type { HostMode } from "../config/host.js";
 import { isProjectIndexPathOwnedByProject, resolveProjectIndexPath } from "../config/paths.js";
@@ -451,6 +451,8 @@ export interface IndexerRuntimeOptions {
   indexPath?: string;
   /** Read-only SQLite source override. Vector and keyword artifacts remain at indexPath. */
   readOnlyDatabasePath?: string;
+  /** Source and Git state validated by the isolated service for this operation. */
+  isolatedGit?: ApprovedGitState;
   /** Internal test and benchmark override. Production uses the fixed limits. */
   fileBatchLimits?: FileBatchLimits;
   /** Internal test and benchmark override. Production uses a fixed default. */
@@ -1347,6 +1349,7 @@ export class Indexer {
   private readonly expectedCommitOverride: string | undefined;
   private readonly indexPathOverride: string | undefined;
   private readonly readOnlyDatabasePathOverride: string | undefined;
+  private readonly isolatedGit: ApprovedGitState | undefined;
   private readonly projectIdentityHash: string;
   private indexPath: string;
   private store: VectorStore | null = null;
@@ -1396,11 +1399,15 @@ export class Indexer {
     this.expectedCommitOverride = runtimeOptions.expectedCommit?.toLowerCase();
     this.indexPathOverride = runtimeOptions.indexPath;
     this.readOnlyDatabasePathOverride = runtimeOptions.readOnlyDatabasePath;
+    this.isolatedGit = runtimeOptions.isolatedGit;
     this.fileBatchLimits = runtimeOptions.fileBatchLimits;
     this.checkpointIntervalChunks = runtimeOptions.checkpointIntervalChunks;
     this.config = config;
     this.host = host;
-    if (isGitRepo(this.materializedProjectRoot)) {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+    } else if (isGitRepo(this.materializedProjectRoot)) {
       this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
       this.baseBranch = getBaseBranch(this.materializedProjectRoot);
     } else {
@@ -2102,7 +2109,7 @@ export class Indexer {
 
   private getBranchCatalogKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2116,7 +2123,7 @@ export class Indexer {
 
   private getBranchCatalogCleanupKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2195,11 +2202,26 @@ export class Indexer {
   }
 
   private isFileInCurrentScope(filePath: string, roots: string[]): boolean {
+    if (this.isolatedGit) {
+      if (!path.isAbsolute(filePath) || path.resolve(filePath) !== filePath || !roots.some((root) => isPathWithinRoot(filePath, root))) {
+        return false;
+      }
+      try {
+        return realpathSync(filePath) === filePath;
+      } catch (error) {
+        // Keep ownership of deleted paths so ordinary indexing can retire their rows.
+        // The isolated service validates the full administrator-owned tree before dispatch.
+        return (error as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    }
     const canonicalFilePath = this.getCanonicalStoredFilePath(filePath);
     return roots.some((root) => isPathWithinRoot(canonicalFilePath, root));
   }
 
   private isFileInProjectRoot(filePath: string, projectRoot = this.projectRoot): boolean {
+    if (this.isolatedGit) {
+      return this.isFileInCurrentScope(filePath, [projectRoot]);
+    }
     return isPathWithinRoot(
       this.getCanonicalStoredFilePath(filePath),
       this.getCanonicalPath(projectRoot),
@@ -3952,6 +3974,11 @@ export class Indexer {
           );
           this.database = Database.createEmptyReadOnly();
         }
+        // A shared catalog can have published chunks even when this branch is unregistered.
+        if (this.isolatedGit && !vectorStoreExists && !vectorMetadataExists &&
+            this.database.hasBranchChunks()) {
+          this.recordReadIssue("vectors", vectorReadFailureMessage);
+        }
       } else {
         this.database = Database.createEmptyReadOnly();
         if (this.store.count() > 0) {
@@ -3963,7 +3990,10 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+    } else if (isGitRepo(this.materializedProjectRoot)) {
       this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
       this.baseBranch = getBaseBranch(this.materializedProjectRoot);
       this.logger.branch("info", "Detected git repository", {
@@ -4105,7 +4135,10 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+    } else if (isGitRepo(this.materializedProjectRoot)) {
       this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
       this.baseBranch = getBaseBranch(this.materializedProjectRoot);
     } else {
@@ -4947,9 +4980,11 @@ export class Indexer {
       ? hashContent(`${Date.now()}:${Math.random()}:${this.getBranchCatalogKey()}`)
       : null;
     throwIfOperationAborted(signal);
-    const materializedCommit = isGitRepo(this.materializedProjectRoot)
-      ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
-      : null;
+    const materializedCommit = this.isolatedGit
+      ? this.isolatedGit.commit
+      : isGitRepo(this.materializedProjectRoot)
+        ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
+        : null;
     if (this.expectedCommitOverride && materializedCommit !== this.expectedCommitOverride) {
       throw new Error(
         `Materialized repository HEAD ${materializedCommit ?? "did not resolve"}; expected ${this.expectedCommitOverride}.`,
@@ -5271,7 +5306,7 @@ export class Indexer {
     const allSymbolIds = new Set<string>();
     const failedChunkIds = new Set<string>();
     const retryableChunksWithExistingData = new Set<string>();
-    const gitBlameEnabled = this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
+    const gitBlameEnabled = !this.isolatedGit && this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
     let backfilledBlameMetadata = false;
 
     for (const filePath of unchangedFilePaths) {
@@ -5451,11 +5486,19 @@ export class Indexer {
                 this.config.indexing.maxChunksPerFile,
               )
               : preparedByPath.get(descriptor.storedPath);
-            if (!prepared) return null;
+            if (!prepared) {
+              if (this.isolatedGit) {
+                currentFileHashes.delete(descriptor.storedPath);
+                stats.parseFailures.push(descriptor.storedPath);
+              }
+              return null;
+            }
             return { prepared, descriptor, sourceContent: prepared.kind === "source" ? Buffer.from(bytes).toString("utf-8") : "" };
           } catch (error) {
             if (isOperationInterruption(error)) throw error;
-            if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+            const pdfErrorCode = error instanceof PdfExtractionError ? error.details.code : undefined;
+            if (this.isolatedGit && pdfErrorCode === "NO_EXTRACTABLE_TEXT") return null;
+            if (this.isolatedGit || pdfErrorCode === "PARSER_UNAVAILABLE") {
               // Omit freshness so the next run retries even after reopening.
               currentFileHashes.delete(descriptor.storedPath);
             }
@@ -5490,10 +5533,11 @@ export class Indexer {
           const descriptor = entry.descriptor;
           const sourceContent = entry.sourceContent;
           if (forceScopedReembed && parsed.parseFailed) scopedReembedInputFailed = true;
+          if (this.isolatedGit && parsed.parseFailed) currentFileHashes.delete(descriptor.storedPath);
 
           if (
             parsed.parseFailed === true
-            || (parsed.chunks.length === 0 && !isMarkupFilePath(parsed.path))
+            || (!this.isolatedGit && parsed.chunks.length === 0 && !isMarkupFilePath(parsed.path))
           ) {
             stats.parseFailures.push(path.isAbsolute(parsed.path)
               ? path.relative(this.projectRoot, parsed.path)
@@ -6473,7 +6517,7 @@ export class Indexer {
         );
       }
     } catch (error) {
-      if (isOperationInterruption(error)) throw error;
+      if (this.isolatedGit || isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
       this.logger.warn("Query embedding failed; falling back to keyword-only search", {
         query,
@@ -6516,6 +6560,7 @@ export class Indexer {
 
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
+      && (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath))
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
     const functionWrappers = options?.chunkType === "function"
       ? new FunctionWrapperFilter(
@@ -6608,6 +6653,7 @@ export class Indexer {
 
     const minScore = this.config.search.minScore;
     const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath)) &&
       matchesSearchFilters(candidate, options, minScore, this.projectRoot);
     // Identifier lanes can restore a suppressed row, and with deterministic
     // reranking disabled even the source-intent hybrid lane can carry both.
@@ -6861,7 +6907,7 @@ export class Indexer {
     const readinessWarning = (!branchReadiness || branchReadiness.state === "ready" || branchReadiness.state === "legacy")
       ? ""
       : branchReadiness.warning ?? "";
-    const checkoutBranch = this.branchNameOverride ? undefined : getBranchOrDefault(this.materializedProjectRoot);
+    const checkoutBranch = this.branchNameOverride ? undefined : this.isolatedGit?.branch ?? getBranchOrDefault(this.materializedProjectRoot);
     const checkoutMismatch = checkoutBranch !== undefined && checkoutBranch !== this.currentBranch;
     const checkoutWarning = checkoutMismatch
       ? `This reader targets branch "${this.currentBranch}", but the checkout is "${checkoutBranch}". Restart the host or run index_codebase normally to refresh branch state before relying on retrieval.`
@@ -6873,6 +6919,7 @@ export class Indexer {
       .filter((message) => message.length > 0)
       .join(" ");
     const hasBlockingReadIssue = statusReadIssues.some((issue) => issue.blocking);
+    if (this.isolatedGit && hasBlockingReadIssue) throw new Error("Isolated catalog backing storage is unavailable");
     const indexed = indexedChunkCount > 0
       && !hasBlockingReadIssue
       && !checkoutMismatch
@@ -7528,7 +7575,10 @@ export class Indexer {
 
   refreshBranchInfo(): void {
     const previousBranch = this.currentBranch;
-    if (isGitRepo(this.materializedProjectRoot)) {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+    } else if (isGitRepo(this.materializedProjectRoot)) {
       this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
       this.baseBranch = getBaseBranch(this.materializedProjectRoot);
     } else {
