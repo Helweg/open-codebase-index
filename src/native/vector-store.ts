@@ -51,12 +51,25 @@ export class VectorStore {
     }));
   }
 
+  matches(expected: VectorStore): boolean {
+    return this.inner.matches(expected.inner);
+  }
+
+  searchScoped(query: number[], limit: number, ids: string[]): SearchResult[] {
+    const results: Array<{ id: string; score: number; metadata: string }> = this.inner.searchScoped(query, limit, ids);
+    return results.map(({ id, score, metadata }) => ({ id, score, metadata: JSON.parse(metadata) as ChunkMetadata }));
+  }
+
   remove(id: string): boolean {
     return this.inner.remove(id);
   }
 
   save(): void {
     this.inner.save();
+  }
+
+  saveEnrolled(vectorWritten: () => void): void {
+    this.inner.saveEnrolled(vectorWritten);
   }
 
   load(): void {

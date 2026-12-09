@@ -44,6 +44,15 @@ export class InvertedIndex {
     return map;
   }
 
+  matches(expected: InvertedIndex): boolean {
+    return this.inner.matches(expected.inner);
+  }
+
+  searchScoped(query: string, limit: number, ids: string[]): Map<string, number> {
+    const results: Array<{ chunkId: string; score: number }> = this.inner.searchScoped(query, limit, ids);
+    return new Map(results.map(({ chunkId, score }) => [chunkId, score]));
+  }
+
   hasChunk(chunkId: string): boolean {
     return this.inner.hasChunk(chunkId);
   }

@@ -8,6 +8,7 @@ import * as path from "node:path";
 
 import { parseConfig } from "./config/schema.js";
 import { Indexer } from "./indexer/index.js";
+import { EnrolledPublicationError, EnrolledStore } from "./indexer/enrolled-store.js";
 import { ApprovedSource, loadPolicy, readAllowedPeers } from "./isolated/policy.js";
 import {
   assertLinuxX64, encodeFrame, MAX_REPLY_BYTES, MAX_REQUEST_BYTES, OPERATION_TIMEOUT_MS, readFrame, requestSchema,
@@ -26,6 +27,13 @@ const rejected = { ok: false, error: "rejected" } as const;
 function audit(event: string, peer?: Credentials, tool?: IsolatedRequest["tool"]): void {
   // stderr belongs to the service supervisor; no path, query, result or provider configuration.
   console.error(JSON.stringify({ event, ...peer, tool }));
+}
+
+function auditEnrollment(error: unknown): void {
+  console.error(JSON.stringify({
+    event: "enrolled_publication_unavailable",
+    ...EnrolledPublicationError.diagnostic(error),
+  }));
 }
 
 function send(socket: Socket, reply: IsolatedReply): void {
@@ -58,7 +66,12 @@ function validateSchema9(store: string, uid: number): void {
   }
 }
 
-async function execute(policy: IsolatedPolicy, request: IsolatedRequest, isolatedGit: ApprovedGitState): Promise<Record<string, unknown>> {
+async function execute(
+  policy: IsolatedPolicy,
+  request: IsolatedRequest,
+  isolatedGit: ApprovedGitState,
+  enrolledStore: EnrolledStore | undefined,
+): Promise<Record<string, unknown>> {
   const config = parseConfig({
     scope: "global",
     embeddingProvider: "custom",
@@ -66,15 +79,19 @@ async function execute(policy: IsolatedPolicy, request: IsolatedRequest, isolate
     embeddingFallback: false,
     indexing: { autoGc: false, watchFiles: false, retries: 0, maxChunksPerFile: 40 },
     search: { contextLines: 0 },
+    // Match the case-insensitive PDF extension used by document preparation.
+    // Only the enrolled route selects these inputs; other globs stay case-sensitive.
+    ...(enrolledStore ? { additionalInclude: ["**/*.{pdf,pdF,pDf,pDF,Pdf,PdF,PDf,PDF}"] } : {}),
   });
   const indexer = new Indexer(policy.projectRoot, config, "codex", {
     indexPath: policy.store,
     isolatedGit,
+    enrolledStore,
   });
   const signal = AbortSignal.timeout(OPERATION_TIMEOUT_MS);
   try {
     switch (request.tool) {
-      case "index_status": {
+      case "index_status": return await indexer.withEnrolledRead(async () => {
         const status = await indexer.getStatus();
         if (!status.branchReadiness || status.migrationRequired || status.compatibility?.compatible === false ||
             (status.branchReadiness.state === "ready" && !status.indexed)) {
@@ -90,19 +107,19 @@ async function execute(policy: IsolatedPolicy, request: IsolatedRequest, isolate
           freshness: "not_checked",
           branchReadiness: { state, activeCatalogChunkCount, registeredCatalog },
         };
-      }
+      });
       case "index_codebase": {
         const { totalFiles, indexedChunks, existingChunks, removedChunks, failedChunks, parseFailures, skippedFiles } =
           await indexer.index(undefined, { signal });
         const incomplete = failedChunks > 0 || parseFailures.length > 0 || skippedFiles.some(({ reason }) => reason === "unreadable");
         return { outcome: incomplete ? "incomplete" : "complete", totalFiles, indexedChunks, existingChunks, removedChunks, failedChunks };
       }
-      case "codebase_search": {
+      case "codebase_search": return await indexer.withEnrolledRead(async () => {
         const results = await indexer.search(request.arguments.query, request.arguments.limit ?? 8, { signal, filterByBranch: true });
         return { results: results.map(({ filePath, startLine, endLine, score, content, name }) => ({
           filePath: path.relative(policy.projectRoot, filePath), startLine, endLine, score, name, content: content.slice(0, 2048),
         })) };
-      }
+      });
     }
   } finally {
     await indexer.close();
@@ -117,14 +134,23 @@ export async function run(args: string[]): Promise<void> {
   if (typeof native.PeerSocketListener !== "function") throw new Error("Packaged Linux SO_PEERCRED listener is unavailable");
   let policy: IsolatedPolicy;
   let source: ApprovedSource;
+  let enrolled: EnrolledStore | undefined;
   try {
     policy = loadPolicy(args[1]);
     readAllowedPeers(policy);
     source = new ApprovedSource(policy);
     source.validate(true);
-    validateSchema9(policy.store, policy.serviceUid);
-  } catch {
-    throw new Error("Invalid isolated service policy, source, or schema-9 store layout");
+    if (policy.enrollment === 1) {
+      enrolled = new EnrolledStore(policy.store, policy.provider.dimensions, (event) => {
+        console.error(JSON.stringify({ event: "enrolled_publication", ...event }));
+      });
+      enrolled.inspect();
+    } else {
+      validateSchema9(policy.store, policy.serviceUid);
+    }
+  } catch (error) {
+    if (enrolled || error instanceof EnrolledPublicationError) auditEnrollment(error);
+    throw new Error("Invalid isolated service policy, source, or store layout", { cause: error });
   }
   // Repository content is data: constrain every later Git helper to administrator-controlled
   // configuration, so repository-owned .git/config cannot supply executable drivers or hooks.
@@ -207,8 +233,10 @@ export async function run(args: string[]): Promise<void> {
       return;
     }
     try {
-      validateSchema9(policy.store, policy.serviceUid);
-    } catch {
+      if (enrolled) enrolled.inspect();
+      else validateSchema9(policy.store, policy.serviceUid);
+    } catch (error) {
+      if (enrolled) auditEnrollment(error);
       audit("storage_unavailable", peer, request.tool);
       send(socket, { ok: false, error: "unavailable" });
       return;
@@ -223,9 +251,10 @@ export async function run(args: string[]): Promise<void> {
     const work = (async (): Promise<void> => {
       let reply: IsolatedReply;
       try {
-        reply = { ok: true, result: await execute(policy, request, git) };
+        reply = { ok: true, result: await execute(policy, request, git, enrolled) };
         audit("operation_completed", peer, request.tool);
-      } catch {
+      } catch (error) {
+        if (enrolled) auditEnrollment(error);
         audit("operation_failed", peer, request.tool);
         reply = { ok: false, error: request.tool === "index_codebase" ? "unknown_outcome" : "unavailable" };
       }
