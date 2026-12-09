@@ -1,8 +1,7 @@
-import { writeSync } from "node:fs";
-
 import { parseConfig } from "../../src/config/schema.js";
 import { Indexer } from "../../src/indexer/index.js";
-import { Database, hashContent } from "../../src/native/index.js";
+import { hashContent } from "../../src/native/index.js";
+import { installPublicationInterruption } from "./publication-interruption.js";
 
 export type Interruption = "before-commit" | "after-commit";
 
@@ -35,29 +34,19 @@ export async function interruptReembed(
   globalThis.fetch = async (_url, init) => embedFixture(init, inputs);
   const identity = hashContent(project).slice(0, 16);
   let storing = false;
-  let committed = false;
-  function interrupt(database: Database, point: string): never {
-    const strategy = database.getMetadata(`index.embeddingStrategyVersion.${identity}`);
-    const pending = database.getMetadata(`index.forceReembed.${identity}`);
-    const finalized = database.getMetadata(`index.migrationFinalized.${identity}`);
-    writeSync(1, `${JSON.stringify({ point, committed, inputs, strategy, pending, finalized })}\n`);
-    process.kill(process.pid, "SIGKILL");
-    throw new Error("Crash injection returned from SIGKILL");
-  }
-
-  const commit = Database.prototype.commitWriteTransaction;
-  Database.prototype.commitWriteTransaction = function () {
-    if (storing && boundary === "before-commit") interrupt(this, "catalog-before-commit");
-    commit.call(this);
-    if (storing) committed = true;
-  };
-  const setMetadata = Database.prototype.setMetadata;
-  Database.prototype.setMetadata = function (key, value) {
-    if (committed && boundary === "after-commit" && key.startsWith("index.parser.javascriptVersion.")) {
-      interrupt(this, "first-parser-proof-after-commit");
-    }
-    return setMetadata.call(this, key, value);
-  };
+  installPublicationInterruption({
+    shouldInterruptBeforeCommit: () => storing && boundary === "before-commit",
+    isPublicationCommit: () => storing,
+    shouldInterruptAtParserProof: (committed) => committed && boundary === "after-commit",
+    receipt: (database, committed, key) => ({
+      point: key === undefined ? "catalog-before-commit" : "first-parser-proof-after-commit",
+      committed,
+      inputs,
+      strategy: database.getMetadata(`index.embeddingStrategyVersion.${identity}`),
+      pending: database.getMetadata(`index.forceReembed.${identity}`),
+      finalized: database.getMetadata(`index.migrationFinalized.${identity}`),
+    }),
+  });
 
   const indexer = createIndexer(project, indexPath);
   try {

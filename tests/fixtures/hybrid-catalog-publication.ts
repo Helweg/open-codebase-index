@@ -1,9 +1,8 @@
-import * as fs from "node:fs";
 import * as path from "node:path";
 
 import { parseConfig } from "../../src/config/schema.js";
 import { Indexer } from "../../src/indexer/index.js";
-import { Database } from "../../src/native/database.js";
+import { installPublicationInterruption } from "./publication-interruption.js";
 
 export const MODEL = "hybrid-publication-fixture";
 export const QUERY = "originalPublicationSymbol";
@@ -40,26 +39,14 @@ export async function publishInChild(root: string, scope: Scope, boundary: Bound
     return embeddingResponse(input);
   };
 
-  let committed = false;
-  function interrupt(database: Database, key?: string): never {
-    fs.writeSync(1, `${JSON.stringify({ boundary, committed, embedded, key, version: database.getMetadata("index.version") })}\n`);
-    process.kill(process.pid, "SIGKILL");
-    throw new Error("Crash injection returned from SIGKILL");
-  }
-
-  const commit = Database.prototype.commitWriteTransaction;
-  Database.prototype.commitWriteTransaction = function (this: Database): void {
-    if (embedded.length > 0 && boundary === "before-commit") interrupt(this);
-    commit.call(this);
-    committed = true;
-  };
-  const setMetadata = Database.prototype.setMetadata;
-  Database.prototype.setMetadata = function (this: Database, key: string, value: string): void {
-    if (boundary === "first-parser-proof" && key.startsWith("index.parser.javascriptVersion.")) {
-      interrupt(this, key);
-    }
-    setMetadata.call(this, key, value);
-  };
+  installPublicationInterruption({
+    shouldInterruptBeforeCommit: () => embedded.length > 0 && boundary === "before-commit",
+    isPublicationCommit: () => true,
+    shouldInterruptAtParserProof: () => boundary === "first-parser-proof",
+    receipt: (database, committed, key) => ({
+      boundary, committed, embedded, key, version: database.getMetadata("index.version"),
+    }),
+  });
 
   const indexer = createIndexer(root, scope);
   try {
