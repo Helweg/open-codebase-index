@@ -11,7 +11,7 @@ import { z } from "zod";
 
 import { enrolledFreshness, storableVector, validateEnrolledScope } from "../src/indexer/enrolled-evidence.js";
 import { buildSymbolDefinitionLane } from "../src/indexer/index.js";
-import { EnrolledStore, evidenceDigest } from "../src/indexer/enrolled-store.js";
+import { EnrolledPublicationError, EnrolledStore, evidenceDigest } from "../src/indexer/enrolled-store.js";
 import { Database } from "../src/native/database.js";
 
 const writer = fileURLToPath(new URL("./fixtures/enrolled-writer.ts", import.meta.url));
@@ -312,6 +312,12 @@ describe("enrolled writer using native storage", () => {
       throw new Error("fixture read failure");
     });
     await expect(held).rejects.toMatchObject({ reason: "publication_changed_during_read", revision });
+    await expect(held.catch(EnrolledPublicationError.diagnostic)).resolves.toStrictEqual({
+      reason: "publication_changed_during_read",
+      revision,
+      attempt: undefined,
+      action: "Retry the read; the store published a different verified revision while it ran.",
+    });
   });
 
   it.each([false, true])("fails closed on inconclusive final backing verification (operation failed: %s)", async (failed) => {
@@ -337,7 +343,13 @@ describe("enrolled writer using native storage", () => {
   it("keeps a read's own failure when no publication crossed it", async () => {
     complete(write(B, mainB, [sibling]));
     const failure = new Error("fixture read failure");
-    await expect(new EnrolledStore(backing, 3).read(async () => { throw failure; })).rejects.toBe(failure);
+    const held = new EnrolledStore(backing, 3).read(async () => { throw failure; });
+    await expect(held).rejects.toBe(failure);
+    await expect(held.catch(EnrolledPublicationError.diagnostic)).resolves.toStrictEqual({
+      reason: "enrolled_validation_failed",
+      revision: null,
+      action: "Use the enrolled writer only if prior backing verifies; otherwise stop the route and reprovision a separate store.",
+    });
   });
 });
 

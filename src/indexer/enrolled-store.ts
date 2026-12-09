@@ -18,14 +18,15 @@ const keywordName = "inverted-index.json";
 const backingNames = [vectorName, "vectors.meta.json", keywordName] as const;
 const catalogSidecars = ["-wal", "-shm", "-journal"] as const;
 const digest = z.string().regex(/^[a-f0-9]{64}$/u);
-const epoch = z.uuid();
+export const publicationIdentity = z.uuid().brand<"PublicationIdentity">();
+type PublicationIdentity = z.infer<typeof publicationIdentity>;
 const proofSchema = z.strictObject({
-  revision: epoch.nullable(),
+  revision: publicationIdentity.nullable(),
   artifacts: z.tuple([digest.nullable(), digest.nullable(), digest.nullable()]),
   contract: digest.nullable(),
 });
 const fenceSchema = z.strictObject({
-  epoch, stage: epoch, owner: z.string().min(1), catalog: z.string().min(1), dirty: z.boolean(),
+  epoch: publicationIdentity, stage: publicationIdentity, owner: z.string().min(1), catalog: z.string().min(1), dirty: z.boolean(),
 });
 type Proof = z.infer<typeof proofSchema>;
 type Fence = z.infer<typeof fenceSchema>;
@@ -33,14 +34,64 @@ type Fence = z.infer<typeof fenceSchema>;
 const initialProof: Proof = { revision: null, artifacts: [null, null, null], contract: null };
 const initialState: EnrolledState = { proof: "{}" };
 
+const publicationReasons = [
+  "backing_changed_during_load", "backing_changed_during_validation", "backing_proof_mismatch",
+  "catalog_creation_not_quiescent", "dirty_publication", "enrolled_backing_membership_mismatch",
+  "enrolled_store_replaced", "enrolled_vector_payload_mismatch", "incompatible_committed_slot",
+  "incompatible_enrolled_contract", "incompatible_enrolled_reader_contract", "incompatible_prepared_slot",
+  "incompatible_sibling_attempt_slot", "incomplete_enrolled_seal", "invalid_enrolled_retry_payload",
+  "legacy_evidence_in_enrolled_store", "missing_enrolled_backing_member", "missing_enrolled_index_text",
+  "missing_enrolled_provider", "partial_enrolled_store", "publication_changed_during_load",
+  "publication_changed_during_read", "scope_selection_proof_mismatch", "unapproved_enrolled_source",
+  "unproven_search_content", "unprotected_enrolled_artifact", "unprotected_enrolled_store",
+  "unreadable_enrolled_branch", "unverified_enrolled_temporary", "unverified_publication_during_read",
+] as const;
+type PublicationReason = typeof publicationReasons[number];
+
+interface PublicationFailure {
+  readonly reason: PublicationReason;
+  readonly revision: PublicationIdentity | null;
+  readonly attempt?: PublicationIdentity;
+}
+
+interface PublicationDiagnostic extends Omit<PublicationFailure, "reason"> {
+  readonly reason: PublicationReason | "enrolled_validation_failed";
+  readonly action: string;
+}
+
+const defaultPublicationAction = "Use the enrolled writer only if prior backing verifies; otherwise stop the route and reprovision a separate store.";
+const publicationActions: Partial<Record<PublicationReason, string>> = {
+  publication_changed_during_read: "Retry the read; the store published a different verified revision while it ran.",
+  unverified_publication_during_read: "Check the catalog, fence and backing before retrying; no verified promotion was established.",
+  incompatible_enrolled_contract: "Restore the matching embedding contract or provision a separate store.",
+};
+
 export class EnrolledPublicationError extends Error {
+  readonly #failure: PublicationFailure;
+
   constructor(
-    readonly reason: string,
-    readonly revision: string | null,
-    readonly attempt?: string,
+    reason: PublicationReason,
+    revision: PublicationIdentity | null,
+    attempt?: PublicationIdentity,
     options?: ErrorOptions,
   ) {
     super(reason, options);
+    this.#failure = { reason, revision, attempt };
+  }
+
+  get reason(): PublicationReason { return this.#failure.reason; }
+  get revision(): PublicationIdentity | null { return this.#failure.revision; }
+  get attempt(): PublicationIdentity | undefined { return this.#failure.attempt; }
+
+  // Select static audit text and accept identities only from publication state or generation.
+  // Never project properties (including message or cause) from an arbitrary caught value.
+  static diagnostic(error: unknown): PublicationDiagnostic {
+    const failure = typeof error === "object" && error !== null && #failure in error ? error.#failure : undefined;
+    const reason = publicationReasons.find((allowed) => allowed === failure?.reason);
+    if (!failure || !reason) {
+      return { reason: "enrolled_validation_failed", revision: null, action: defaultPublicationAction };
+    }
+    return { reason, revision: failure.revision, attempt: failure.attempt, action: publicationActions[reason] ?? defaultPublicationAction };
   }
 }
 
@@ -164,7 +215,7 @@ export class EnrolledStore {
 
   private load(database: Database, observed: Observation, writer = false): EnrolledBacking {
     const { proof, fence } = observed;
-    const fail = (reason: string): never => {
+    const fail = (reason: PublicationReason): never => {
       throw new EnrolledPublicationError(reason, proof.revision, fence?.epoch);
     };
     if (fence?.dirty && !writer) fail("dirty_publication");
@@ -316,7 +367,7 @@ export class EnrolledPublication implements EnrolledBacking {
   private readonly fence: Fence;
   private state: EnrolledState;
   readonly previousContract: string | null;
-  readonly previousRevision: string | null;
+  readonly previousRevision: PublicationIdentity | null;
   private checkpointReported = false;
   constructor(
     readonly database: Database,
@@ -332,14 +383,14 @@ export class EnrolledPublication implements EnrolledBacking {
   ) {
     const previous = observed.fence;
     const resumable = previous?.owner === owner && previous.catalog === catalog;
-    const attempt = randomUUID();
+    const attempt = randomUUID() as PublicationIdentity;
     this.fence = { owner, catalog, epoch: attempt, stage: resumable ? previous.stage : attempt, dirty: false };
     this.state = observed.state;
     this.previousContract = observed.proof.contract;
     this.previousRevision = observed.proof.revision;
   }
 
-  get revision(): string { return this.fence.epoch; }
+  get revision(): PublicationIdentity { return this.fence.epoch; }
 
   get stage(): string { return this.fence.stage; }
 

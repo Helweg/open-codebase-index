@@ -30,20 +30,9 @@ function audit(event: string, peer?: Credentials, tool?: IsolatedRequest["tool"]
 }
 
 function auditEnrollment(error: unknown): void {
-  const reason = error instanceof EnrolledPublicationError ? error.reason : "enrolled_validation_failed";
-  let action = "Use the enrolled writer only if prior backing verifies; otherwise stop the route and reprovision a separate store.";
-  if (reason === "publication_changed_during_read") {
-    action = "Retry the read; the store published a different verified revision while it ran.";
-  } else if (reason === "unverified_publication_during_read") {
-    action = "Check the catalog, fence and backing before retrying; no verified promotion was established.";
-  } else if (reason === "incompatible_enrolled_contract") {
-    action = "Restore the matching embedding contract or provision a separate store.";
-  }
   console.error(JSON.stringify({
-    event: "enrolled_publication_unavailable", reason,
-    revision: error instanceof EnrolledPublicationError ? error.revision : null,
-    attempt: error instanceof EnrolledPublicationError ? error.attempt : undefined,
-    action,
+    event: "enrolled_publication_unavailable",
+    ...EnrolledPublicationError.diagnostic(error),
   }));
 }
 

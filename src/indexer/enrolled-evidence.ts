@@ -7,7 +7,7 @@ import type { CollectFilesResult } from "../utils/files.js";
 import { readFile } from "node:fs/promises";
 import { z } from "zod";
 
-import { evidenceDigest, EnrolledPublicationError } from "./enrolled-store.js";
+import { evidenceDigest, EnrolledPublicationError, publicationIdentity } from "./enrolled-store.js";
 
 export interface EnrolledChunk {
   row: ChunkData;
@@ -31,7 +31,7 @@ const fileEvidence = z.strictObject({
 });
 const branchEvidence = z.strictObject({
   policy: digest,
-  revision: z.uuid(),
+  revision: publicationIdentity,
   selected: digest,
   sealed: z.boolean(),
   commit: z.string().nullable(),

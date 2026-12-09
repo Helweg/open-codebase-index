@@ -245,7 +245,8 @@ def contract_and_pdf_variants(f, service_bin, relay_bin):
     before = durable_bytes()
     provider_count = len(f.requests)
     original_provider = f.provider_config
-    f.provider_config = {**original_provider, 'baseUrl': original_provider['baseUrl'] + '/different'}
+    fixture_key = 'fixture-provider-credential'
+    f.provider_config = {**original_provider, 'baseUrl': original_provider['baseUrl'] + '/different', 'apiKey': fixture_key}
     try:
         f.launch(service_bin, f.a)
         with f.session(f.a, relay_bin) as call:
@@ -255,6 +256,7 @@ def contract_and_pdf_variants(f, service_bin, relay_bin):
         assert diagnostic == dict(event='enrolled_publication_unavailable', reason='incompatible_enrolled_contract',
                                   revision=revision, action='Restore the matching embedding contract or provision a separate store.'), diagnostic
         assert not any(event['event'] == 'enrolled_publication' for event in f.events())
+        assert fixture_key not in f.active_log.read_text() and fixture_key not in public
     finally:
         f.stop()
         f.provider_config = original_provider
