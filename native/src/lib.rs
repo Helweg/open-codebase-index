@@ -264,6 +264,25 @@ impl VectorStore {
     }
 
     #[napi]
+    pub fn matches(&self, expected: &VectorStore) -> Result<bool> {
+        self.inner
+            .matches(&expected.inner)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn search_scoped(
+        &self,
+        query_vector: Vec<f64>,
+        limit: u32,
+        allowed_ids: Vec<String>,
+    ) -> Result<Vec<SearchResult>> {
+        self.inner
+            .search_scoped(&query_vector, limit as usize, &allowed_ids)
+            .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
     pub fn remove(&mut self, id: String) -> Result<bool> {
         self.inner
             .remove(&id)
@@ -275,6 +294,20 @@ impl VectorStore {
         self.inner
             .save()
             .map_err(|e| Error::from_reason(e.to_string()))
+    }
+
+    #[napi]
+    pub fn save_enrolled(
+        &mut self,
+        vector_written: napi::bindgen_prelude::Function<(), ()>,
+    ) -> Result<()> {
+        self.inner
+            .save_with_observation(|| {
+                vector_written
+                    .call(())
+                    .map_err(|error| anyhow::anyhow!(error.to_string()))
+            })
+            .map_err(|error| Error::from_reason(error.to_string()))
     }
 
     #[napi]
@@ -560,6 +593,26 @@ impl InvertedIndex {
         results
             .into_iter()
             .take(limit)
+            .map(|(chunk_id, score)| KeywordSearchResult { chunk_id, score })
+            .collect()
+    }
+
+    #[napi]
+    pub fn matches(&self, expected: &InvertedIndex) -> bool {
+        self.inner.matches(&expected.inner)
+    }
+
+    #[napi]
+    pub fn search_scoped(
+        &self,
+        query: String,
+        limit: u32,
+        chunk_ids: Vec<String>,
+    ) -> Vec<KeywordSearchResult> {
+        self.inner
+            .search_scoped(&query, Some(&chunk_ids))
+            .into_iter()
+            .take(limit as usize)
             .map(|(chunk_id, score)| KeywordSearchResult { chunk_id, score })
             .collect()
     }

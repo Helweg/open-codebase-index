@@ -12,6 +12,30 @@ import type {
 } from "./types.js";
 import { native } from "./binding.js";
 
+export interface EnrolledState {
+  proof: string;
+  fence?: string;
+}
+
+export interface EnrolledFileRow {
+  canonicalPath: string;
+  sourceSha256?: string;
+  evidence: string;
+}
+
+export interface EnrolledAttemptRow {
+  canonicalPath: string;
+  sourceSha256: string;
+  chunkId: string;
+  evidence: string;
+}
+
+export interface EnrolledScopeRows {
+  branch?: string;
+  files: EnrolledFileRow[];
+  attempts: EnrolledAttemptRow[];
+}
+
 export class Database {
   private inner: any;
   private closed = false;
@@ -29,6 +53,62 @@ export class Database {
 
   static openReadOnly(dbPath: string): Database {
     return Database.fromNative(native.Database.openReadOnly(dbPath));
+  }
+
+  static createEnrolled(dbPath: string): Database {
+    return Database.fromNative(native.Database.createEnrolled(dbPath));
+  }
+
+  static openEnrolled(dbPath: string, readOnly: boolean): Database {
+    return Database.fromNative(native.Database.openEnrolled(dbPath, readOnly));
+  }
+
+  enrolledState(): EnrolledState {
+    return this.inner.enrolledState();
+  }
+
+  transitionEnrolled(before: EnrolledState, after: EnrolledState): void {
+    if (!this.inner.transitionEnrolled(before, after)) throw new Error("Enrolled publication changed");
+  }
+
+  enrolledScope(project: string, catalog: string): EnrolledScopeRows {
+    return this.inner.enrolledScope(project, catalog);
+  }
+
+  replaceEnrolledScope(project: string, catalog: string, scope: EnrolledScopeRows): void {
+    this.inner.replaceEnrolledScope(project, catalog, scope);
+  }
+
+  enrolledSiblingAttempts(project: string, catalog: string, id: string): string[] {
+    return this.inner.enrolledSiblingAttempts(project, catalog, id);
+  }
+
+  enrolledSlot(id: string): string | undefined {
+    return this.inner.enrolledSlot(id) ?? undefined;
+  }
+
+  insertEnrolledSlot(id: string, evidence: string): void {
+    this.inner.insertEnrolledSlot(id, evidence);
+  }
+
+  collectibleEnrolledSlots(): string[] {
+    return this.inner.collectibleEnrolledSlots();
+  }
+
+  saveEnrolledCheckpoint(epoch: string, canonicalPath: string, evidence: string): void {
+    this.inner.saveEnrolledCheckpoint(epoch, canonicalPath, evidence);
+  }
+
+  readEnrolledCheckpoint(epoch: string, canonicalPath: string): string | undefined {
+    return this.inner.readEnrolledCheckpoint(epoch, canonicalPath) ?? undefined;
+  }
+
+  clearEnrolledCheckpoints(): void {
+    this.inner.clearEnrolledCheckpoints();
+  }
+
+  hasEnrolledModelEvidence(): boolean {
+    return this.inner.hasEnrolledModelEvidence();
   }
 
   static createEmptyReadOnly(): Database {

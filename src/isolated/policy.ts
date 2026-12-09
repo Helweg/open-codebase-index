@@ -1,7 +1,7 @@
 import type { Stats } from "node:fs";
 import type { ApprovedGitState } from "../git/index.js";
 
-import { lstatSync, opendirSync, readFileSync } from "node:fs";
+import { lstatSync, opendirSync, readFileSync, realpathSync } from "node:fs";
 import * as path from "node:path";
 import { z } from "zod";
 
@@ -18,6 +18,7 @@ const policySchema = z.strictObject({
   scratch: absolutePath,
   socket: absolutePath.refine((value) => Buffer.byteLength(value) <= 107),
   allowedPeers: absolutePath,
+  enrollment: z.literal(1).optional(),
   provider: z.strictObject({
     baseUrl: z.url().refine((value) => {
       const url = new URL(value);
@@ -62,6 +63,18 @@ export function loadPolicy(file: string): IsolatedPolicy {
   const policy = policySchema.parse(JSON.parse(readAdministratorFile(file, 16_384, true)));
   if (process.getuid?.() !== policy.serviceUid || process.geteuid?.() !== policy.serviceUid) {
     throw new Error("Run only as the provisioned unprivileged service UID");
+  }
+  if (policy.enrollment === 1) {
+    for (const executable of [process.execPath, process.argv[1]]) {
+      if (!executable) throw new Error("Missing enrolled service executable");
+      administratorDirectory(path.dirname(executable));
+      const target = realpathSync(executable);
+      administratorDirectory(path.dirname(target));
+      const info = lstatSync(target);
+      if (!info.isFile() || info.uid !== 0 || info.nlink !== 1 || (info.mode & 0o022) !== 0) {
+        throw new Error("Enrolled service executable is not administrator-controlled");
+      }
+    }
   }
   const runtime = path.dirname(policy.socket);
   const protectedRoots = [policy.projectRoot, policy.gitCommonDir];

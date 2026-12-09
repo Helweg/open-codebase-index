@@ -214,30 +214,65 @@ impl InvertedIndexInner {
         true
     }
 
+    pub fn matches(&self, expected: &Self) -> bool {
+        self.term_to_chunks == expected.term_to_chunks
+            && self.chunk_tokens == expected.chunk_tokens
+            && self.total_token_count == expected.total_token_count
+            && self.legacy_chunks == expected.legacy_chunks
+    }
+
     pub fn search(&self, query: &str) -> Vec<(String, f64)> {
+        self.search_scoped(query, None)
+    }
+
+    pub fn search_scoped(&self, query: &str, scope: Option<&[String]>) -> Vec<(String, f64)> {
         let query_tokens: Vec<String> = Self::words(query).map(str::to_lowercase).collect();
         if query_tokens.is_empty() {
             return Vec::new();
         }
 
-        let mut candidate_chunks: HashSet<String> = HashSet::new();
+        let scope = scope.map(|ids| ids.iter().map(String::as_str).collect::<HashSet<_>>());
+        let mut candidate_chunks = HashSet::new();
+        let mut term_document_counts = HashMap::with_capacity(query_tokens.len());
         for token in &query_tokens {
             if let Some(chunks) = self.term_to_chunks.get(token) {
+                let mut count = 0;
                 for chunk_id in chunks {
-                    candidate_chunks.insert(chunk_id.clone());
+                    if scope
+                        .as_ref()
+                        .is_none_or(|allowed| allowed.contains(chunk_id.as_str()))
+                    {
+                        candidate_chunks.insert(chunk_id.as_str());
+                        count += 1;
+                    }
                 }
+                term_document_counts.insert(token.as_str(), count);
             }
         }
 
         let k1: f64 = 1.2;
         let b: f64 = 0.75;
-        let n = self.chunk_tokens.len() as f64;
-        let avg_doc_length = self.get_avg_doc_length();
+        let (n, avg_doc_length) = if let Some(scope) = scope {
+            let mut docs = 0;
+            let mut tokens = 0_u64;
+            for id in scope {
+                if let Some(frequencies) = self.chunk_tokens.get(id) {
+                    docs += 1;
+                    tokens += frequencies
+                        .values()
+                        .map(|count| u64::from(*count))
+                        .sum::<u64>();
+                }
+            }
+            (f64::from(docs), tokens as f64 / f64::from(docs.max(1)))
+        } else {
+            (self.chunk_tokens.len() as f64, self.get_avg_doc_length())
+        };
 
         let mut scores: Vec<(String, f64)> = Vec::new();
 
         for chunk_id in candidate_chunks {
-            let term_freq = match self.chunk_tokens.get(&chunk_id) {
+            let term_freq = match self.chunk_tokens.get(chunk_id) {
                 Some(tf) => tf,
                 None => continue,
             };
@@ -251,7 +286,7 @@ impl InvertedIndexInner {
                     continue;
                 }
 
-                let df = self.term_to_chunks.get(term).map(|s| s.len()).unwrap_or(0) as f64;
+                let df = *term_document_counts.get(term.as_str()).unwrap_or(&0) as f64;
                 let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln();
 
                 let tf_norm = (tf * (k1 + 1.0))
@@ -260,7 +295,7 @@ impl InvertedIndexInner {
             }
 
             if score > 0.0 {
-                scores.push((chunk_id, score));
+                scores.push((chunk_id.to_owned(), score));
             }
         }
 
