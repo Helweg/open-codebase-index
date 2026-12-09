@@ -1404,19 +1404,26 @@ export class Indexer {
     this.checkpointIntervalChunks = runtimeOptions.checkpointIntervalChunks;
     this.config = config;
     this.host = host;
-    if (this.isolatedGit) {
-      this.currentBranch = this.isolatedGit.branch;
-      this.baseBranch = this.isolatedGit.baseBranch;
-    } else if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.indexPath = this.getIndexPath();
     this.refreshRuntimeArtifactPaths();
     this.logger = initializeLogger(config.debug);
+  }
+
+  private selectBranchInfo(): "isolated" | "git" | "non-git" {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+      return "isolated";
+    }
+    if (isGitRepo(this.materializedProjectRoot)) {
+      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
+      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+      return "git";
+    }
+    this.currentBranch = "default";
+    this.baseBranch = "default";
+    return "non-git";
   }
 
   private getIndexPath(): string {
@@ -3990,19 +3997,13 @@ export class Indexer {
       }
     }
 
-    if (this.isolatedGit) {
-      this.currentBranch = this.isolatedGit.branch;
-      this.baseBranch = this.isolatedGit.baseBranch;
-    } else if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+    const branchSource = this.selectBranchInfo();
+    if (branchSource === "git") {
       this.logger.branch("info", "Detected git repository", {
         currentBranch: this.currentBranch,
         baseBranch: this.baseBranch,
       });
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
+    } else if (branchSource === "non-git") {
       this.logger.branch("debug", "Not a git repository, using default branch");
     }
     this.refreshRuntimeArtifactPaths();
@@ -4135,16 +4136,7 @@ export class Indexer {
       }
     }
 
-    if (this.isolatedGit) {
-      this.currentBranch = this.isolatedGit.branch;
-      this.baseBranch = this.isolatedGit.baseBranch;
-    } else if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.refreshRuntimeArtifactPaths();
     this.loadFileHashCache();
     this.indexCompatibility = { compatible: true };
@@ -7575,16 +7567,7 @@ export class Indexer {
 
   refreshBranchInfo(): void {
     const previousBranch = this.currentBranch;
-    if (this.isolatedGit) {
-      this.currentBranch = this.isolatedGit.branch;
-      this.baseBranch = this.isolatedGit.baseBranch;
-    } else if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
 
     if (this.currentBranch !== previousBranch) {
       this.refreshRuntimeArtifactPaths();
