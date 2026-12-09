@@ -276,6 +276,83 @@ impl VectorStoreInner {
         self.search_with_allowed_keys(query_vector, limit, Some(&allowed_ids))
     }
 
+    pub fn matches(&self, expected: &Self) -> Result<bool> {
+        if self.dimensions != expected.dimensions
+            || self.stored.key_to_id != expected.stored.key_to_id
+            || self.stored.metadata != expected.stored.metadata
+            || self.index.size() != expected.index.size()
+        {
+            return Ok(false);
+        }
+        let mut actual_vector = vec![0.0_f32; self.dimensions];
+        let mut expected_vector = vec![0.0_f32; self.dimensions];
+        for &id in self.stored.key_to_id.values() {
+            if self.index.get(id, &mut actual_vector)? != 1
+                || expected.index.get(id, &mut expected_vector)? != 1
+                || actual_vector != expected_vector
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    // Sharing an ANN graph cannot change an enrolled sibling's scoped results.
+    // Score exactly over its membership, not over graph traversal candidates.
+    pub fn search_scoped(
+        &self,
+        query: &[f64],
+        limit: usize,
+        keys: &[String],
+    ) -> Result<Vec<SearchResult>> {
+        if query.len() != self.dimensions {
+            return Err(anyhow!("Invalid enrolled query dimensions"));
+        }
+        let query_norm = query.iter().map(|x| x * x).sum::<f64>().sqrt();
+        if query_norm == 0.0 || !query_norm.is_finite() {
+            return Err(anyhow!("Invalid enrolled query vector"));
+        }
+        let mut vector = vec![0.0_f32; self.dimensions];
+        let mut scored = Vec::with_capacity(keys.len());
+        for key in keys {
+            let id = self
+                .stored
+                .key_to_id
+                .get(key)
+                .ok_or_else(|| anyhow!("Unbound enrolled candidate"))?;
+            if self.index.get(*id, &mut vector)? != 1 {
+                return Err(anyhow!("Unbound enrolled vector"));
+            }
+            let (dot, squared_norm) = vector.iter().zip(query).fold(
+                (0.0, 0.0),
+                |(dot, squared_norm), (&value, query)| {
+                    let value = f64::from(value);
+                    (dot + query * value, squared_norm + value * value)
+                },
+            );
+            let score = dot / (query_norm * squared_norm.sqrt());
+            if !score.is_finite() {
+                return Err(anyhow!("Invalid enrolled stored vector"));
+            }
+            scored.push((key, score));
+        }
+        let order =
+            |a: &(&String, f64), b: &(&String, f64)| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0));
+        if limit < scored.len() {
+            scored.select_nth_unstable_by(limit, order);
+            scored.truncate(limit);
+        }
+        scored.sort_unstable_by(order);
+        Ok(scored
+            .into_iter()
+            .map(|(key, score)| SearchResult {
+                id: key.clone(),
+                score,
+                metadata: self.stored.metadata[key].clone(),
+            })
+            .collect())
+    }
+
     fn search_with_allowed_keys(
         &self,
         query_vector: &[f32],
@@ -329,6 +406,13 @@ impl VectorStoreInner {
     }
 
     pub fn save(&mut self) -> Result<()> {
+        self.save_with_observation(|| Ok(()))
+    }
+
+    pub fn save_with_observation(
+        &mut self,
+        vector_written: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         self.validate_structure()?;
         self.stored.vector_fingerprint = None;
 
@@ -343,6 +427,7 @@ impl VectorStoreInner {
         self.index.save(index_path_str)?;
         let metadata_binding = Self::metadata_binding(&self.stored);
         Self::append_metadata_binding(&self.index_path, &metadata_binding)?;
+        vector_written()?;
         let fingerprint = xxhash_file(index_path_str)?;
 
         self.stored.vector_fingerprint = Some(fingerprint);

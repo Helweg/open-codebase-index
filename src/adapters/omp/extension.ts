@@ -1,9 +1,7 @@
 import { Type } from "typebox";
 
 import {
-  CODEBASE_INDEX_GUIDANCE,
-  ensureCodebaseIndexSession,
-  registerCodebaseIndexTools,
+  registerCodebaseIndexSession,
   type CodebaseIndexExtensionAPI,
   type ExtensionSchemaBuilder,
 } from "../shared/extension-core.js";
@@ -17,6 +15,7 @@ import {
  */
 export type OmpExtensionAPI = CodebaseIndexExtensionAPI & {
   typebox?: { Type?: ExtensionSchemaBuilder };
+  on(event: "session_switch", handler: () => Promise<void>): void;
   on(
     event: "before_agent_start",
     handler: (event: { systemPrompt: string[] }, ctx: { cwd: string }) => Promise<{ systemPrompt: string[] }>,
@@ -24,9 +23,10 @@ export type OmpExtensionAPI = CodebaseIndexExtensionAPI & {
 };
 
 export default function codebaseIndexOmpExtension(pi: OmpExtensionAPI): void {
-  registerCodebaseIndexTools(pi, pi.typebox?.Type ?? Type);
+  const session = registerCodebaseIndexSession(pi, pi.typebox?.Type ?? Type, true);
+  if (!session) return;
+  if (session.switchSession) pi.on("session_switch", session.switchSession);
   pi.on("before_agent_start", async (event, ctx) => {
-    await ensureCodebaseIndexSession(ctx.cwd);
-    return { systemPrompt: [...event.systemPrompt, CODEBASE_INDEX_GUIDANCE] };
+    return { systemPrompt: [...event.systemPrompt, await session.prepare(ctx.cwd)] };
   });
 }

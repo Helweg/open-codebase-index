@@ -106,6 +106,125 @@ impl Database {
     }
 
     #[napi(factory)]
+    pub fn create_enrolled(db_path: String) -> Result<Self> {
+        let conn = db::enrolled::create(std::path::Path::new(&db_path))
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        Ok(Self::from_connection(
+            conn,
+            db::CallGraphLayout::BranchSets,
+            None,
+        ))
+    }
+
+    #[napi(factory)]
+    pub fn open_enrolled(db_path: String, read_only: bool) -> Result<Self> {
+        let conn = db::enrolled::open(std::path::Path::new(&db_path), read_only)
+            .map_err(|e| Error::from_reason(e.to_string()))?;
+        let version = read_only.then(|| String::from("10"));
+        Ok(Self::from_connection(
+            conn,
+            db::CallGraphLayout::BranchSets,
+            version,
+        ))
+    }
+
+    #[napi]
+    pub fn enrolled_state(&self) -> Result<db::enrolled::State> {
+        self.with_enrolled(db::enrolled::state)
+    }
+
+    #[napi]
+    pub fn transition_enrolled(
+        &self,
+        before: db::enrolled::State,
+        after: db::enrolled::State,
+    ) -> Result<bool> {
+        self.with_enrolled(|conn| db::enrolled::transition(conn, before, after))
+    }
+
+    #[napi]
+    pub fn enrolled_scope(
+        &self,
+        project: String,
+        catalog: String,
+    ) -> Result<db::enrolled::ScopedEvidence> {
+        self.with_enrolled(|conn| db::enrolled::scoped(conn, &project, &catalog))
+    }
+
+    #[napi]
+    pub fn replace_enrolled_scope(
+        &self,
+        project: String,
+        catalog: String,
+        scope: db::enrolled::ScopedEvidence,
+    ) -> Result<()> {
+        self.with_enrolled(|conn| db::enrolled::replace_scope(conn, &project, &catalog, scope))
+    }
+
+    #[napi]
+    pub fn enrolled_sibling_attempts(
+        &self,
+        project: String,
+        catalog: String,
+        id: String,
+    ) -> Result<Vec<String>> {
+        self.with_enrolled(|conn| db::enrolled::sibling_attempts(conn, &project, &catalog, &id))
+    }
+
+    #[napi]
+    pub fn enrolled_slot(&self, id: String) -> Result<Option<String>> {
+        self.with_enrolled(|conn| db::enrolled::slot(conn, &id))
+    }
+
+    #[napi]
+    pub fn insert_enrolled_slot(&self, id: String, evidence: String) -> Result<()> {
+        self.with_enrolled(|conn| db::enrolled::insert_slot(conn, &id, &evidence))
+    }
+
+    #[napi]
+    pub fn collectible_enrolled_slots(&self) -> Result<Vec<String>> {
+        self.with_enrolled(db::enrolled::collect_slots)
+    }
+
+    #[napi]
+    pub fn save_enrolled_checkpoint(
+        &self,
+        epoch: String,
+        canonical_path: String,
+        evidence: String,
+    ) -> Result<()> {
+        self.with_enrolled(|conn| {
+            db::enrolled::checkpoint(conn, &epoch, &canonical_path, &evidence)
+        })
+    }
+
+    #[napi]
+    pub fn read_enrolled_checkpoint(
+        &self,
+        epoch: String,
+        canonical_path: String,
+    ) -> Result<Option<String>> {
+        self.with_enrolled(|conn| db::enrolled::read_checkpoint(conn, &epoch, &canonical_path))
+    }
+
+    #[napi]
+    pub fn clear_enrolled_checkpoints(&self) -> Result<()> {
+        self.with_enrolled(db::enrolled::clear_checkpoints)
+    }
+
+    #[napi]
+    pub fn has_enrolled_model_evidence(&self) -> Result<bool> {
+        self.with_enrolled(db::enrolled::has_model_evidence)
+    }
+
+    fn with_enrolled<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> db::DbResult<T>,
+    ) -> Result<T> {
+        self.with_conn(|conn| f(conn).map_err(|error| Error::from_reason(error.to_string())))
+    }
+
+    #[napi(factory)]
     pub fn create_empty_read_only() -> Result<Self> {
         let conn =
             db::create_empty_read_only_db().map_err(|e| Error::from_reason(e.to_string()))?;
@@ -619,6 +738,13 @@ impl Database {
     pub fn has_chunks_or_symbols(&self) -> Result<bool> {
         self.with_conn(|conn| {
             db::has_chunks_or_symbols(conn).map_err(|e| Error::from_reason(e.to_string()))
+        })
+    }
+
+    #[napi]
+    pub fn has_branch_chunks(&self) -> Result<bool> {
+        self.with_conn(|conn| {
+            db::has_branch_chunks(conn).map_err(|e| Error::from_reason(e.to_string()))
         })
     }
 

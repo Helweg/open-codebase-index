@@ -100,11 +100,14 @@ describe.each(["project", "global"] as const)("hybrid catalog publication (%s)",
     inputs.length = 0;
   }
 
-  async function reopen(model?: string) {
+  async function reopen(model?: string, expectedBranch?: string) {
     const indexer = createIndexer(root, scope, model);
     try {
       await indexer.initialize();
       expect(inputs).toEqual([]);
+      if (expectedBranch !== undefined) {
+        expect((await indexer.getStatus()).currentBranch).toBe(expectedBranch);
+      }
       return await indexer.search(QUERY);
     } finally {
       await indexer.close();
@@ -134,12 +137,14 @@ describe.each(["project", "global"] as const)("hybrid catalog publication (%s)",
     // Use a named Git branch so search observes catalog membership, not the
     // legacy unscoped retrieval fallback for non-Git project indexes.
     const project = path.join(root, "project");
-    execFileSync("git", ["init", "-b", "fixture"], { cwd: project });
+    const env = { ...process.env };
+    delete env.GIT_DIR;
+    execFileSync("git", ["init", "-b", "fixture"], { cwd: project, env });
     execFileSync("git", [
       "-c", "user.name=Test", "-c", "user.email=test@example.invalid",
       "-c", "commit.gpgsign=false", "-c", `core.hooksPath=${path.join(root, "no-hooks")}`,
       "commit", "--allow-empty", "-m", "fixture",
-    ], { cwd: project });
+    ], { cwd: project, env });
     await seed();
     withDatabase(false, (db) => {
       // A valid older record gives the attempted publication an observable difference.
@@ -156,7 +161,7 @@ describe.each(["project", "global"] as const)("hybrid catalog publication (%s)",
       version: "1",
     });
     expect(snapshot()).toEqual(before);
-    const results = await reopen();
+    const results = await reopen(undefined, "fixture");
     expect(results.map(({ name }) => name)).toEqual([QUERY]);
     expect(inputs).toEqual([QUERY]);
     expect(snapshot()).toEqual(before);

@@ -52,6 +52,7 @@ import {
 } from "../../tools/context.js";
 import { resolveCodebaseEditContext } from "../../tools/edit-context.js";
 import { registerCallGraphTools } from "./call-graph.js";
+import { registerIsolatedExtension } from "./isolated-extension.js";
 import { configureBackgroundWorker, stopBackgroundWorker, waitForBackgroundWorkerStart } from "../../utils/background-worker.js";
 import { isHomeDirectory, startAutoIndexForBackgroundWorker, stopAutoIndexForBackgroundWorker } from "../../utils/auto-index.js";
 import { hasProjectMarker } from "../../utils/files.js";
@@ -571,6 +572,34 @@ export function registerCodebaseIndexTools(pi: CodebaseIndexExtensionAPI, schema
   });
 }
 
+export interface CodebaseIndexSession {
+  prepare(cwd: string): Promise<string>;
+  switchSession?(): Promise<void>;
+}
+
+/** Select the session's tool surface before registering any standalone hooks. */
+export function registerCodebaseIndexSession(
+  pi: CodebaseIndexExtensionAPI,
+  schema: ExtensionSchemaBuilder,
+  omp = false,
+): CodebaseIndexSession | undefined {
+  const { OCBI_ISOLATED_MODE: mode, OCBI_ISOLATED_PROJECT: project, OCBI_ISOLATED_SOCKET: socket } = process.env;
+  if (mode === "mcp" && omp && project === undefined && socket === undefined) return;
+  if (mode !== undefined || project !== undefined || socket !== undefined) {
+    if (mode !== "native" || !project || !socket) {
+      throw new Error("Invalid OCBI isolated registration: native mode requires an explicit project and socket; omp MCP mode must omit both.");
+    }
+    return registerIsolatedExtension(pi, schema, project, socket);
+  }
+  registerCodebaseIndexTools(pi, schema);
+  return {
+    async prepare(cwd: string): Promise<string> {
+      await ensureCodebaseIndexSession(cwd);
+      return CODEBASE_INDEX_GUIDANCE;
+    },
+  };
+}
+
 /**
  * Builds a host extension factory that registers the shared codebase-index
  * tool surface. `options.schema` lets a host supply its own TypeBox-compatible
@@ -581,16 +610,17 @@ export function createCodebaseIndexExtension(
 ): (pi: ExtensionAPI) => void {
   const schema = options.schema ?? Type;
   return (pi: ExtensionAPI) => {
-    registerCodebaseIndexTools(pi, schema);
+    const session = registerCodebaseIndexSession(pi, schema);
+    if (!session) return;
     pi.on("before_agent_start", async (event, ctx) => {
-      await ensureCodebaseIndexSession(projectRoot(ctx));
+      const guidance = await session.prepare(projectRoot(ctx));
       // Additive sections keep later extensions visible instead of freezing a prompt override.
       const sections = event.systemPromptOptions?.sections;
       if (sections) {
-        sections.codebase_index_guidance = CODEBASE_INDEX_GUIDANCE;
+        sections.codebase_index_guidance = guidance;
         return;
       }
-      return { systemPrompt: `${event.systemPrompt}\n\n${CODEBASE_INDEX_GUIDANCE}` };
+      return { systemPrompt: `${event.systemPrompt}\n\n${guidance}` };
     });
   };
 }

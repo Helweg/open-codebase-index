@@ -1,5 +1,5 @@
 import type { Stats } from "fs";
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
+import { existsSync, readFileSync, readdirSync, realpathSync, statSync, writeFileSync, renameSync, unlinkSync, mkdirSync, promises as fsPromises } from "fs";
 import * as path from "path";
 import { performance } from "perf_hooks";
 import { execFile } from "child_process";
@@ -36,7 +36,7 @@ import {
 } from "../native/index.js";
 import type { ParsedFile, SymbolData, CallEdgeData, PathHopData, ReachabilityData, CommunityData, CommunityCouplingData, CentralityData } from "../native/index.js";
 import type { BranchCallSet } from "../native/types.js";
-import { getBranchOrDefault, getBaseBranch, isGitRepo } from "../git/index.js";
+import { getBranchOrDefault, getBaseBranch, isGitRepo, type ApprovedGitState } from "../git/index.js";
 import { isFullGitCommit, resolveLocalGitCommit, withMaterializedBranch } from "../git/branch-materialization.js";
 import type { HostMode } from "../config/host.js";
 import { isProjectIndexPathOwnedByProject, resolveProjectIndexPath } from "../config/paths.js";
@@ -140,6 +140,8 @@ import {
 } from "./call-graph-refresh.js";
 import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments } from "../documents/prepare.js";
 import { PdfExtractionError } from "../documents/pdf.js";
+import { enrolledFreshness, publishEnrolledSelection, validateEnrolledScope, type EnrolledChunk } from "./enrolled-evidence.js";
+import { evidenceDigest, EnrolledPublicationError, type EnrolledStore } from "./enrolled-store.js";
 import {
   prepareScipTypeScriptEnrichment,
   type PreparedScipEnrichment,
@@ -451,6 +453,10 @@ export interface IndexerRuntimeOptions {
   indexPath?: string;
   /** Read-only SQLite source override. Vector and keyword artifacts remain at indexPath. */
   readOnlyDatabasePath?: string;
+  /** Source and Git state validated by the isolated service for this operation. */
+  isolatedGit?: ApprovedGitState;
+  /** Administrator-enrolled store. Only the isolated service may select it. */
+  enrolledStore?: EnrolledStore;
   /** Internal test and benchmark override. Production uses the fixed limits. */
   fileBatchLimits?: FileBatchLimits;
   /** Internal test and benchmark override. Production uses a fixed default. */
@@ -958,6 +964,7 @@ export function buildSymbolDefinitionLane(
   fallbackCandidates: RankedCandidate[],
   prioritizeSourcePaths: boolean = classifyQueryIntentRaw(query) === "source",
   allowNonSourcePaths: boolean = false,
+  publishedText: boolean = false,
 ): RankedCandidate[] {
   if (!prioritizeSourcePaths) {
     return [];
@@ -1011,6 +1018,7 @@ export function buildSymbolDefinitionLane(
           name: chunk.name ?? undefined,
           language: chunk.language,
           hash: chunk.contentHash,
+          ...(publishedText && chunk.sourceText !== undefined ? { sourceText: chunk.sourceText } : {}),
           ...metadataFromBlame(blameFromChunkData(chunk)),
         },
       });
@@ -1347,6 +1355,9 @@ export class Indexer {
   private readonly expectedCommitOverride: string | undefined;
   private readonly indexPathOverride: string | undefined;
   private readonly readOnlyDatabasePathOverride: string | undefined;
+  private readonly isolatedGit: ApprovedGitState | undefined;
+  private readonly enrolledStore: EnrolledStore | undefined;
+  private enrolledReader = false;
   private readonly projectIdentityHash: string;
   private indexPath: string;
   private store: VectorStore | null = null;
@@ -1396,20 +1407,37 @@ export class Indexer {
     this.expectedCommitOverride = runtimeOptions.expectedCommit?.toLowerCase();
     this.indexPathOverride = runtimeOptions.indexPath;
     this.readOnlyDatabasePathOverride = runtimeOptions.readOnlyDatabasePath;
+    this.isolatedGit = runtimeOptions.isolatedGit;
+    this.enrolledStore = runtimeOptions.enrolledStore;
+    if (this.enrolledStore && (!this.isolatedGit || config.scope !== "global" || config.indexing.mode !== "hybrid" ||
+        config.knowledgeBases.length || runtimeOptions.materializedProjectRoot || runtimeOptions.branchName ||
+        runtimeOptions.catalogIdentity || runtimeOptions.readOnlyDatabasePath || runtimeOptions.expectedCommit)) {
+      throw new Error("Enrolled stores require the approved isolated global hybrid route");
+    }
     this.fileBatchLimits = runtimeOptions.fileBatchLimits;
     this.checkpointIntervalChunks = runtimeOptions.checkpointIntervalChunks;
     this.config = config;
     this.host = host;
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.indexPath = this.getIndexPath();
     this.refreshRuntimeArtifactPaths();
     this.logger = initializeLogger(config.debug);
+  }
+
+  private selectBranchInfo(): "isolated" | "git" | "non-git" {
+    if (this.isolatedGit) {
+      this.currentBranch = this.isolatedGit.branch;
+      this.baseBranch = this.isolatedGit.baseBranch;
+      return "isolated";
+    }
+    if (isGitRepo(this.materializedProjectRoot)) {
+      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
+      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+      return "git";
+    }
+    this.currentBranch = "default";
+    this.baseBranch = "default";
+    return "non-git";
   }
 
   private getIndexPath(): string {
@@ -1623,6 +1651,7 @@ export class Indexer {
     callback: (recoveredOwners: readonly IndexLockOwner[]) => Promise<T>,
     signal?: AbortSignal,
   ): Promise<T> {
+    if (this.enrolledStore) throw new Error("Legacy maintenance is unavailable on enrolled stores");
     throwIfOperationAborted(signal);
     this.refreshBranchInfo();
     const lease = acquireIndexLock(this.indexPath, operation, {
@@ -2102,7 +2131,7 @@ export class Indexer {
 
   private getBranchCatalogKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2116,7 +2145,7 @@ export class Indexer {
 
   private getBranchCatalogCleanupKeys(): string[] {
     const primary = this.getBranchCatalogKey();
-    if (this.config.scope !== "global") {
+    if (this.config.scope !== "global" || this.isolatedGit) {
       return [primary];
     }
 
@@ -2195,11 +2224,26 @@ export class Indexer {
   }
 
   private isFileInCurrentScope(filePath: string, roots: string[]): boolean {
+    if (this.isolatedGit) {
+      if (!path.isAbsolute(filePath) || path.resolve(filePath) !== filePath || !roots.some((root) => isPathWithinRoot(filePath, root))) {
+        return false;
+      }
+      try {
+        return realpathSync(filePath) === filePath;
+      } catch (error) {
+        // Keep ownership of deleted paths so ordinary indexing can retire their rows.
+        // The isolated service validates the full administrator-owned tree before dispatch.
+        return (error as NodeJS.ErrnoException).code === "ENOENT";
+      }
+    }
     const canonicalFilePath = this.getCanonicalStoredFilePath(filePath);
     return roots.some((root) => isPathWithinRoot(canonicalFilePath, root));
   }
 
   private isFileInProjectRoot(filePath: string, projectRoot = this.projectRoot): boolean {
+    if (this.isolatedGit) {
+      return this.isFileInCurrentScope(filePath, [projectRoot]);
+    }
     return isPathWithinRoot(
       this.getCanonicalStoredFilePath(filePath),
       this.getCanonicalPath(projectRoot),
@@ -3482,6 +3526,7 @@ export class Indexer {
   }
 
   async initialize(): Promise<void> {
+    if (this.enrolledStore && !this.enrolledReader) throw new Error("An enrolled reader requires a publication observation");
     if (this.initializationPromise) {
       await this.initializationPromise;
     }
@@ -3952,6 +3997,11 @@ export class Indexer {
           );
           this.database = Database.createEmptyReadOnly();
         }
+        // A shared catalog can have published chunks even when this branch is unregistered.
+        if (this.isolatedGit && !vectorStoreExists && !vectorMetadataExists &&
+            this.database.hasBranchChunks()) {
+          this.recordReadIssue("vectors", vectorReadFailureMessage);
+        }
       } else {
         this.database = Database.createEmptyReadOnly();
         if (this.store.count() > 0) {
@@ -3963,16 +4013,13 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
+    const branchSource = this.selectBranchInfo();
+    if (branchSource === "git") {
       this.logger.branch("info", "Detected git repository", {
         currentBranch: this.currentBranch,
         baseBranch: this.baseBranch,
       });
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
+    } else if (branchSource === "non-git") {
       this.logger.branch("debug", "Not a git repository, using default branch");
     }
     this.refreshRuntimeArtifactPaths();
@@ -4105,13 +4152,7 @@ export class Indexer {
       }
     }
 
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
     this.refreshRuntimeArtifactPaths();
     this.loadFileHashCache();
     this.indexCompatibility = { compatible: true };
@@ -4612,6 +4653,10 @@ export class Indexer {
     readIssues: readonly IndexReadIssue[];
     compatibility: IndexCompatibility;
   }> {
+    if (this.enrolledStore) {
+      if (!this.enrolledReader) throw new Error("An enrolled reader requires a publication observation");
+      return { ...this.requireLoadedIndexState(), readIssues: [], compatibility: this.checkCompatibility() };
+    }
     this.refreshBranchInfo();
     let initializedReader = false;
     while (true) {
@@ -4861,8 +4906,135 @@ export class Indexer {
     return { filesCount, chunksCount, tokensToEmbed };
   }
 
+  private enrolledContract(info: ConfiguredProviderInfo, model = info.modelInfo.model): string {
+    return evidenceDigest(JSON.stringify([
+      this.config.customProvider?.baseUrl, info.provider, model, info.modelInfo.dimensions,
+      getSafeEmbeddingChunkTokenLimit(info), EMBEDDING_STRATEGY_VERSION,
+    ]));
+  }
+
+  private enrolledSelectionPolicy(): string {
+    return evidenceDigest(JSON.stringify({
+      version: 1, pdf: PDF_EXTRACTION_VERSION, indexing: this.config.indexing,
+      include: this.config.include, additionalInclude: this.config.additionalInclude, exclude: this.config.exclude,
+    }));
+  }
+
+  private async discoverEnrolledFiles(signal: AbortSignal | undefined): Promise<CollectFilesResult> {
+    const selection = await this.discoverSourceFiles(signal, undefined);
+    const roots = [this.getCanonicalPath(this.projectRoot)];
+    for (const { path } of selection.files) {
+      if (!this.isFileInCurrentScope(path, roots)) throw new EnrolledPublicationError("unapproved_enrolled_source", null);
+    }
+    return selection;
+  }
+
+  async withEnrolledRead<T>(observe: () => Promise<T>): Promise<T> {
+    if (!this.enrolledStore) return observe();
+    return this.enrolledStore.read(async ({ database, store, invertedIndex }, contract) => {
+      const info = await resolveConfiguredEmbeddingProvider(this.config);
+      if (!info || (contract !== null && contract !== this.enrolledContract(info))) {
+        throw new EnrolledPublicationError("incompatible_enrolled_reader_contract", null);
+      }
+      this.database = database;
+      this.store = store;
+      this.invertedIndex = invertedIndex;
+      this.configuredProviderInfo = info;
+      this.provider = createEmbeddingProvider(info, false);
+      this.indexCompatibility = this.validateIndexCompatibility(info);
+      this.enrolledReader = true;
+      try {
+        return await observe();
+      } finally {
+        this.enrolledReader = false;
+        this.resetLoadedIndexState();
+      }
+    });
+  }
+
+  private async enrolledIndex(signal: AbortSignal): Promise<IndexStats> {
+    const enrolled = this.enrolledStore!;
+    const owner = this.getCanonicalPath(this.projectRoot);
+    const catalog = this.getBranchCatalogKey();
+    const info = await resolveConfiguredEmbeddingProvider(this.config);
+    if (!info) throw new EnrolledPublicationError("missing_enrolled_provider", null);
+    const provider = createEmbeddingProvider(info, false);
+    const maxTokens = getSafeEmbeddingChunkTokenLimit(info);
+    const { linesPerChunk, maxChunksPerFile, fallbackToTextOnMaxChunks, semanticOnly } = this.config.indexing;
+    const policy = this.enrolledSelectionPolicy();
+    return enrolled.write(owner, catalog, async (publication) => {
+      const { database } = publication;
+      const contract = this.enrolledContract(info);
+      if (publication.previousContract !== null && publication.previousContract !== contract) {
+        const priorModel = database.getMetadata("index.embeddingModel");
+        // Only a model change is eligible; the endpoint, provider, dimensions,
+        // preparation budget and strategy must reproduce the existing contract.
+        if (!priorModel || publication.previousContract !== this.enrolledContract(info, priorModel)) {
+          throw new EnrolledPublicationError("incompatible_enrolled_contract", publication.previousRevision);
+        }
+      }
+      return publishEnrolledSelection(publication, {
+        owner, catalog, policy, contract, commit: this.isolatedGit!.commit,
+        discovery: await this.discoverEnrolledFiles(signal), signal,
+        prepare: async (file, bytes): Promise<EnrolledChunk[]> => {
+          let prepared;
+          try {
+            prepared = await prepareDocument(file, bytes, linesPerChunk, signal, maxChunksPerFile);
+          } catch (error) {
+            if (error instanceof PdfExtractionError && error.details.code === "NO_EXTRACTABLE_TEXT") return [];
+            throw error;
+          }
+          if (prepared.parseFailed) throw new Error("Source preparation failed");
+          const chunks = prepared.kind === "source" && fallbackToTextOnMaxChunks &&
+              !isMarkupFilePath(file) && prepared.chunks.length > maxChunksPerFile
+            ? parseFileAsText(file, bytes.toString("utf8"), linesPerChunk)
+            : prepared.chunks;
+          const result = selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly).map((chunk) => {
+            const chunkId = chunk.documentLocation
+              ? generatePreparedChunkId(file, chunk, hashContent)
+              : generateChunkId(file, chunk);
+            const contentHash = generateChunkHash(chunk);
+            const { startLine, endLine, chunkType, name, language, content, documentLocation } = chunk;
+            return {
+              row: {
+                chunkId, contentHash, filePath: file, startLine, endLine, nodeType: chunkType, name, language,
+                documentKind: documentLocation?.kind, pageStart: documentLocation?.pageStart, pageEnd: documentLocation?.pageEnd, sourceText: content,
+              },
+              metadata: { filePath: file, startLine, endLine, chunkType, name, language, hash: contentHash, documentLocation, sourceText: content },
+              texts: createEmbeddingTexts(chunk, file, maxTokens),
+            };
+          });
+          return deduplicateLastById(result.map((chunk) => ({ id: chunk.row.chunkId, chunk }))).map(({ chunk }) => chunk);
+        },
+        embed: async ({ texts }) => {
+          const { embeddings, totalTokensUsed } = await provider.embedBatch(texts, { signal });
+          return { vector: poolEmbeddingVectors(embeddings, texts.map(estimateTokens)), tokensUsed: totalTokensUsed };
+        },
+        saveMarkers: (sealed, prepared) => {
+          this.saveIndexCompatibilityMetadata(database, info);
+          this.saveBranchCommit(database, this.isolatedGit!.commit);
+          const force = this.getProjectForceReembedMetadataKey();
+          const finalized = this.getProjectMigrationFinalizedMetadataKey();
+          if (sealed) {
+            database.setMetadata(this.getProjectEmbeddingStrategyMetadataKey(), EMBEDDING_STRATEGY_VERSION);
+            database.setMetadata(finalized, "true");
+            database.deleteMetadata(force);
+          } else if (prepared && database.getMetadata(force) === "true") {
+            database.setMetadata(finalized, "true");
+          } else if (!prepared) {
+            database.deleteMetadata(finalized);
+          }
+          const now = new Date().toISOString();
+          if (!database.getMetadata("index.createdAt")) database.setMetadata("index.createdAt", now);
+          database.setMetadata("index.updatedAt", now);
+        },
+      });
+    });
+  }
+
   async index(onProgress?: ProgressCallback, options: IndexOperationOptions = {}): Promise<IndexStats> {
     throwIfOperationAborted(options.signal);
+    if (this.enrolledStore) return this.enrolledIndex(options.signal ?? new AbortController().signal);
     return this.withIndexMutationLease("index", async (recoveredOwners) => {
       throwIfOperationAborted(options.signal);
       return this.indexUnlocked(
@@ -4947,9 +5119,11 @@ export class Indexer {
       ? hashContent(`${Date.now()}:${Math.random()}:${this.getBranchCatalogKey()}`)
       : null;
     throwIfOperationAborted(signal);
-    const materializedCommit = isGitRepo(this.materializedProjectRoot)
-      ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
-      : null;
+    const materializedCommit = this.isolatedGit
+      ? this.isolatedGit.commit
+      : isGitRepo(this.materializedProjectRoot)
+        ? await resolveLocalGitCommit(this.materializedProjectRoot, "HEAD", signal)
+        : null;
     if (this.expectedCommitOverride && materializedCommit !== this.expectedCommitOverride) {
       throw new Error(
         `Materialized repository HEAD ${materializedCommit ?? "did not resolve"}; expected ${this.expectedCommitOverride}.`,
@@ -5271,7 +5445,7 @@ export class Indexer {
     const allSymbolIds = new Set<string>();
     const failedChunkIds = new Set<string>();
     const retryableChunksWithExistingData = new Set<string>();
-    const gitBlameEnabled = this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
+    const gitBlameEnabled = !this.isolatedGit && this.config.indexing.gitBlame.enabled && isGitRepo(this.materializedProjectRoot);
     let backfilledBlameMetadata = false;
 
     for (const filePath of unchangedFilePaths) {
@@ -5451,11 +5625,19 @@ export class Indexer {
                 this.config.indexing.maxChunksPerFile,
               )
               : preparedByPath.get(descriptor.storedPath);
-            if (!prepared) return null;
+            if (!prepared) {
+              if (this.isolatedGit) {
+                currentFileHashes.delete(descriptor.storedPath);
+                stats.parseFailures.push(descriptor.storedPath);
+              }
+              return null;
+            }
             return { prepared, descriptor, sourceContent: prepared.kind === "source" ? Buffer.from(bytes).toString("utf-8") : "" };
           } catch (error) {
             if (isOperationInterruption(error)) throw error;
-            if (error instanceof PdfExtractionError && error.details.code === "PARSER_UNAVAILABLE") {
+            const pdfErrorCode = error instanceof PdfExtractionError ? error.details.code : undefined;
+            if (this.isolatedGit && pdfErrorCode === "NO_EXTRACTABLE_TEXT") return null;
+            if (this.isolatedGit || pdfErrorCode === "PARSER_UNAVAILABLE") {
               // Omit freshness so the next run retries even after reopening.
               currentFileHashes.delete(descriptor.storedPath);
             }
@@ -5490,10 +5672,11 @@ export class Indexer {
           const descriptor = entry.descriptor;
           const sourceContent = entry.sourceContent;
           if (forceScopedReembed && parsed.parseFailed) scopedReembedInputFailed = true;
+          if (this.isolatedGit && parsed.parseFailed) currentFileHashes.delete(descriptor.storedPath);
 
           if (
             parsed.parseFailed === true
-            || (parsed.chunks.length === 0 && !isMarkupFilePath(parsed.path))
+            || (!this.isolatedGit && parsed.chunks.length === 0 && !isMarkupFilePath(parsed.path))
           ) {
             stats.parseFailures.push(path.isAbsolute(parsed.path)
               ? path.relative(this.projectRoot, parsed.path)
@@ -6257,6 +6440,20 @@ export class Indexer {
     const allBranches = new Set(database.getAllBranches());
     const activeCatalogKey = this.getBranchCatalogKey();
     const activeCatalogChunkCount = new Set(branchCatalogKeys.flatMap((key) => database.getBranchChunkIds(key))).size;
+    if (this.enrolledStore) {
+      const owned = database.getMetadata("schema_version") === "10"
+        ? validateEnrolledScope(database.enrolledScope(this.getCanonicalPath(this.projectRoot), activeCatalogKey))
+        : { registered: false, sealed: false };
+      if ((!owned.registered && activeCatalogChunkCount > 0) ||
+          (owned.registered && !owned.sealed && activeCatalogChunkCount === 0)) {
+        throw new EnrolledPublicationError("unreadable_enrolled_branch", null);
+      }
+      return {
+        state: activeCatalogChunkCount > 0 ? "ready" : owned.registered ? "empty" : "missing",
+        activeCatalogChunkCount,
+        registeredCatalog: owned.registered,
+      };
+    }
     // Empty branches have no membership rows. Successful indexing still leaves
     // a branch-scoped migration marker, so absence and known-empty differ.
     const registeredCatalog = allBranches.has(activeCatalogKey)
@@ -6393,6 +6590,10 @@ export class Indexer {
     shouldPrefilterByBranch: boolean,
     temporalChunkIds: Set<string> | null,
   ): RankedCandidate[] {
+    if (this.enrolledStore && branchChunkIds) {
+      const selected = this.intersectChunkIdSets(branchChunkIds, temporalChunkIds)!;
+      return selected.size === 0 ? [] : store.searchScoped(embedding, initialLimit, [...selected]);
+    }
     const availableCount = temporalChunkIds?.size ?? store.count();
     if (availableCount === 0) return [];
     const allowedIds = temporalChunkIds === null ? undefined : Array.from(temporalChunkIds);
@@ -6426,6 +6627,7 @@ export class Indexer {
 
     const searchStartTime = performance.now();
 
+    if (this.enrolledStore && this.getBranchReadiness(database).activeCatalogChunkCount === 0) return [];
     if ((isStructural ? invertedIndex.getDocumentCount() : requireLoadedCapability(store, "vector store").count()) === 0) {
       this.logger.search("debug", "Search on empty index", { query });
       return [];
@@ -6473,7 +6675,7 @@ export class Indexer {
         );
       }
     } catch (error) {
-      if (isOperationInterruption(error)) throw error;
+      if (this.isolatedGit || isOperationInterruption(error)) throw error;
       throwIfOperationAborted(options?.signal);
       this.logger.warn("Query embedding failed; falling back to keyword-only search", {
         query,
@@ -6516,6 +6718,7 @@ export class Indexer {
 
     const isAllowedCandidate = (candidate: RankedCandidate): boolean =>
       matchesHardSearchFilters(candidate, options, this.projectRoot)
+      && (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath))
       && (options?.definitionIntent !== true || candidate.metadata.documentLocation?.kind !== "pdf");
     const functionWrappers = options?.chunkType === "function"
       ? new FunctionWrapperFilter(
@@ -6603,11 +6806,13 @@ export class Indexer {
             (options.directory?.trim().length ?? 0) > 0 ||
             (options.fileType?.trim().length ?? 0) > 0
           ),
+          this.enrolledStore !== undefined,
         )
       : [];
 
     const minScore = this.config.search.minScore;
     const passesFinalFilters = (candidate: RankedCandidate): boolean =>
+      (!this.isolatedGit || this.isFileInProjectRoot(candidate.metadata.filePath)) &&
       matchesSearchFilters(candidate, options, minScore, this.projectRoot);
     // Identifier lanes can restore a suppressed row, and with deterministic
     // reranking disabled even the source-intent hybrid lane can carry both.
@@ -6679,7 +6884,7 @@ export class Indexer {
 
     let identifierFallback: RankedCandidate[] = [];
     if (!options?.definitionIntent && filtered.length === 0 && identifierHints.length > 0) {
-      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true)
+      const candidates = buildSymbolDefinitionLane(query, database, branchChunkIds, branchSymbolIds, maxResults, union, true, false, this.enrolledStore !== undefined)
         .filter(passesFinalFilters);
       if (functionWrappers) {
         // This fresh DB lane has not gone through hybrid duplicate handling.
@@ -6737,7 +6942,12 @@ export class Indexer {
         let contextEndLine = r.metadata.endLine;
         const resolvedFilePath = this.resolveStoredFilePath(r.metadata.filePath);
 
-        if (!metadataOnly && this.config.search.includeContext && r.metadata.documentLocation) {
+        if (!metadataOnly && this.config.search.includeContext && this.enrolledStore) {
+          // Published text only: the durable chunk row holds the bytes that were indexed.
+          const sourceText = r.metadata.sourceText ?? database.getChunk(r.id)?.sourceText;
+          if (sourceText === undefined) throw new EnrolledPublicationError("unproven_search_content", null);
+          content = sourceText;
+        } else if (!metadataOnly && this.config.search.includeContext && r.metadata.documentLocation) {
           content = r.metadata.sourceText ?? "[Extracted PDF text unavailable]";
         } else if (!metadataOnly && this.config.search.includeContext) {
           try {
@@ -6792,7 +7002,9 @@ export class Indexer {
       shouldPrefilterByBranch ? branchChunkIds : null,
       temporalChunkIds,
     );
-    const nativeScores = indexedMetadata ? invertedIndex.search(query, normalizedLimit) : undefined;
+    const nativeScores = this.enrolledStore && allowedChunkIds
+      ? invertedIndex.searchScoped(query, normalizedLimit, [...allowedChunkIds])
+      : indexedMetadata ? invertedIndex.search(query, normalizedLimit) : undefined;
     if (nativeScores && nativeScores.size >= normalizedLimit) onCandidateCap?.();
     const scoreEntries = nativeScores
       ? Array.from(nativeScores).filter(([chunkId]) => !allowedChunkIds || allowedChunkIds.has(chunkId))
@@ -6848,7 +7060,7 @@ export class Indexer {
         if (isStructural) indexedChunkCount = database.getChunkCount();
         const hasBranchData = branchReadiness.activeCatalogChunkCount > 0
           || (branchReadiness.state === "legacy" && indexedChunkCount > 0);
-        migrationRequired = hasBranchData && !this.areBranchMigrationVersionsCurrent(database);
+        migrationRequired = !this.enrolledStore && hasBranchData && !this.areBranchMigrationVersionsCurrent(database);
       } catch (error) {
         const message = this.getDatabaseReadIssueMessage();
         statusReadIssues.push(this.createReadIssue("database", message));
@@ -6861,7 +7073,7 @@ export class Indexer {
     const readinessWarning = (!branchReadiness || branchReadiness.state === "ready" || branchReadiness.state === "legacy")
       ? ""
       : branchReadiness.warning ?? "";
-    const checkoutBranch = this.branchNameOverride ? undefined : getBranchOrDefault(this.materializedProjectRoot);
+    const checkoutBranch = this.branchNameOverride ? undefined : this.isolatedGit?.branch ?? getBranchOrDefault(this.materializedProjectRoot);
     const checkoutMismatch = checkoutBranch !== undefined && checkoutBranch !== this.currentBranch;
     const checkoutWarning = checkoutMismatch
       ? `This reader targets branch "${this.currentBranch}", but the checkout is "${checkoutBranch}". Restart the host or run index_codebase normally to refresh branch state before relying on retrieval.`
@@ -6873,6 +7085,7 @@ export class Indexer {
       .filter((message) => message.length > 0)
       .join(" ");
     const hasBlockingReadIssue = statusReadIssues.some((issue) => issue.blocking);
+    if (this.isolatedGit && hasBlockingReadIssue) throw new Error("Isolated catalog backing storage is unavailable");
     const indexed = indexedChunkCount > 0
       && !hasBlockingReadIssue
       && !checkoutMismatch
@@ -6900,6 +7113,19 @@ export class Indexer {
 
   async getIndexFreshness(options: IndexOperationOptions = {}): Promise<IndexFreshnessResult> {
     throwIfOperationAborted(options.signal);
+    if (this.enrolledStore) {
+      return this.withEnrolledRead(async () => {
+        const { database, compatibility } = await this.ensureInitialized();
+        if (database.getMetadata("schema_version") !== "10") return { readable: false, current: false, reason: "missing" };
+        if (!compatibility.compatible) return { readable: true, current: false, reason: "incompatible" };
+        return enrolledFreshness(
+          database.enrolledScope(this.getCanonicalPath(this.projectRoot), this.getBranchCatalogKey()),
+          await this.discoverEnrolledFiles(options.signal),
+          { policy: this.enrolledSelectionPolicy(), commit: this.isolatedGit!.commit },
+          options.signal,
+        );
+      });
+    }
     await options.setPhase?.("scanning");
     await options.heartbeat?.();
     throwIfOperationAborted(options.signal);
@@ -7394,6 +7620,10 @@ export class Indexer {
   }
 
   async retryFailedBatches(): Promise<{ succeeded: number; failed: number; remaining: number }> {
+    if (this.enrolledStore) {
+      const stats = await this.enrolledIndex(new AbortController().signal);
+      return { succeeded: stats.indexedChunks, failed: stats.failedChunks, remaining: stats.failedChunks };
+    }
     if (this.config.indexing.mode === "structural") {
       return { succeeded: 0, failed: 0, remaining: 0 };
     }
@@ -7492,6 +7722,12 @@ export class Indexer {
   }
 
   getFailedBatchesCount(): number {
+    if (this.enrolledStore) {
+      if (!this.enrolledReader || !this.database) throw new Error("Retry counts require an enrolled publication observation");
+      return this.database.getMetadata("schema_version") === "10"
+        ? validateEnrolledScope(this.database.enrolledScope(this.getCanonicalPath(this.projectRoot), this.getBranchCatalogKey())).failedBatches
+        : 0;
+    }
     const roots = this.config.scope === "global" ? this.getScopedRoots() : null;
     const latestById = new Map<string, FailedChunkRecordMetadata>();
     for (const batch of this.loadSerializedFailedBatches()) {
@@ -7528,13 +7764,7 @@ export class Indexer {
 
   refreshBranchInfo(): void {
     const previousBranch = this.currentBranch;
-    if (isGitRepo(this.materializedProjectRoot)) {
-      this.currentBranch = this.branchNameOverride ?? getBranchOrDefault(this.materializedProjectRoot);
-      this.baseBranch = getBaseBranch(this.materializedProjectRoot);
-    } else {
-      this.currentBranch = "default";
-      this.baseBranch = "default";
-    }
+    this.selectBranchInfo();
 
     if (this.currentBranch !== previousBranch) {
       this.refreshRuntimeArtifactPaths();

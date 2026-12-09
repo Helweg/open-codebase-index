@@ -11,6 +11,16 @@ const moduleUrl = import.meta.url ?? pathToFileURL(__filename).href;
 if (isCliEntrypoint(moduleUrl, process.argv[1])) {
   void (async () => {
     const command = process.argv[2];
+    if (command === "isolated-relay" || command === "isolated-service") {
+      // Select a packaged entry at runtime: the relay must not load the native service or local engine.
+      const extension = moduleUrl.endsWith(".ts") ? "ts" : "js";
+      const entry = command === "isolated-relay" ? "isolated-relay" : "isolated-service";
+      const worker = await import(new URL(`./${entry}.${extension}`, moduleUrl).href) as {
+        run(args: string[]): Promise<void>;
+      };
+      await worker.run(process.argv.slice(3));
+      return;
+    }
     if (command === "history") {
       process.exitCode = await runHistoryCli(process.argv.slice(3), process.cwd());
       return;
@@ -43,6 +53,8 @@ Options:
                            status/clear also work without the native addon
 
 Commands:
+  isolated-relay           Explicit project-bound Linux MCP stdio relay
+  isolated-service         Administrator-provisioned Linux project service
   index                    Index the project or estimate indexing cost
   eval                     Run or compare retrieval evaluations
   visualize                Export an interactive call-graph visualization

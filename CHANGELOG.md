@@ -7,13 +7,25 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Opt-in Linux x64 isolated service and MCP stdio relay for catalog status, incremental indexing, and scoped search across Linux UIDs. Standalone commands keep their existing behavior.
+- Route `ocbi` and `cbi` catalog status, ordinary indexing, and scoped search to an explicitly selected Linux x64 isolated service without loading local configuration or falling back to a local index.
+- Opt-in native Pi and omp tools for the same three isolated operations, with fixed project binding and no local indexing or watching. An omp MCP-only launch can leave the native extension installed without enabling its tools or hooks.
+- Isolated status keeps `indexed` and `branchReadiness`; an unreadable catalog or an unavailable search embedding provider returns an error. Incomplete incremental indexing is reported with counts on all three routed surfaces.
+- Opt-in schema-10 stores for the isolated Linux service keep project- and branch-owned retries and raw-byte selection evidence in SQLite. Interrupted hybrid publication returns only verified results or an error; standalone stores remain schema 9. Enrolled routes select PDFs regardless of extension case and log the loaded revision and safe next action when refusing an incompatible write contract.
+
 ### Fixed
 
 - **Function search filter**: Include TypeScript function declarations and Python free functions in code search and similarity search without rebuilding existing indexes. Preserve normal ranking; add a named TypeScript expression alongside its enclosing export only when indexed syntax proves they are distinct despite sharing a name and range and the result limit leaves a whole slot. Recover split export continuations whose opening window was dropped when the original parser input can be authenticated. Missing, stale, or oversized live source can still be recovered from hash-verified retained evidence, subject to the replay budget; ambiguous openings require exact parser input. Function-filtered live source and snippets are read only from regular files, up to 8 MiB.
 - **Function search ranking**: Keep duplicate export/expression representations from replacing unrelated hits in identifier lookups, source-intent symbol fallback, and source-intent search with deterministic reranking disabled. Both tiered lookup and fallback defer a same-range symbol-only partner until a whole slot is available when both symbols match the exact parser input.
 - **Deleted-source function recovery**: Spend similarity replay only on candidates that meet the final score cutoff and search scope. Give eligible indexed snapshots a bounded first pass before resuming more expensive proofs, with separate bounds for pending memory and replay work. Within each snapshot, try legacy forward/reverse combinations before additional distinct orders of retained same-line statements.
 - **Native function replay**: Validate replay receivers before accessing native state and reject nested calls on the same replay instance without disturbing its in-flight work.
-- **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.0 and `minimatch` 11.0.8.
+- **Linux isolated service**: Check native peer socket identities, retain descriptor ownership across failed Node-API initialization, and avoid leaking native property metadata on each accepted connection. Listener paths must be primitive strings.
+- **Enrolled publication**: Never stage or settle a vector the native store cannot score, including a provider zero or a value lost to its 16-bit quantization, and keep the failure on that project's retry evidence. Serve definition snippets from published chunk text rather than live files. When recovering a stopped writer's lease, remove only that verified owner's own temporary files and sidecars.
+- **Enrolled read diagnostics**: Name a read that crossed a different verified publication, with the affected publication and a retry action, while the routed response stays the existing sanitized unavailability error.
+- **Enrolled service audit**: Restrict failure diagnostics to fixed reason/action text and validated publication identifiers; omit provider configuration and exception details.
+- **Dependency security**: Pack the MCP server privately and ship only the exact OpenCode SDK declarations required for plugin compatibility. Standalone npm consumers no longer install either SDK runtime or `cross-spawn`; this does not change dependencies owned by a co-installed OpenCode host. Development resolves patched `cross-spawn` 7.1.1 and `minimatch` 11.0.10.
 - **PDF indexing**: Retry unchanged PDFs on the next indexing run after a temporary parser failure.
 - **Native watcher fallback lifecycle**: Wait for the replacement to cover the project, cancel pending readiness on stop, and drain the old start's fallback cleanup without touching a restart.
 - **Chokidar polling recovery**: Report full-source replacement setup failures through readiness, drain failed watchers on stop, and allow an independent restart.

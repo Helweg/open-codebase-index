@@ -2,6 +2,23 @@ import { existsSync, readFileSync, realpathSync, statSync } from "fs";
 import * as path from "path";
 import { collectBranchRefs, readPackedRefs, resolveCommonGitDir, tryResolveRefCommit } from "./refs.js";
 
+export interface ApprovedGitState {
+  branch: string;
+  baseBranch: string;
+  commit: string | null;
+}
+
+/** Read only the HEAD and common directory already selected by the isolated policy. */
+export function readApprovedGitState(head: string, commonDir: string): ApprovedGitState {
+  const ref = head.startsWith("ref: refs/heads/") ? head.slice("ref: ".length) : null;
+  const branch = ref === null ? head.slice(0, 7) : ref.slice("refs/heads/".length);
+  return {
+    branch,
+    baseBranch: findBaseBranch(commonDir) ?? branch,
+    commit: ref === null ? head : tryResolveRefCommit(commonDir, ref),
+  };
+}
+
 /**
  * Discover the nearest checkout for an implicit project scope. Explicit project
  * paths must bypass this helper. Non-Git directories retain their original scope.
@@ -155,23 +172,17 @@ export function getCurrentCommit(repoRoot: string): string | null {
 export function getBaseBranch(repoRoot: string): string {
   const gitDir = resolveGitDir(repoRoot);
   const refStoreDir = gitDir ? resolveCommonGitDir(gitDir) : null;
+  return (refStoreDir ? findBaseBranch(refStoreDir) : undefined) ?? getCurrentBranch(repoRoot) ?? "main";
+}
+
+function findBaseBranch(refStoreDir: string): string | undefined {
   const candidates = ["main", "master", "develop", "trunk"];
-  
-  if (refStoreDir) {
-    for (const candidate of candidates) {
-      const refPath = path.join(refStoreDir, "refs", "heads", candidate);
-      if (existsSync(refPath)) {
-        return candidate;
-      }
-
-      const packedRefs = readPackedRefs(refStoreDir);
-      if (packedRefs.some((line) => line.endsWith(` refs/heads/${candidate}`))) {
-        return candidate;
-      }
-    }
+  let packedRefs: string[] | undefined;
+  for (const candidate of candidates) {
+    if (existsSync(path.join(refStoreDir, "refs", "heads", candidate))) return candidate;
+    packedRefs ??= readPackedRefs(refStoreDir);
+    if (packedRefs.some((line) => line.endsWith(` refs/heads/${candidate}`))) return candidate;
   }
-
-  return getCurrentBranch(repoRoot) ?? "main";
 }
 
 export function getAllBranches(repoRoot: string): string[] {

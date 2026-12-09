@@ -4,6 +4,7 @@ use std::path::Path;
 use thiserror::Error;
 
 mod call_graph;
+pub mod enrolled;
 pub use call_graph::*;
 mod shared_calls;
 pub use shared_calls::{replace_branch_call_sets, BranchCallSet, BranchCallSite};
@@ -90,11 +91,6 @@ pub fn init_db(db_path: &Path) -> DbResult<Connection> {
 
     let conn = Connection::open(db_path)?;
 
-    // Enable WAL mode for better concurrent read performance
-    conn.execute_batch(
-        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys = ON;",
-    )?;
-
     let current_version: i32 = conn
         .query_row(
             "SELECT value FROM metadata WHERE key = 'schema_version'",
@@ -105,6 +101,16 @@ pub fn init_db(db_path: &Path) -> DbResult<Connection> {
         .unwrap_or(None)
         .and_then(|v: String| v.parse().ok())
         .unwrap_or(0);
+
+    if current_version > SCHEMA_VERSION {
+        return Err(DbError::ReadOnlySchema(format!(
+            "found version {current_version}, expected no newer than {SCHEMA_VERSION}"
+        )));
+    }
+    // Enable WAL mode for better concurrent read performance
+    conn.execute_batch(
+        "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys = ON;",
+    )?;
 
     if current_version < SCHEMA_VERSION {
         migrate_schema(&conn, current_version)?;
@@ -1314,6 +1320,14 @@ pub fn has_chunks_or_symbols(conn: &Connection) -> DbResult<bool> {
         [],
         |row| row.get(0),
     )?)
+}
+
+pub fn has_branch_chunks(conn: &Connection) -> DbResult<bool> {
+    Ok(
+        conn.query_row("SELECT EXISTS(SELECT 1 FROM branch_chunks)", [], |row| {
+            row.get(0)
+        })?,
+    )
 }
 
 pub fn get_chunk_count(conn: &Connection) -> DbResult<u64> {

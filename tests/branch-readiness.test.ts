@@ -13,12 +13,12 @@ describe("branch readiness diagnostics", () => {
   let root: string;
   let indexer: Indexer;
   const git = (...args: string[]): string => execFileSync("git", args, { cwd: root, encoding: "utf8" }).trim();
-  const config = (scope: "project" | "global" = "project") => parseConfig({
+  const config = (scope: "project" | "global" = "project", mode: "hybrid" | "structural" = "hybrid") => parseConfig({
     scope,
     embeddingProvider: "custom",
     customProvider: { baseUrl: "http://127.0.0.1:1/v1", model: "readiness-test", dimensions: 8 },
     include: ["**/*.ts"],
-    indexing: { autoIndex: false, watchFiles: false, autoGc: false },
+    indexing: { mode, autoIndex: false, watchFiles: false, autoGc: false },
     search: { minScore: 0 },
   });
   const db = (): Database => (indexer as unknown as { database: Database }).database;
@@ -95,6 +95,105 @@ describe("branch readiness diagnostics", () => {
     const status = await indexer.getStatus();
     expect(status.branchReadiness?.state).toBe("legacy");
     expect(status.indexed).toBe(true);
+  });
+
+  describe("branch lifecycle", () => {
+    let reader: Indexer;
+
+    afterEach(async () => {
+      await reader?.close();
+    });
+
+    it.each(["hybrid", "structural"] as const)("reselects the checkout during direct %s initialization", async (mode) => {
+      reader = new Indexer(root, config("project", mode), "opencode", { indexPath: path.join(root, "lifecycle-index") });
+      expect(reader.getCurrentBranch()).toBe("main");
+      expect(reader.getBaseBranch()).toBe("main");
+
+      git("checkout", "-q", "-b", "changed-checkout");
+      await reader.initialize();
+      expect(reader.getCurrentBranch()).toBe("changed-checkout");
+      expect(reader.getBaseBranch()).toBe("main");
+    });
+
+    it("keeps the display override while refreshing a base-only ref change in the materialized checkout", async () => {
+      const materialized = path.join(root, "materialized");
+      git("clone", "-q", root, materialized);
+      git("-C", materialized, "checkout", "-q", "-b", "materialized-checkout");
+      reader = new Indexer(root, config(), "opencode", {
+        materializedProjectRoot: materialized,
+        branchName: "display-branch",
+        indexPath: path.join(root, "lifecycle-index"),
+      });
+      expect(reader.getCurrentBranch()).toBe("display-branch");
+      expect(reader.getBaseBranch()).toBe("main");
+
+      git("-C", materialized, "branch", "-m", "main", "develop");
+      await reader.initialize();
+      expect(reader.getCurrentBranch()).toBe("display-branch");
+      expect(reader.getBaseBranch()).toBe("develop");
+
+      git("-C", materialized, "branch", "main");
+      reader.refreshBranchInfo();
+      expect(reader.getCurrentBranch()).toBe("display-branch");
+      expect(reader.getBaseBranch()).toBe("main");
+    });
+
+    it.each(["hybrid", "structural"] as const)("keeps approved Git state despite ambient GIT_DIR in %s mode", async (mode) => {
+      const unrelated = path.join(root, "unrelated");
+      git("init", "-q", "-b", "master", unrelated);
+      git("-C", unrelated, "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "--allow-empty", "-m", "unrelated");
+      git("-C", unrelated, "checkout", "-q", "-b", "unrelated-checkout");
+      const commit = git("rev-parse", "HEAD");
+      vi.stubEnv("GIT_DIR", path.join(unrelated, ".git"));
+      try {
+        const parsed = config("project", mode);
+        const indexPath = path.join(root, "lifecycle-index");
+        const standalone = new Indexer(root, parsed, "opencode", { indexPath });
+        try {
+          expect(standalone.getCurrentBranch()).toBe("main");
+          expect(standalone.getBaseBranch()).toBe("main");
+          await standalone.initialize();
+          expect(standalone.getCurrentBranch()).toBe("main");
+          expect(standalone.getBaseBranch()).toBe("main");
+          standalone.refreshBranchInfo();
+          expect(standalone.getCurrentBranch()).toBe("main");
+          expect(standalone.getBaseBranch()).toBe("main");
+        } finally {
+          await standalone.close();
+        }
+
+        reader = new Indexer(root, parsed, "opencode", {
+          indexPath,
+          isolatedGit: { branch: "approved-checkout", baseBranch: "approved-base", commit },
+        });
+        const expectApprovedBranch = () => {
+          expect(reader.getCurrentBranch()).toBe("approved-checkout");
+          expect(reader.getBaseBranch()).toBe("approved-base");
+        };
+        expectApprovedBranch();
+        await reader.initialize();
+        expectApprovedBranch();
+        reader.refreshBranchInfo();
+        expectApprovedBranch();
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
+
+    it("uses default/default outside a Git checkout even with a display override", async () => {
+      reader = new Indexer(path.join(root, "src"), config(), "opencode", {
+        indexPath: path.join(root, "lifecycle-index"),
+        branchName: "display-branch",
+      });
+      expect(reader.getCurrentBranch()).toBe("default");
+      expect(reader.getBaseBranch()).toBe("default");
+      await reader.initialize();
+      expect(reader.getCurrentBranch()).toBe("default");
+      expect(reader.getBaseBranch()).toBe("default");
+      reader.refreshBranchInfo();
+      expect(reader.getCurrentBranch()).toBe("default");
+      expect(reader.getBaseBranch()).toBe("default");
+    });
   });
 
   it("refreshes a long-lived reader to the current checkout without claiming missing coverage", async () => {
