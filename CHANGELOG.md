@@ -7,6 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.41.0] - 2026-12-10
+
+### Upgrade notes
+
+- **Isolated Linux x64 storage**: Routing and schema-10 enrollment are separate opt-ins. Enroll a new, empty service-owned directory; the service does not migrate a schema-9 store in place. Keep the original schema-9 store and a verified backup for rollback. See [setup and rollback](docs/isolated-linux-mcp.md).
+- **OpenCode SDK types**: The packages now ship the SDK declarations needed for OpenCode compatibility, not the SDK runtime. Integrations that use the SDK directly should declare it themselves.
+
 ### Added
 
 - Opt-in Linux x64 isolated service and MCP stdio relay for catalog status, incremental indexing, and scoped search across Linux UIDs. Standalone commands keep their existing behavior.
@@ -14,6 +21,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Opt-in native Pi and omp tools for the same three isolated operations, with fixed project binding and no local indexing or watching. An omp MCP-only launch can leave the native extension installed without enabling its tools or hooks.
 - Isolated status keeps `indexed` and `branchReadiness`; an unreadable catalog or an unavailable search embedding provider returns an error. Incomplete incremental indexing is reported with counts on all three routed surfaces.
 - Opt-in schema-10 stores for the isolated Linux service keep project- and branch-owned retries and raw-byte selection evidence in SQLite. Interrupted hybrid publication returns only verified results or an error; standalone stores remain schema 9. Enrolled routes select PDFs regardless of extension case and log the loaded revision and safe next action when refusing an incompatible write contract.
+
+### Changed
+
+- **Dependencies**: Update `unicode-case-folding` to 2.1.0 with Unicode 18.0.0 mappings and bundled license notices, and resolve `ignore` at 7.0.17. Development tooling updates include NAPI CLI 3.11.1, Node types 22.20.7, Vitest and its coverage provider 5.1.2, typescript-eslint 8.74.0, ESLint 10.16.0, and Rollup 4.69.3.
+- **Indexing, watchers, evaluation, and OpenCode internals**: Share indexer metadata ownership, reset and branch-selection logic, file-discovery inputs, watcher traversal, evaluation dispatch and baseline reporting, and v1/v2 OpenCode session setup. Remove the superseded name-based call-path traversal.
+- **Documentation and validation**: Correct OpenCode entry point and JavaScript migration guidance and document the decision to retain MIT. Share branch-catalog crash fixtures, reuse the native addon and built CLI for Linux CI coverage, and run Release Drafter on pushes to `main` or manual dispatch rather than pull requests.
 
 ### Fixed
 
@@ -1236,7 +1249,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File watcher for automatic re-indexing
 - OpenCode tools: `codebase_search`, `index_codebase`, `index_status`, `index_health_check`
 
-[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.40.2...HEAD
+[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.41.0...HEAD
+[0.41.0]: https://github.com/Helweg/open-codebase-index/compare/v0.40.2...v0.41.0
 [0.40.2]: https://github.com/Helweg/open-codebase-index/compare/v0.40.1...v0.40.2
 [0.40.1]: https://github.com/Helweg/open-codebase-index/compare/v0.40.0...v0.40.1
 [0.40.0]: https://github.com/Helweg/open-codebase-index/compare/v0.39.0...v0.40.0

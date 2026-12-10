@@ -4,11 +4,11 @@
 
 | Version | Supported          |
 | ------- | ------------------ |
+| 0.41.x  | :white_check_mark: |
 | 0.40.x  | :white_check_mark: |
-| 0.39.x  | :white_check_mark: |
-| < 0.39.0 | :x:               |
+| < 0.40.0 | :x:               |
 
-The supported 0.40.x and 0.39.x lines require Node.js 22.22.0 or newer.
+The supported 0.41.x and 0.40.x lines require Node.js 22.22.0 or newer.
 
 ## Reporting a Vulnerability
 
