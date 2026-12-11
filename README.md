@@ -8,17 +8,38 @@
 
 > Search a codebase by meaning, then follow the result into definitions, callers, and dependency paths.
 
-`open-codebase-index` is a local semantic code index for OpenCode, Jcode, Pi, Codex, Claude Code, and other MCP clients. It combines embeddings, BM25 keyword search, branch-aware filtering, symbol lookup, and a call graph behind agent-friendly tools.
+`open-codebase-index` has one local indexing core for semantic search, BM25 keyword search, branch-aware filtering, symbol lookup, and call-graph navigation. Access it through the OpenCode v1/v2 plugin, the shared Pi/omp native extension with a separate entry point for each host, the shared stdio MCP server, or the standalone `ocbi` CLI.
 
 New installs should use `open-codebase-index` and `open-codebase-index-mcp`. The legacy package `opencode-codebase-index` and `opencode-codebase-index-mcp` remain supported aliases.
+
+## Choose your host
+
+| Integration mode | Host or use | Setup | Project storage |
+|---|---|---|---|
+| Native plugin | OpenCode v1/v2 | [OpenCode quick start](#quick-start-with-opencode) | `.opencode/` |
+| Native extension | Pi | [Pi package](docs/installation.md#pi) | `.codebase-index/` |
+| Native extension | omp (oh-my-pi) | [omp package](docs/installation.md#omp-oh-my-pi); `--host omp` aliases `pi` | `.codebase-index/` (same as Pi) |
+| Stdio MCP | Codex | [Marketplace plugin](docs/installation.md#codex) with MCP configuration and skill guidance | `.codebase-index/` |
+| Stdio MCP | Claude Code | [Marketplace plugin](docs/installation.md#claude-code) with MCP configuration and skill guidance | `.claude/` |
+| Stdio MCP | Cursor, Windsurf, other MCP clients | [Register `open-codebase-index-mcp` directly](docs/installation.md#generic-mcp-clients) | Selected by `--host`; defaults to OpenCode-compatible |
+| Standalone CLI | Terminal | [`ocbi` quick start](#standalone-cli-quick-start) | Selected by `--host`; defaults to OpenCode-compatible |
+
+Codex and Claude Code marketplace plugins configure the same stdio MCP server as a manual registration. Jcode is also an MCP client; see its [per-session MCP setup](docs/installation.md#jcode) for `.codebase-index/` storage.
+
+See [Installation and host setup](docs/installation.md) for complete instructions.
+
+## Standalone CLI quick start
 
 For terminal use outside an MCP client, install the package globally and use the concise `ocbi` command:
 
 ```bash
 npm install -g open-codebase-index
-ocbi status --project /path/to/repo --host jcode
+ocbi status --project /path/to/repo
+ocbi index --project /path/to/repo
 ocbi search "retry recovery" --project /path/to/repo
 ```
+
+These commands default to OpenCode-compatible configuration and storage. To reuse an existing host index, pass the matching `--host` on each command (for example, `--host claude` for Claude Code).
 
 `cbi` remains available as a compatibility alias. `ocbi` provides status, indexing, search, definition lookup, direct caller/callee inspection, and current indexed working-tree impact. See [Installation and host setup](docs/installation.md#human-cli) for the full command reference.
 
@@ -88,20 +109,6 @@ Requires Node.js 22.22 or newer. Node.js 24 LTS is recommended.
    > Where is authentication state validated before an API request?
 
 The first index creates embeddings. Later runs reuse unchanged content and process only relevant changes.
-
-## Choose your host
-
-| Host | Recommended integration | Storage |
-|---|---|---|
-| OpenCode | Native plugin | `.opencode/` |
-| Jcode | Per-session MCP server | `.codebase-index/` |
-| Pi | Pi package | `.codebase-index/` |
-| omp (oh-my-pi) | omp package; CLI `--host omp` aliases `pi` | `.codebase-index/` (same as Pi) |
-| Codex | Marketplace plugin with MCP and skill guidance | `.codebase-index/` |
-| Claude Code | Marketplace plugin with MCP and skill guidance | `.claude/` |
-| Cursor, Windsurf, other MCP clients | `open-codebase-index-mcp` (legacy alias: `opencode-codebase-index-mcp`) | Selected by `--host`; default is OpenCode-compatible |
-
-See [Installation and host setup](docs/installation.md) for complete instructions.
 
 ## Recommended workflow
 

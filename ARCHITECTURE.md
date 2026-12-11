@@ -16,43 +16,33 @@ This document explains the architecture of open-codebase-index, including data f
 
 ## High-Level Architecture
 
+```text
+Integration interfaces
+  OpenCode v1/v2 plugin
+  Pi and omp entry points → shared native extension
+  MCP clients → shared stdio MCP server
+  Standalone ocbi CLI (cbi compatibility alias)
+
+                  │ all four routes
+                  ▼
+Shared TypeScript Indexer
+  Indexing and retrieval orchestration, embeddings, watcher, Git integration
+                  │
+                  ▼
+Rust native module (NAPI)
+  Tree-sitter parsing, usearch vectors, SQLite persistence, BM25 retrieval
+                  │
+                  ▼
+Default project index paths (selected by host mode)
+  .opencode/index/        OpenCode
+  .claude/index/          Claude Code
+  .codebase-index/index/  Codex, Pi, omp, Jcode
+
+  Index artifacts: SQLite metadata and branch catalogs, usearch vectors,
+  BM25 inverted index, index metadata, and file state.
 ```
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  Interfaces: OpenCode, Pi, MCP hosts, slash commands, and skills            │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                           TypeScript Layer                                  │
-│                                                                             │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │   Indexer    │  │  Embeddings  │  │   Watcher    │  │     Git      │     │
-│  │              │  │   Provider   │  │              │  │   Detector   │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘     │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                         Rust Native Module (NAPI)                           │
-│                                                                             │
-│  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐  ┌──────────────┐     │
-│  │  Tree-sitter │  │   usearch    │  │    SQLite    │  │     BM25     │     │
-│  │   Parser     │  │   Vectors    │  │   Database   │  │ Inverted Idx │     │
-│  └──────────────┘  └──────────────┘  └──────────────┘  └──────────────┘     │
-└─────────────────────────────────────────────────────────────────────────────┘
-                                      │
-                                      ▼
-┌─────────────────────────────────────────────────────────────────────────────┐
-│  Host-specific project storage                                              │
-│  ├── .opencode/index/      # OpenCode                                        │
-│  ├── .claude/index/        # Claude                                          │
-│  └── .codebase-index/index/ # Codex, Pi, Jcode                              │
-│      ├── SQLite metadata and branch catalogs                                │
-│      ├── usearch vector artifacts                                            │
-│      ├── BM25 inverted-index artifacts                                       │
-│      └── index metadata and file-state artifacts                             │
-└─────────────────────────────────────────────────────────────────────────────┘
-```
+
+The opt-in [isolated Linux service](docs/isolated-linux-mcp.md) is a deployment option, not another host adapter or indexing engine. The service runs the shared Indexer in a separate process behind a project-bound Unix socket. MCP clients use a stdio relay; `ocbi` and the Pi/omp extensions can connect directly. This route exposes only status, indexing, and code search.
 
 ## Data Flow
 
