@@ -155,7 +155,7 @@ omp registers the same names and aliases through the shared Pi registrar, so the
 
 ## Task-specific tool selection
 
-Check `index_status` when index readiness or freshness is unknown; index only when missing, stale, or incompatible. Then choose the tool for the current task, not a mandatory sequence:
+Use `index_status` for stored catalog readiness and compatibility. When you need to verify freshness, pass `checkFreshness: true` on routes that support it. See [`index_status`](#index_status) for details. Index only when missing, stale, or incompatible. Then choose the tool for the current task, not a mandatory sequence:
 
 - **Unfamiliar repository orientation:** one compact `codebase_context` first pass (`tokenBudget: 600`, `limit: 5`) for layout, relevant symbols, or cross-file intent. Inspect the evidence before broad reads or searches; skip this step when scope is already known.
 - **Known definition:** `implementation_lookup` directly.
