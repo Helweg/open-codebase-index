@@ -68,7 +68,6 @@ import {
   safelyRecordToolEffectiveness,
   type IndexBusyResult,
 } from "./operation-runtime.js";
-import { isPathInCanonicalDirectory, matchesFinalFileExtension } from "../utils/canonical-path.js";
 import type { OperationControl } from "../utils/operation-control.js";
 import {
   raceWithOperationSignal,
@@ -471,7 +470,6 @@ export async function implementationLookupForIndexer(
   options: NonNullable<Parameters<typeof implementationLookup>[3]> & {
     filterByBranch?: boolean;
     metadataOnly?: boolean;
-    useSearchPathFilters?: boolean;
   } = {},
   control?: OperationControl,
 ): Promise<SearchResult[]> {
@@ -480,17 +478,11 @@ export async function implementationLookupForIndexer(
     const name = query.trim();
     const symbols = await indexer.getCallGraphSymbols({
       filterByBranch: options.filterByBranch,
-      // Eval search scopes stored paths before turning them into citations.
-      matchesStoredSymbol: options.useSearchPathFilters
-        ? (symbol, root) => matchesExactSymbolName(symbol, name)
-          && (!options.fileType || matchesFinalFileExtension(symbol.filePath, options.fileType))
-          && (!options.directory || isPathInCanonicalDirectory(symbol.filePath, options.directory, root))
-        : undefined,
       signal: control?.signal,
       setPhase: control?.setPhase,
       heartbeat: control?.heartbeat,
     });
-    const matching = options.useSearchPathFilters ? symbols : symbols.filter((symbol) => {
+    const matching = symbols.filter((symbol) => {
       throwIfOperationAborted(control?.signal);
       return matchesExactSymbolName(symbol, name) && exactSymbolMatchesScope(symbol, projectRoot, options);
     });

@@ -293,7 +293,6 @@ async function retrieveQuery(
             exactSymbol,
             metadataOnly: true,
             filterByBranch: !!query.expected.branch,
-            useSearchPathFilters: true,
           }),
         search: (searchQuery, limit, scope, _trace, searchOptions) => indexer.search(searchQuery, limit, {
           metadataOnly: true,
