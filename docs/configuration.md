@@ -308,8 +308,10 @@ Ollama server is stopped. The standard suite uses deterministic HTTP replicas wi
 }
 ```
 
-- `project`: store the index with the repository.
-- `global`: use the host-specific global index path.
+- `project`: use a project index, stored with the repository by default.
+- `global`: use a host-wide index, stored at the host’s global index path by default.
+
+Global storage does not add other projects’ files to this project’s source selection.
 
 ### Index location
 
