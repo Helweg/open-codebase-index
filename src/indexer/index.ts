@@ -8118,7 +8118,6 @@ export class Indexer {
 
   async getCallGraphSymbols(options: IndexOperationOptions & {
     filterByBranch?: boolean;
-    matchesStoredSymbol?: (symbol: SymbolData, projectRoot: string) => boolean;
   } = {}): Promise<SymbolData[]> {
     throwIfOperationAborted(options.signal);
     const { database, readIssues } = await this.ensureInitialized();
@@ -8134,7 +8133,6 @@ export class Indexer {
       throwIfOperationAborted(options.signal);
       for (const symbol of database.getSymbolsForBranch(branchKey)) {
         throwIfOperationAborted(options.signal);
-        if (options.matchesStoredSymbol && !options.matchesStoredSymbol(symbol, this.projectRoot)) continue;
         symbols.set(symbol.id, this.resolveFilePathRecord(symbol));
       }
       await options.heartbeat?.();

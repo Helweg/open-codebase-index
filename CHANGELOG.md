@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.
+
 ## [0.41.0] - 2026-12-10
 
 ### Upgrade notes

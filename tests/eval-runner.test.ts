@@ -1355,30 +1355,47 @@ describe("eval runner", () => {
     writeFileSync(path.join(tempDir, phpFile), "<?php\nfunction parsePhpToken() {\n  return 'php';\n}\n");
     symlinkSync(path.join(tempDir, "src/tools"), path.join(tempDir, ".fixture-dir-alias"), "junction");
     const cases = [
-      { args: { symbol: "ParseToken" }, filePath: tsFile, name: "parseToken", hit: false },
-      { args: { symbol: "parseToken" }, filePath: tsFile, name: "parseToken", hit: true },
-      { args: { symbol: "ParsePHPTOKEN" }, filePath: phpFile, name: "parsePhpToken", hit: true },
-      { args: { symbol: "parseToken", directory: "src/indexer" }, filePath: tsFile, name: "parseToken", hit: false },
-      { args: { symbol: "parseToken", fileType: "php" }, filePath: tsFile, name: "parseToken", hit: false },
+      { id: "ts-case-miss", args: { symbol: "ParseToken" }, filePath: tsFile, name: "parseToken", hit: false },
+      { id: "ts-exact", args: { symbol: "parseToken" }, filePath: tsFile, name: "parseToken", hit: true },
+      { id: "php-case-folded", args: { symbol: "ParsePHPTOKEN" }, filePath: phpFile, name: "parsePhpToken", hit: true },
       {
-        args: { symbol: "parseToken", directory: ".fixture-dir-alias" },
-        filePath: tsFile, name: "parseToken", hit: true, liveHit: false,
+        id: "real-directory", args: { symbol: "parseToken", directory: "src/tools", allowUnscopedRecovery: false },
+        filePath: tsFile, name: "parseToken", hit: true,
       },
       {
-        args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: false },
-        filePath: tsFile, name: "parseToken", hit: false, liveHit: true,
-      },
-      {
-        args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: true },
-        filePath: tsFile, name: "parseToken", hit: true, relaxedFields: ["fileType"], liveRelaxedFields: [],
-      },
-      {
-        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: false },
+        id: "directory-miss", args: { symbol: "parseToken", directory: "src/indexer" },
         filePath: tsFile, name: "parseToken", hit: false,
       },
       {
-        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
+        id: "file-type-miss", args: { symbol: "parseToken", fileType: "php" },
+        filePath: tsFile, name: "parseToken", hit: false,
+      },
+      {
+        id: "directory-alias", args: { symbol: "parseToken", directory: ".fixture-dir-alias", allowUnscopedRecovery: false },
+        filePath: tsFile, name: "parseToken", hit: false,
+      },
+      {
+        id: "compound-suffix", args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: false },
         filePath: tsFile, name: "parseToken", hit: true,
+      },
+      {
+        id: "compound-suffix-with-recovery", args: { symbol: "parseToken", fileType: "fixture.ts", allowUnscopedRecovery: true },
+        filePath: tsFile, name: "parseToken", hit: true,
+      },
+      // The golden recovery label must not enable an unrequested retry.
+      {
+        id: "recovery-omitted", args: { symbol: "parseToken", directory: "src/indexer", fileType: "php" },
+        filePath: tsFile, name: "parseToken", hit: false, recoveryExpectation: "filter-relaxed",
+      },
+      {
+        id: "recovery-disabled",
+        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: false },
+        filePath: tsFile, name: "parseToken", hit: false, recoveryExpectation: "filter-relaxed",
+      },
+      {
+        id: "recovery-enabled",
+        args: { symbol: "parseToken", directory: "src/indexer", fileType: "php", allowUnscopedRecovery: true },
+        filePath: tsFile, name: "parseToken", hit: true, recoveryExpectation: "filter-relaxed",
         relaxedFields: ["directory", "fileType"],
       },
     ];
@@ -1386,12 +1403,12 @@ describe("eval runner", () => {
     const datasetPath = "benchmarks/golden/exact-context.json";
     writeFileSync(path.join(tempDir, datasetPath), JSON.stringify({
       version: "2.3.0", name: "exact-context",
-      queries: cases.map(({ args, filePath, name, hit }, index) => ({
-        id: `exact-${index}`, query, queryType: "definition", retrievalMode: "context", args,
+      queries: cases.map(({ id, args, filePath, name, hit, recoveryExpectation = "none" }) => ({
+        id, query, queryType: "definition", retrievalMode: "context", args,
         expected: {
           filePath, symbol: name, expectedRoute: "definition",
           expectedOutcome: hit ? "results" : "no-results",
-          recoveryExpectation: args.allowUnscopedRecovery ? "filter-relaxed" : "none",
+          recoveryExpectation,
         },
       })),
     }));
@@ -1406,18 +1423,23 @@ describe("eval runner", () => {
 
     try {
       for (const [index, {
-        args, filePath, name, hit, liveHit = hit, relaxedFields = [], liveRelaxedFields = relaxedFields,
+        id, args, filePath, name, hit, recoveryExpectation = "none", relaxedFields = [],
       }] of cases.entries()) {
         const live = await resolveCodebaseContext(tempDir, "opencode", { query, ...args });
-        const expectedLocation = { name, filePath, startLine: 2, endLine: 4 };
-        expect(live.details?.route).toBe("definition");
-        expect(live.details?.results?.map(location) ?? []).toEqual(liveHit ? [expectedLocation] : []);
-        const successfulAttempt = live.details?.recovery?.attempts[live.details.recovery.successfulAttemptIndex ?? -1];
-        expect(successfulAttempt?.relaxedFields ?? []).toEqual(liveRelaxedFields);
-        expect(result.perQuery[index]?.results.map(location)).toEqual(hit ? [expectedLocation] : []);
-        expect(result.perQuery[index]).toMatchObject({
-          resolvedRoute: "definition", routedQuery: args.symbol,
-          hitAt1: hit, hitAt10: hit, outcomeMatched: true, recoveryMatched: true,
+        const expectedLocations = hit ? [{ name, filePath, startLine: 2, endLine: 4 }] : [];
+        expect.soft(live.details?.route, `${id}: live route`).toBe("definition");
+        expect.soft(live.details?.results?.map(location) ?? [], `${id}: live locations`).toEqual(expectedLocations);
+        const recovery = live.details?.recovery;
+        const attemptIndex = recovery?.successfulAttemptIndex;
+        expect.soft(attemptIndex, `${id}: live successful attempt`).toBe(hit ? Number(relaxedFields.length > 0) : undefined);
+        expect.soft(recovery?.attempts[attemptIndex ?? -1]?.relaxedFields ?? [], `${id}: live relaxed fields`)
+          .toEqual(relaxedFields);
+
+        const evaluated = result.perQuery[index];
+        expect.soft(evaluated?.results.map(location), `${id}: eval locations`).toEqual(expectedLocations);
+        expect.soft(evaluated, `${id}: eval outcome and recovery grade`).toMatchObject({
+          id, resolvedRoute: "definition", routedQuery: args.symbol, hitAt1: hit, hitAt10: hit,
+          outcomeMatched: true, recoveryMatched: (recoveryExpectation === "filter-relaxed") === (relaxedFields.length > 0),
         });
       }
     } finally {
