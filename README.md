@@ -32,6 +32,8 @@ See [Installation and host setup](docs/installation.md) for complete instruction
 
 For terminal use outside an MCP client, install the package globally and use the concise `ocbi` command:
 
+Before running `ocbi index` in the default hybrid mode, make sure an [embedding provider](docs/configuration.md#embedding-providers) is available.
+
 ```bash
 npm install -g open-codebase-index
 ocbi status --project /path/to/repo
