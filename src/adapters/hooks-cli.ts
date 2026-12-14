@@ -37,15 +37,19 @@ const HOOKS_USAGE = `Usage: ocbi hooks <install|uninstall|status> [--repo <path>
   --repo <path>  A checkout, linked worktree or bare repository (default: current directory)
 
 After a branch checkout the hook refreshes the checkout's index in the background. Once a day per
-repository it also reads the store's compatibility verdict, as \`ocbi status\` reports it, and
-counts the catalogs \`ocbi prune\` would remove. An incompatible store (embeddings from another
-provider, model or dimensions, or a store format a release changed) is the only reason for a full
-rebuild; stale catalogs need a prune, never a rebuild. It only logs and notifies; it never rebuilds or
-prunes. --stale-notify <command> runs <command> TITLE BODY [ACTION_LABEL ACTION_COMMAND] for a
-"Rebuild needed" (action: ocbi-rebuild <checkout>, when on PATH) or "Worth a cleanup" (action:
-ocbi prune --apply) notice. OCBI_PREWARM=0 skips the hook; OCBI_COMPAT_CHECK=0 and
-OCBI_STALE_CHECK=0 skip either check. A scheduled check on a timer (the local wrapper's
-ocbi-schedule) is optional; the hook covers both checks.`;
+repository it also reads the store's compatibility verdict, as \`ocbi status\` reports it, checks
+that the store's vector index and metadata load, and counts the catalogs \`ocbi prune\` would
+remove. An incompatible store (embeddings from another provider, model or dimensions, or a store
+format a release changed) is the only reason for a full rebuild; a vector index that no longer
+loads needs \`ocbi repair\`, which rebuilds it from the stored embeddings; stale catalogs need a
+prune, never a rebuild. It only logs and notifies; it never rebuilds, repairs or prunes, and while
+the store's vector index is known to be broken it does not refresh either.
+--stale-notify <command> runs <command> TITLE BODY [ACTION_LABEL ACTION_COMMAND] for a
+"Rebuild needed" (action: ocbi-rebuild <checkout>, when on PATH), "Repair needed" (action:
+ocbi repair) or "Worth a cleanup" (action: ocbi prune --apply) notice. OCBI_PREWARM=0 skips the
+hook; OCBI_COMPAT_CHECK=0, OCBI_INTEGRITY_CHECK=0 and OCBI_STALE_CHECK=0 skip one check each. A
+scheduled check on a timer (the local wrapper's ocbi-schedule) is optional; the hook covers the
+checks.`;
 
 interface ParsedOptions {
   values: Map<string, string>;

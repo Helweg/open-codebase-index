@@ -4,7 +4,13 @@ import * as os from "os";
 import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
+import { resolveProjectIndexPath } from "../src/config/paths.js";
 import { resetRepositoryRoutesForTests } from "../src/config/repository-route.js";
+import {
+  inspectVectorPublication,
+  recordVectorIntegrityFailure,
+  resetKnownVectorIntegrityFailuresForTests,
+} from "../src/indexer/vector-publication.js";
 import {
   getCheckoutStatePaths,
   getPostCheckoutSkipReason,
@@ -17,6 +23,7 @@ import {
   scrubGitRepositoryEnv,
   tryAcquireRefreshLock,
   type CheckoutStatePaths,
+  type BrokenVectorIndex,
   type CompatibilityVerdict,
   type NotifyAction,
   type RefreshPassResult,
@@ -269,7 +276,7 @@ describe("post-checkout hook", () => {
         return new Promise((resolve) => releases.push(() => resolve({ exitCode: 0, busy: false })));
       };
       const spawnWorker = (options: RefreshWorkerOptions): number => {
-        worker = runRefreshWorker(options, { env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0" }, runPass });
+        worker = runRefreshWorker(options, { env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" }, runPass });
         return process.pid;
       };
       const hook = () => runPostCheckoutHook(["a", "b", "1"], repo, "codex", {}, { env: {}, spawnWorker });
@@ -335,7 +342,7 @@ describe("post-checkout hook", () => {
       fs.mkdirSync(paths.stateDir, { recursive: true });
       fs.writeFileSync(paths.again, "");
       expect(await runRefreshWorker({ checkoutRoot: repo, commonDir, host: "codex" }, {
-        env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0" },
+        env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" },
         runPass: () => {
           passes += 1;
           if (passes === 1) queued = runPostCheckoutHook(["a", "b", "1"], repo, "codex", {}, { env: {}, spawnWorker: () => { throw new Error("must not spawn"); } });
@@ -352,7 +359,7 @@ describe("post-checkout hook", () => {
       fs.mkdirSync(paths.stateDir, { recursive: true });
       fs.writeFileSync(paths.again, "");
       const passes = await runRefreshWorker({ checkoutRoot: repo, commonDir, host: "codex" }, {
-        env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0" },
+        env: { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" },
         runPass: () => ({ exitCode: 1, busy: true }),
       });
       expect(passes).toBe(1);
@@ -377,6 +384,7 @@ describe("post-checkout hook", () => {
         runPass: () => ({ exitCode: 0, busy: false }),
         countPrunable: () => 15,
         checkCompatibility: () => ({ compatible: true }),
+        checkIntegrity: () => ({ broken: null }),
         notify: (_command, _title, _message, action) => { if (action) actions.push(action); },
       });
       expect(actions[0]?.label).toBe("Prune");
@@ -400,12 +408,13 @@ describe("post-checkout hook", () => {
           runPass: () => ({ exitCode: 0, busy: false }),
           countPrunable: () => { counts += 1; return 20; },
           checkCompatibility: () => ({ compatible: true }),
+          checkIntegrity: () => ({ broken: null }),
           notify: (command, title, message, action) => { notifications.push([command, title, message, action?.label ?? "", action?.command ?? ""]); },
           now: () => now,
         },
       ));
 
-      await run({ OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0" }, Date.now());
+      await run({ OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" }, Date.now());
       expect(counts).toBe(0);
       await run({}, Date.now());
       expect(counts).toBe(1);
@@ -453,6 +462,7 @@ describe("post-checkout hook", () => {
         entryScript: path.join(tempDir, "pkg", "cbi.js"),
         runPass: () => { calls.index += 1; return { exitCode: 0, busy: false }; },
         countPrunable: () => 0,
+        checkIntegrity: () => ({ broken: null }),
         findExecutable: () => null,
         notify: (command, title, message, action) => { notifications.push({ command, title, message, action }); },
         ...rest,
@@ -695,6 +705,184 @@ describe("post-checkout hook", () => {
       });
       await passes;
       expect(notifications[0]?.action).toEqual({ label: "Rebuild", command: `${rebuild} ${repo}` });
+    });
+  });
+
+  describe("integrity check", () => {
+    interface Notification { command: string; title: string; message: string; action?: NotifyAction }
+
+    function setup(name: string): { repo: string; commonDir: string; paths: CheckoutStatePaths; entryScript: string } {
+      const repo = createRepository(path.join(tempDir, name));
+      const commonDir = path.join(repo, ".git");
+      writeRepositoryConfig(commonDir);
+      const paths = getCheckoutStatePaths(commonDir, repo);
+      fs.mkdirSync(paths.stateDir, { recursive: true });
+      return { repo, commonDir, paths, entryScript: path.join(tempDir, "pkg", "cbi.js") };
+    }
+
+    function runWorker(
+      repo: string,
+      commonDir: string,
+      deps: Partial<RefreshWorkerDeps> = {},
+    ): { notifications: Notification[]; passes: Promise<number>; calls: { index: number } } {
+      fs.writeFileSync(getCheckoutStatePaths(commonDir, repo).again, "");
+      const notifications: Notification[] = [];
+      const calls = { index: 0 };
+      const passes = runRefreshWorker({ checkoutRoot: repo, commonDir, host: "codex", staleNotify: "notifier" }, {
+        env: {},
+        entryScript: path.join(tempDir, "pkg", "cbi.js"),
+        runPass: () => { calls.index += 1; return { exitCode: 0, busy: false }; },
+        countPrunable: () => 0,
+        checkCompatibility: () => ({ compatible: true }),
+        checkIntegrity: () => ({ broken: null }),
+        findExecutable: () => null,
+        notify: (command, title, message, action) => { notifications.push({ command, title, message, action }); },
+        ...deps,
+      });
+      return { notifications, passes, calls };
+    }
+
+    function brokenIndex(storePath: string, identity = "generation:g1:abc"): BrokenVectorIndex {
+      return { storePath, artifact: "vectors", artifactPath: path.join(storePath, "vectors"), reason: "trailer-missing", identity };
+    }
+
+    it("logs a sound store and does not notify", async () => {
+      const { repo, commonDir, paths } = setup("sound");
+      const { notifications, passes } = runWorker(repo, commonDir);
+      await passes;
+      expect(notifications).toEqual([]);
+      expect(fs.readFileSync(paths.log, "utf-8")).toMatch(/^== integrity check: sound$/m);
+      expect(fs.readFileSync(path.join(paths.stateDir, "integrity-check.stamp"), "utf-8")).toMatch(/ sound\n$/);
+    });
+
+    it("offers the repair for a broken store once a day and never repairs", async () => {
+      const { repo, commonDir, paths, entryScript } = setup("broken");
+      const storePath = path.join(tempDir, "store");
+      let checks = 0;
+      const deps: Partial<RefreshWorkerDeps> = { checkIntegrity: () => { checks += 1; return { broken: brokenIndex(storePath) }; } };
+      const first = runWorker(repo, commonDir, deps);
+      await first.passes;
+      expect(checks).toBe(1);
+      expect(first.calls.index).toBe(1);
+      expect(first.notifications).toHaveLength(1);
+      const [notification] = first.notifications;
+      expect(notification.title).toBe("Repair needed: broken");
+      expect(notification.message).toContain(storePath);
+      expect(notification.message).toContain("vectors: trailer-missing");
+      expect(notification.action?.label).toBe("Repair");
+      const words = execFileSync("sh", ["-c", `set -- ${notification.action?.command ?? ""}; printf '%s\\n' "$@"`], { encoding: "utf-8" }).split("\n").slice(0, -1);
+      expect(words).toEqual([process.execPath, entryScript, "repair", "--host", "codex", "--project", repo]);
+      const log = fs.readFileSync(paths.log, "utf-8");
+      expect(log).toMatch(/^== integrity check: broken: vectors \S+ \(trailer-missing\) in \S+; repair with: \S+ \S+ repair --host codex --project /m);
+      expect(log).not.toMatch(/repair --allow-partial|--force/);
+
+      const sameDay = runWorker(repo, commonDir, deps);
+      await sameDay.passes;
+      expect(checks).toBe(1);
+      expect(sameDay.notifications).toEqual([]);
+
+      const nextDay = runWorker(repo, commonDir, { ...deps, now: () => Date.now() + 25 * 60 * 60 * 1000 });
+      await nextDay.passes;
+      expect(checks).toBe(2);
+      expect(nextDay.notifications.map((entry) => entry.title)).toEqual(["Repair needed: broken"]);
+    });
+
+    it("retries after the next checkout when the vector index could not be checked", async () => {
+      const { repo, commonDir, paths } = setup("unknown");
+      let checks = 0;
+      await runWorker(repo, commonDir, { checkIntegrity: () => { checks += 1; return null; } }).passes;
+      await runWorker(repo, commonDir, { checkIntegrity: () => { checks += 1; throw new Error("no status"); } }).passes;
+      expect(checks).toBe(2);
+      expect(fs.existsSync(path.join(paths.stateDir, "integrity-check.stamp"))).toBe(false);
+      const log = fs.readFileSync(paths.log, "utf-8");
+      expect(log).toMatch(/^== integrity check: unknown/m);
+      expect(log).toMatch(/^== integrity check: could not read the store's status: no status$/m);
+      await runWorker(repo, commonDir, { checkIntegrity: () => { checks += 1; return { broken: null }; } }).passes;
+      await runWorker(repo, commonDir, { checkIntegrity: () => { checks += 1; return { broken: null }; } }).passes;
+      expect(checks).toBe(3);
+    });
+
+    it("skips the check with OCBI_INTEGRITY_CHECK=0 and for a store that needs a rebuild", async () => {
+      const disabled = setup("disabled");
+      const incompatible = setup("incompatible");
+      let checks = 0;
+      const checkIntegrity = (): null => { checks += 1; return null; };
+      await runWorker(disabled.repo, disabled.commonDir, { checkIntegrity, env: { OCBI_INTEGRITY_CHECK: "0" } }).passes;
+      await runWorker(incompatible.repo, incompatible.commonDir, {
+        checkIntegrity,
+        checkCompatibility: () => ({ compatible: false, reason: "Model mismatch." }),
+      }).passes;
+      expect(checks).toBe(0);
+      expect(fs.readFileSync(incompatible.paths.log, "utf-8")).not.toMatch(/integrity check/);
+    });
+
+    it("does not refresh while the store's publication is known broken, and still runs the daily check", async () => {
+      const { repo, commonDir, paths } = setup("hammer");
+      const storePath = path.join(tempDir, "store");
+      let known: BrokenVectorIndex | null = brokenIndex(storePath);
+      let checks = 0;
+      const deps: Partial<RefreshWorkerDeps> = {
+        readKnownBroken: () => known,
+        checkIntegrity: () => { checks += 1; return { broken: known }; },
+      };
+      const first = runWorker(repo, commonDir, deps);
+      expect(await first.passes).toBe(0);
+      expect(first.calls.index).toBe(0);
+      expect(checks).toBe(1);
+      expect(first.notifications.map((entry) => entry.action?.label)).toEqual(["Repair"]);
+      expect(isRefreshLockHeld(paths.lock)).toBe(false);
+
+      const second = runWorker(repo, commonDir, deps);
+      expect(await second.passes).toBe(0);
+      expect(second.calls.index).toBe(0);
+      expect(second.notifications).toEqual([]);
+      const skipped = fs.readFileSync(paths.log, "utf-8").split("\n").filter((line) => line.startsWith("== skipped "));
+      expect(skipped).toHaveLength(2);
+      expect(skipped[0]).toContain("publication generation:g1:abc");
+      expect(skipped[0]).toMatch(/repair with: \S+ \S+ repair --host codex --project /);
+
+      known = null;
+      const repaired = runWorker(repo, commonDir, deps);
+      expect(await repaired.passes).toBe(1);
+      expect(repaired.calls.index).toBe(1);
+    });
+
+    it("reads the broken publication from the record next to the store until the publication changes", async () => {
+      const { repo, commonDir, paths } = setup("recorded");
+      const indexPath = resolveProjectIndexPath(repo, "project", "codex");
+      const storePath = path.join(indexPath, "vectors");
+      fs.mkdirSync(indexPath, { recursive: true });
+      fs.writeFileSync(storePath, "interrupted save");
+      fs.writeFileSync(`${storePath}.meta.json`, "{}");
+      recordVectorIntegrityFailure(storePath, inspectVectorPublication(storePath), {
+        artifact: "vectors",
+        reason: "trailer-missing",
+        path: storePath,
+        detail: "no trailer",
+      });
+      // Another process found the failure: this one knows it only from the record.
+      resetKnownVectorIntegrityFailuresForTests();
+      const env = { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" };
+
+      const broken = runWorker(repo, commonDir, { env });
+      expect(await broken.passes).toBe(0);
+      expect(broken.calls.index).toBe(0);
+      expect(fs.readFileSync(paths.log, "utf-8")).toContain(`vectors ${storePath} (trailer-missing)`);
+
+      fs.writeFileSync(storePath, "a different, longer publication");
+      const replaced = runWorker(repo, commonDir, { env });
+      expect(await replaced.passes).toBe(1);
+      expect(replaced.calls.index).toBe(1);
+    });
+
+    it("keeps a busy store's pass and does not record it as broken", async () => {
+      const { repo, commonDir, paths } = setup("busy");
+      const { passes, notifications } = runWorker(repo, commonDir, { runPass: () => ({ exitCode: 1, busy: true }) });
+      expect(await passes).toBe(1);
+      expect(notifications).toEqual([]);
+      const log = fs.readFileSync(paths.log, "utf-8");
+      expect(log).toMatch(/^== busy: another index operation holds the store/m);
+      expect(log).not.toMatch(/^== skipped /m);
     });
   });
 });
