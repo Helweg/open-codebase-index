@@ -20,10 +20,10 @@ interface CodexManifestMetadata {
   author?: { url?: string };
   homepage: string;
   repository: string;
+  license: string;
   interface: {
     websiteURL: string;
     privacyPolicyURL: string;
-    termsOfServiceURL: string;
   };
 }
 
@@ -50,6 +50,13 @@ function readJson<T>(filePath: string): T {
 
 function readText(filePath: string): string {
   return readFileSync(filePath, "utf-8");
+}
+
+function expectCodexContactAndPolicy(manifest: CodexManifestMetadata, repositoryUrl: string): void {
+  expect(manifest.author).not.toHaveProperty("email");
+  expect(manifest.license).toBe("MIT");
+  expect(manifest.interface.privacyPolicyURL).toBe(`${repositoryUrl}/blob/main/SECURITY.md#data-privacy`);
+  expect(manifest.interface).not.toHaveProperty("termsOfServiceURL");
 }
 
 function prepareMetadata(packageName: string, outputDir: string, repositoryUrl?: string): void {
@@ -173,11 +180,14 @@ describe("Phase 1 product identity compatibility", () => {
     expect(claudeManifest.homepage).toBe(current.repository);
     expect(claudeManifest.repository).toBe(current.repository);
     expect(claudeManifest.author?.url).toBe(current.repository);
+    expect(claudeManifest.author).not.toHaveProperty("email");
     expect(claudeMarketplace.owner.url).toBe(current.repository);
+    expect(claudeMarketplace.owner).not.toHaveProperty("email");
     expect(codexManifest.homepage).toBe(current.repository);
     expect(codexManifest.repository).toBe(current.repository);
     expect(codexManifest.interface.websiteURL).toBe(current.repository);
     expect(codexManifest.author?.url).toBe(current.repository);
+    expectCodexContactAndPolicy(codexManifest, current.repository);
   });
 
   it("stages current metadata with the legacy MCP binary and both human CLI aliases", () => {
@@ -200,9 +210,9 @@ describe("Phase 1 product identity compatibility", () => {
       expect(readText(path.join(tempDir, "package.json"))).toBe(readText("package.json"));
       expect(readText(path.join(tempDir, "package-lock.json"))).toBe(readText("package-lock.json"));
       expect(readText(path.join(tempDir, ".mcp.json"))).toBe(readText(".mcp.json"));
-      expect(readText(path.join(tempDir, ".claude-plugin", "plugin.json"))).toBe(
-        readText(".claude-plugin/plugin.json"),
-      );
+      for (const manifestPath of [".claude-plugin/plugin.json", ".claude-plugin/marketplace.json", ".codex-plugin/plugin.json"]) {
+        expect(readText(path.join(tempDir, manifestPath))).toBe(readText(manifestPath));
+      }
       expect(packageJson).toEqual(checkedInPackageJson);
       expect(packageLock).toEqual(checkedInPackageLock);
     } finally {
@@ -264,11 +274,14 @@ describe("Phase 1 product identity compatibility", () => {
       expect(stagedClaudeManifest.homepage).toBe(IDENTITY_CATALOG.product.current.repository);
       expect(stagedClaudeManifest.repository).toBe(IDENTITY_CATALOG.product.current.repository);
       expect(stagedClaudeManifest.author?.url).toBe(IDENTITY_CATALOG.product.current.repository);
+      expect(stagedClaudeManifest.author).not.toHaveProperty("email");
       expect(stagedCodexManifest.homepage).toBe(IDENTITY_CATALOG.product.current.repository);
       expect(stagedCodexManifest.repository).toBe(IDENTITY_CATALOG.product.current.repository);
       expect(stagedCodexManifest.author?.url).toBe(IDENTITY_CATALOG.product.current.repository);
       expect(stagedCodexManifest.interface.websiteURL).toBe(IDENTITY_CATALOG.product.current.repository);
+      expectCodexContactAndPolicy(stagedCodexManifest, IDENTITY_CATALOG.product.current.repository);
       expect(stagedClaudeMarketplace.owner.url).toBe(IDENTITY_CATALOG.product.current.repository);
+      expect(stagedClaudeMarketplace.owner).not.toHaveProperty("email");
       expect(existsSync(path.join(tempDir, ".opencode"))).toBe(false);
       expect(existsSync(path.join(tempDir, ".claude"))).toBe(false);
       expect(existsSync(path.join(tempDir, ".codebase-index"))).toBe(false);
@@ -293,9 +306,9 @@ describe("Phase 1 product identity compatibility", () => {
 
   it("stages metadata with an explicit repository override", () => {
     const tempDir = mkdtempSync(path.join(os.tmpdir(), "codebase-index-repo-override-metadata-"));
-    const repositoryUrl = "https://github.com/Helweg/open-codebase-index";
+    const repositoryUrl = IDENTITY_CATALOG.product.current.repository;
     try {
-      prepareMetadata(IDENTITY_CATALOG.product.future.packageName, tempDir, repositoryUrl);
+      prepareMetadata(IDENTITY_CATALOG.product.future.packageName, tempDir, `${repositoryUrl}/`);
       const packageJson = readJson<PackageMetadata>(path.join(tempDir, "package.json"));
       const packageLock = readJson<PackageLockMetadata>(path.join(tempDir, "package-lock.json"));
       const stagedMcpManifest = readJson<{
@@ -319,13 +332,14 @@ describe("Phase 1 product identity compatibility", () => {
       expect(stagedClaudeManifest.homepage).toBe(repositoryUrl);
       expect(stagedClaudeManifest.repository).toBe(repositoryUrl);
       expect(stagedClaudeManifest.author?.url).toBe(repositoryUrl);
+      expect(stagedClaudeManifest.author).not.toHaveProperty("email");
       expect(stagedCodexManifest.homepage).toBe(repositoryUrl);
       expect(stagedCodexManifest.repository).toBe(repositoryUrl);
       expect(stagedCodexManifest.author?.url).toBe(repositoryUrl);
       expect(stagedCodexManifest.interface.websiteURL).toBe(repositoryUrl);
-      expect(stagedCodexManifest.interface.privacyPolicyURL).toBe(`${repositoryUrl}/blob/main/SECURITY.md`);
-      expect(stagedCodexManifest.interface.termsOfServiceURL).toBe(`${repositoryUrl}/blob/main/LICENSE`);
+      expectCodexContactAndPolicy(stagedCodexManifest, repositoryUrl);
       expect(stagedClaudeMarketplace.owner.url).toBe(repositoryUrl);
+      expect(stagedClaudeMarketplace.owner).not.toHaveProperty("email");
       expect(stagedMcpManifest.mcpServers["codebase-index"].args[2]).toBe(IDENTITY_CATALOG.product.future.packageName);
     } finally {
       rmSync(tempDir, { recursive: true, force: true });

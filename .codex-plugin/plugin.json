@@ -4,7 +4,6 @@
   "description": "Semantic code search and codebase graph tools for Codex",
   "author": {
     "name": "Kenneth",
-    "email": "kenneth@example.com",
     "url": "https://github.com/Helweg/open-codebase-index"
   },
   "homepage": "https://github.com/Helweg/open-codebase-index",
@@ -33,8 +32,7 @@
       "Search"
     ],
     "websiteURL": "https://github.com/Helweg/open-codebase-index",
-    "privacyPolicyURL": "https://github.com/Helweg/open-codebase-index/blob/main/SECURITY.md",
-    "termsOfServiceURL": "https://github.com/Helweg/open-codebase-index/blob/main/LICENSE",
+    "privacyPolicyURL": "https://github.com/Helweg/open-codebase-index/blob/main/SECURITY.md#data-privacy",
     "brandColor": "#3B82F6",
     "defaultPrompt": [
       "Check index_status when readiness is unknown. Use one compact codebase_context first pass (tokenBudget: 600, limit: 5) only for unfamiliar repository orientation. Use implementation_lookup directly for known definitions and call_graph or call_graph_path directly for relationships; read known paths and grep exact identifiers without a mandatory context call."
