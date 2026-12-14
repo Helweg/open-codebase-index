@@ -3059,6 +3059,12 @@ export class Indexer {
       && existsSync(path.join(this.indexPath, "force-index-phase"));
   }
 
+  /** Whether recovering this interrupted owner finishes a clear, which removes indexed data. */
+  private recoveryFinishesClear(owner: IndexLockOwner): boolean {
+    return owner.clearRecovery !== undefined
+      || (owner.operation === "clear" && owner.recoveryProtocolVersion !== 1);
+  }
+
   private async recoverFromInterruptedIndexingUnlocked(owners: readonly IndexLockOwner[]): Promise<void> {
     for (const owner of owners) {
       this.logger.warn("Detected interrupted indexing session, recovering...", {
@@ -4638,11 +4644,7 @@ export class Indexer {
             "the legacy clearing phase ownership is unknown. The recovery marker was retained for manual inspection."
           );
         }
-        const shouldReset = recoveredOwners.some(
-          (owner) => owner.clearRecovery !== undefined
-            || (owner.operation === "clear" && owner.recoveryProtocolVersion !== 1),
-        );
-        if (shouldReset) {
+        if (recoveredOwners.some((owner) => this.recoveryFinishesClear(owner))) {
           await this.resetLocalIndexArtifacts();
         }
       }
@@ -5053,9 +5055,15 @@ export class Indexer {
       path.join(this.indexPath, "inverted-index.json"),
     ];
 
-    // The vector publication goes in its own order, so a reader never finds half of it.
-    for (const targetPath of getVectorStoreArtifactPaths(path.join(this.indexPath, "vectors"))) {
-      await fsPromises.rm(targetPath, { recursive: true, force: true });
+    const storePath = path.join(this.indexPath, "vectors");
+    if (this.config.indexing.mode !== "structural" && this.configuredProviderInfo) {
+      // The vector index is emptied by publishing an empty generation, before anything else is
+      // removed: a reset that fails or stops here has changed nothing, and the publication it
+      // replaces stays on disk as the previous one.
+      new VectorStore(storePath, this.configuredProviderInfo.modelInfo.dimensions).save();
+      clearVectorIntegrityFailure(storePath);
+    } else {
+      resetPaths.push(...getVectorStoreArtifactPaths(storePath));
     }
     await Promise.all(resetPaths.map((targetPath) => fsPromises.rm(targetPath, { recursive: true, force: true })));
     await this.removeProjectRuntimeStateArtifacts();
@@ -8448,8 +8456,27 @@ export class Indexer {
         // itself first: a vector index that loads is left as it is without a writer ever
         // initializing, and an unreadable database stops the repair before anything changes.
         await this.probeStoreForVectorRepair(result);
-        // An interrupted writer's leftovers are a writer's to recover, whatever the vectors say.
-        if (!result.broken && recoveredOwners.length === 0) return result;
+        // Finishing an interrupted clear removes what is indexed. That is an index run's to do:
+        // the repair stops, and its failure leaves the interrupted owner's marker for that run.
+        const interruptedClear = recoveredOwners.find(
+          (owner) => this.recoveryFinishesClear(owner) || this.hasUnknownLegacyForceIndexClear(owner),
+        );
+        if (interruptedClear) {
+          const indexCommand = ["ocbi", "index", "--host", this.host, "--project", this.projectRoot]
+            .map(quoteShellWord).join(" ");
+          throw new VectorRepairBlockedError(
+            `An earlier ${interruptedClear.operation} of this store (pid ${interruptedClear.pid}) stopped while it was clearing the index, ` +
+            "and a repair does not finish a clear. Nothing was changed. " +
+            `The next index run finishes it and indexes the project again: \`${indexCommand}\`.`,
+          );
+        }
+        // An interrupted writer's other leftovers are a writer's to recover, whatever the vectors say.
+        if (!result.broken && recoveredOwners.length === 0) {
+          // Another process may have published since this one loaded the store, and the lease
+          // records the store as it is now: what is loaded goes, so the next use reads it again.
+          this.resetLoadedIndexState(this.initializationMode === "reader");
+          return result;
+        }
 
         const repair: NonNullable<Indexer["vectorRepair"]> = { broken: null, keepArtifacts: true };
         this.vectorRepair = repair;

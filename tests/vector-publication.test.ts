@@ -128,19 +128,31 @@ describe("vector publication", () => {
 
     it("keeps a store that published a pointer and lost it in the generation layout", () => {
       const generations = getVectorGenerationsPath(storePath);
-      fs.mkdirSync(path.join(generations, "g-1"), { recursive: true });
-      // A generation no pointer ever named: a first save that stopped before publishing.
+      // What a first save leaves when it stops before publishing: a generation being written, or one still holding its pointer.
+      fs.mkdirSync(path.join(generations, ".staging-g-0"), { recursive: true });
+      fs.mkdirSync(path.join(generations, "g-1"));
+      fs.writeFileSync(path.join(generations, "g-1", "pointer.pending"), JSON.stringify({ generation: "g-1" }));
       expect(inspectVectorPublication(storePath).layout).toBe("absent");
       fs.writeFileSync(storePath, "vectors");
       fs.writeFileSync(`${storePath}.meta.json`, "{}");
       expect(inspectVectorPublication(storePath).layout).toBe("legacy");
 
-      fs.writeFileSync(path.join(generations, ".published"), "");
+      // Publishing is the rename of that pointer, and nothing else records it.
+      fs.renameSync(path.join(generations, "g-1", "pointer.pending"), getVectorPointerPath(storePath));
+      expect(inspectVectorPublication(storePath).identity.startsWith("generation:g-1:")).toBe(true);
+
+      fs.rmSync(getVectorPointerPath(storePath));
       const lost = inspectVectorPublication(storePath);
       expect(lost.layout).toBe("generation");
       expect(lost.generation).toBeUndefined();
       expect(lost.identity.startsWith("pointer-missing:")).toBe(true);
       expect(lost.vectorsPath).toBe(getVectorPointerPath(storePath));
+      expect(inspectVectorPublication(storePath).identity).toBe(lost.identity);
+
+      // A later save that stopped before publishing does not hide the loss.
+      fs.mkdirSync(path.join(generations, "g-2"));
+      fs.writeFileSync(path.join(generations, "g-2", "pointer.pending"), "{}");
+      expect(inspectVectorPublication(storePath).layout).toBe("generation");
 
       fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify({ generation: "g-1" }));
       expect(inspectVectorPublication(storePath).identity.startsWith("generation:g-1:")).toBe(true);
@@ -159,7 +171,6 @@ describe("vector publication", () => {
 
     it("lists every path a store can occupy", () => {
       expect(getVectorStoreArtifactPaths(storePath)).toEqual([
-        path.join(`${storePath}.generations`, ".published"),
         storePath,
         `${storePath}.meta.json`,
         `${storePath}.pointer.json`,

@@ -1,3 +1,4 @@
+import { spawnSync } from "node:child_process";
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -471,6 +472,22 @@ describe("vector index integrity", () => {
     expect((await createIndexer().getStatus()).indexed).toBe(true);
   });
 
+  it("leaves an indexer that loaded the store earlier reading what another one published since", async () => {
+    const warm = createIndexer();
+    await warm.index();
+    const earlier = await warm.getStatus();
+    expect(earlier.indexed).toBe(true);
+
+    fs.writeFileSync(path.join(tempDir, "src", "delta.ts"), "export function delta() {\n  return 42;\n}\n");
+    await createIndexer().index();
+    const published = await createIndexer().getStatus();
+    expect(published.vectorCount).toBeGreaterThan(earlier.vectorCount);
+
+    expect((await warm.repairVectorStore()).outcome).toBe("healthy");
+    expect((await warm.getStatus()).vectorCount).toBe(published.vectorCount);
+    expect((await warm.search("delta", 5)).some((result) => result.filePath.endsWith("delta.ts"))).toBe(true);
+  });
+
   it("names a pointer that does not parse", async () => {
     await indexProject();
     fs.writeFileSync(getVectorPointerPath(storePath), "{ half a poin");
@@ -489,6 +506,9 @@ describe("vector index integrity", () => {
     const { keys, embedCalls } = await indexProject();
     const pointerPath = getVectorPointerPath(storePath);
     const generation = inspectVectorPublication(storePath).generation;
+    // A first save records its publication by the rename of the pointer alone: nothing else was written to say so.
+    expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toEqual([generation]);
+    expect(fs.readdirSync(path.join(getVectorGenerationsPath(storePath), generation ?? "")).sort()).toEqual(["vectors", "vectors.meta.json"]);
     fs.rmSync(pointerPath);
 
     const status = await createIndexer().getStatus();
@@ -740,6 +760,113 @@ describe("vector index integrity", () => {
       expect(status.indexed).toBe(true);
       expect(status.readIssues ?? []).toEqual([]);
       expect((await createIndexer().getStatus()).indexed).toBe(true);
+    });
+    describe("a clear that stopped before it finished", () => {
+      let keys: string[];
+      let pointer: string;
+
+      function recoveryMarkers(): string[] {
+        return fs.readdirSync(indexPath).filter((name) => name.startsWith("indexing.lock.recovery."));
+      }
+
+      beforeEach(async () => {
+        ({ keys } = await indexProject());
+        pointer = fs.readFileSync(getVectorPointerPath(storePath), "utf-8");
+        // The lease of a process that died while it was clearing, before it replaced anything.
+        const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+        expect(dead.status).toBe(0);
+        const lockPath = path.join(indexPath, "indexing.lock");
+        fs.mkdirSync(lockPath);
+        fs.writeFileSync(path.join(lockPath, "owner.json"), JSON.stringify({
+          pid: dead.pid,
+          hostname: os.hostname(),
+          startedAt: new Date().toISOString(),
+          operation: "clear",
+          token: "11111111-1111-4111-8111-111111111111",
+          recoveryProtocolVersion: 1,
+          clearRecovery: {
+            phase: "clearing",
+            embeddingProvider: "custom",
+            embeddingModel: "mock-8d",
+            embeddingDimensions: DIMENSIONS,
+            embeddingStrategyVersion: "2",
+            compatibilityDecision: "compatible",
+          },
+        }));
+      });
+
+      it("is not finished by a repair, which leaves the store and the interrupted lease as they are", async () => {
+        const result = await createIndexer().repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain("stopped while it was clearing the index");
+        expect(result.message).toContain("Nothing was changed");
+        expect(result.message).toContain(`ocbi index --host opencode --project ${tempDir}`);
+        await closeAll();
+
+        expect(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")).toBe(pointer);
+        expect(storedKeys()).toEqual(keys);
+        const database = openDatabase();
+        expect(database.getAllBranches().flatMap((branch) => database.getBranchChunkIds(branch)).sort()).toEqual(keys);
+        // The clear is still there for the index run that finishes it.
+        expect(recoveryMarkers()).toHaveLength(1);
+        expect((await createIndexer().repairVectorStore()).outcome).toBe("unsupported");
+        expect(recoveryMarkers()).toHaveLength(1);
+      });
+
+      it("is finished by the next index run, which empties the vector index by publishing over it", async () => {
+        const cleared = inspectVectorPublication(storePath).generation;
+        const save = VectorStore.prototype.save;
+        const publications: Array<{ vectorCount: number; previousGeneration?: string; clearedOnDisk: boolean }> = [];
+        const saveSpy = vi.spyOn(VectorStore.prototype, "save").mockImplementation(function (this: VectorStore): void {
+          save.call(this);
+          const published = JSON.parse(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")) as { vectorCount: number; previousGeneration?: string };
+          publications.push({
+            vectorCount: published.vectorCount,
+            previousGeneration: published.previousGeneration,
+            clearedOnDisk: fs.existsSync(path.join(getVectorGenerationsPath(storePath), cleared ?? "", "vectors")),
+          });
+        });
+        try {
+          const stats = await createIndexer().index();
+          expect(stats.failedChunks).toBe(0);
+        } finally {
+          saveSpy.mockRestore();
+        }
+        await closeAll();
+
+        // The clear replaced the publication with an empty one, and kept what it cleared until the next save.
+        expect(publications[0]).toEqual({ vectorCount: 0, previousGeneration: cleared, clearedOnDisk: true });
+        expect(recoveryMarkers()).toEqual([]);
+        expect(storedKeys()).toEqual(keys);
+        const status = await createIndexer().getStatus();
+        expect(status.indexed).toBe(true);
+        expect(status.readIssues ?? []).toEqual([]);
+      });
+
+      it("keeps the store whole when that run cannot publish the empty index", async () => {
+        const generations = getVectorGenerationsPath(storePath);
+        fs.chmodSync(generations, 0o555);
+        try {
+          await expect(createIndexer().index()).rejects.toThrow();
+        } finally {
+          fs.chmodSync(generations, 0o755);
+        }
+        await closeAll();
+
+        expect(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")).toBe(pointer);
+        expect(storedKeys()).toEqual(keys);
+        const database = openDatabase();
+        expect(database.getAllBranches().flatMap((branch) => database.getBranchChunkIds(branch)).sort()).toEqual(keys);
+        database.close();
+        databases = [];
+        expect(recoveryMarkers()).toHaveLength(1);
+
+        // Once it can publish, the same run finishes the clear.
+        expect((await createIndexer().index()).failedChunks).toBe(0);
+        await closeAll();
+        expect(recoveryMarkers()).toEqual([]);
+        expect(storedKeys()).toEqual(keys);
+      });
     });
   });
 });
