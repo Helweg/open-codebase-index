@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config/schema.js";
 import { createCustomProviderInfo } from "../src/embeddings/detector.js";
 import { createEmbeddingProvider } from "../src/embeddings/provider.js";
+import { IndexIntegrityError } from "../src/indexer/errors.js";
 import type { Indexer, IndexProgress, IndexStats } from "../src/indexer/index.js";
 import {
   executeMcpOperation,
@@ -94,6 +95,31 @@ describe("MCP operation execution", () => {
     expect(serialized).not.toContain("user-input");
     expect(serialized).not.toContain("/private/work");
     expect(serialized).not.toContain("provider.invalid");
+  });
+
+  it("reports a broken vector index as unavailable, not retryable, with the repair as the next action", async () => {
+    const message = "The vector index of /store/index cannot be read: vectors /store/index/vectors (trailer-missing). "
+      + "Repair it with: ocbi repair --host jcode --project /repo";
+    const result = await executeMcpOperation(runtime, "codebase_search", createExtra(), async () => {
+      throw new IndexIntegrityError(message, {
+        storePath: "/store/index",
+        artifact: "vectors",
+        reason: "trailer-missing",
+        artifactPath: "/store/index/vectors",
+        identity: "legacy:1:2:3:4",
+        detail: "no trailer",
+        repairCommand: "ocbi repair --host jcode --project /repo",
+      });
+    });
+
+    expect(result.isError).toBe(true);
+    expect(result.structuredContent).toMatchObject({
+      error: { code: "INDEX_UNAVAILABLE", operation: "codebase_search", retryable: false, nextAction: message },
+    });
+    const text = result.content[0]?.type === "text" ? result.content[0].text : "";
+    expect(text).toContain("/store/index/vectors (trailer-missing)");
+    expect(text).toContain("ocbi repair --host jcode --project /repo");
+    expect(text).not.toContain("run index_codebase if needed");
   });
 
   it("keeps diagnostics initialization failures inside the structured error boundary", async () => {

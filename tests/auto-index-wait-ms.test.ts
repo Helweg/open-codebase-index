@@ -97,6 +97,45 @@ describe("waitForPublishedSnapshot", () => {
     expect((settledAt ?? 0) - startedAt).toBeLessThan(120_500);
   });
 
+  it("returns at once for a broken vector index instead of waiting for a writer", async () => {
+    const startedAt = Date.now();
+    const integrity = {
+      storePath: "/store/index",
+      artifact: "vectors",
+      reason: "trailer-missing",
+      artifactPath: "/store/index/vectors",
+      identity: "legacy:1:2:3:4",
+      detail: "no trailer",
+      repairCommand: "ocbi repair",
+    };
+    const getIndexFreshness = vi.fn(async () => ({
+      current: false,
+      readable: false,
+      reason: "unreadable",
+      integrity,
+      message: "The vector index is broken.",
+    }));
+    const indexer = { getIndexFreshness } as unknown as Indexer;
+
+    await waitForPublishedSnapshot({ getIndexer: () => indexer }, 360_000);
+
+    expect(getIndexFreshness).toHaveBeenCalledTimes(1);
+    expect(Date.now() - startedAt).toBeLessThan(250);
+  });
+
+  it("keeps waiting for a store that is unreadable for another reason", async () => {
+    const getIndexFreshness = vi.fn(async () => ({ current: false, readable: false, reason: "unreadable" }));
+    const indexer = { getIndexFreshness } as unknown as Indexer;
+    let settled = false;
+
+    const wait = waitForPublishedSnapshot({ getIndexer: () => indexer }, 2_000).then(() => { settled = true; });
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(settled).toBe(false);
+    await vi.advanceTimersByTimeAsync(1_500);
+    await wait;
+    expect(getIndexFreshness.mock.calls.length).toBeGreaterThan(1);
+  });
+
   it("returns without polling when the wait is zero", async () => {
     const { coordinator, getStatus } = coordinatorPublishingAt(Number.POSITIVE_INFINITY);
     await waitForPublishedSnapshot(coordinator, 0);
