@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrade notes
+
+- **Final release under both npm names**: This is the last release to publish and support both `open-codebase-index` and `opencode-codebase-index`. Subsequent releases, including fixes, will ship only as `open-codebase-index`. OpenCode v1 and v2 remain supported, and the canonical package will keep the `opencode-codebase-index-mcp` binary alias. Existing pinned versions of the legacy package remain installable; npm will not automatically redirect or upgrade installs across names. See [migration instructions](https://github.com/Helweg/open-codebase-index/blob/main/docs/installation.md#migrate-from-the-legacy-npm-package).
+
 ### Fixed
 
 - **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.

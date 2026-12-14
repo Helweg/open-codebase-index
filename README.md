@@ -10,7 +10,7 @@
 
 `open-codebase-index` has one local indexing core for semantic search, BM25 keyword search, branch-aware filtering, symbol lookup, and call-graph navigation. Access it through the OpenCode v1/v2 plugin, the shared Pi/omp native extension with a separate entry point for each host, the shared stdio MCP server, or the standalone `ocbi` CLI.
 
-New installs should use `open-codebase-index` and `open-codebase-index-mcp`. The legacy package `opencode-codebase-index` and `opencode-codebase-index-mcp` remain supported aliases.
+New installs should use the `open-codebase-index` npm package and the `open-codebase-index-mcp` binary. If you already use `opencode-codebase-index`, see [how to migrate to the canonical package](docs/installation.md#migrate-from-the-legacy-npm-package).
 
 ## Choose your host
 
@@ -65,12 +65,6 @@ Requires Node.js 22.22 or newer. Node.js 24 LTS is recommended.
    npm install open-codebase-index
    ```
 
-   Legacy installs continue to work with:
-
-   ```bash
-   npm install opencode-codebase-index
-   ```
-
 2. Add it to `opencode.json`:
 
    For OpenCode 2.x:
@@ -86,22 +80,6 @@ Requires Node.js 22.22 or newer. Node.js 24 LTS is recommended.
    ```json
    {
      "plugin": ["open-codebase-index"]
-   }
-   ```
-
-   Legacy alias (OpenCode 2.x):
-
-   ```json
-   {
-     "plugins": ["opencode-codebase-index"]
-   }
-   ```
-
-   Legacy alias (OpenCode 1.x):
-
-   ```json
-   {
-     "plugin": ["opencode-codebase-index"]
    }
    ```
 
@@ -319,7 +297,7 @@ Native changes require Rust and `npm run build:native`. See [Contributing](CONTR
 - [Evaluation](docs/evaluation.md)
 - [Cross-repository benchmarking](docs/benchmarking-cross-repo.md)
 - [Adding language support](docs/adding-language-support.md)
-- [Future `open-codebase-index` rename plan](docs/rename-to-open-codebase-index.md)
+- [Migrate from the legacy npm package](docs/installation.md#migrate-from-the-legacy-npm-package)
 - [Contributing](CONTRIBUTING.md)
 - [Security](SECURITY.md)
 - [Changelog](CHANGELOG.md)

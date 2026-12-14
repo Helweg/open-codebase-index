@@ -1,6 +1,6 @@
 # Installation and host setup
 
-`open-codebase-index` requires Node.js 22.22 or newer and is the preferred package identity. Node.js 24 LTS is recommended. `opencode-codebase-index` remains a supported legacy package alias, and `open-codebase-index-mcp` is the preferred binary alias.
+Install `open-codebase-index` and use `open-codebase-index-mcp` for MCP. Node.js 22.22 or newer is required; Node.js 24 LTS is recommended. If you use `opencode-codebase-index`, see [migration instructions](#migrate-from-the-legacy-npm-package).
 
 The published package bundles the MCP server code it uses and includes native binaries for supported platforms. It does not install an external MCP SDK, OpenCode SDK runtime, or `cross-spawn`. A co-installed OpenCode host manages its own dependencies; this package does not replace or patch them.
 
@@ -14,12 +14,6 @@ Install the package:
 
 ```bash
 npm install open-codebase-index
-```
-
-Legacy install:
-
-```bash
-npm install opencode-codebase-index
 ```
 
 Add it to `opencode.json`:
@@ -40,22 +34,6 @@ For OpenCode 1.x (1.3.4 or newer):
 }
 ```
 
-Legacy OpenCode alias (OpenCode 2.x):
-
-```json
-{
-  "plugins": ["opencode-codebase-index"]
-}
-```
-
-Legacy OpenCode alias (OpenCode 1.x):
-
-```json
-{
-  "plugin": ["opencode-codebase-index"]
-}
-```
-
 Open the repository, run `/status`, and then run `/index`.
 
 OpenCode uses:
@@ -64,6 +42,22 @@ OpenCode uses:
 - project index: `.opencode/index/`
 - global config: `~/.config/opencode/codebase-index.json`
 - global index: `~/.opencode/global-index/`
+
+## Migrate from the legacy npm package
+
+The final dual-release notice supersedes the earlier plan for `opencode-codebase-index`: the final dual release is the last to ship under the old name, and all later releases, including fixes, ship only as `open-codebase-index`.
+
+The switch from `opencode-codebase-index` to `open-codebase-index` is manual. Already published legacy versions will not be unpublished and remain installable by exact version. npm will not automatically redirect or upgrade installs across names, and there is no forwarding package.
+
+1. **OpenCode plugin:** In `opencode.json`, replace the `opencode-codebase-index` entry with `open-codebase-index` in `plugins` (OpenCode v2) or `plugin` (OpenCode v1). Do not add a second entry or change the config key. Keep your existing embedding provider, configuration, and index directories; the package rename does not require rebuilding the index.
+2. **Direct npm installs and integrations:** Replace the old package with `open-codebase-index`. Where applicable, update dependency declarations and `import` or `require()` references, then rerun your package manager's install to regenerate the lockfile.
+3. **Explicit MCP launches:** Use `open-codebase-index` as the npm package and `open-codebase-index-mcp` as the binary. Keep your existing `--host` value, other arguments, and environment settings. For example, an OpenCode launch with an explicit project path becomes:
+
+   ```bash
+   npx -y --package open-codebase-index open-codebase-index-mcp --host opencode --project /path/to/repo
+   ```
+
+OpenCode v1 and v2 remain supported. The canonical package will keep `opencode-codebase-index-mcp` as a compatibility alias even after legacy npm releases stop.
 
 ## Jcode
 
@@ -251,11 +245,7 @@ Run the published MCP server with `npx`:
 npx -y --package open-codebase-index open-codebase-index-mcp --project /path/to/repo
 ```
 
-Legacy command:
-
-```bash
-npx -y --package opencode-codebase-index opencode-codebase-index-mcp --project /path/to/repo
-```
+If your MCP launch uses the legacy npm package, see [migration instructions](#migrate-from-the-legacy-npm-package).
 
 Example MCP configuration:
 
