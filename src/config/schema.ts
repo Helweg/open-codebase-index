@@ -37,6 +37,9 @@ export interface ScipTypeScriptConfig {
   requireFreshIndex: boolean;
 }
 
+/** The CLI flag that lets `ocbi index --force` through `indexing.allowForceRebuild: false`. */
+export const FORCE_REBUILD_OVERRIDE_FLAG = "--allow-shared-rebuild" as const;
+
 export interface IndexingConfig {
   /**
    * hybrid builds semantic vectors plus the structural catalog. structural builds

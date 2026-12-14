@@ -7,7 +7,7 @@ import { promisify } from "util";
 import PQueue from "p-queue";
 import pRetry from "p-retry";
 
-import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
+import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, FORCE_REBUILD_OVERRIDE_FLAG, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
 import { ConfiguredProviderInfo, resolveConfiguredEmbeddingProvider } from "../embeddings/detector.js";
 import { EmbeddingFallbackError, reportEmbeddingFallback } from "../embeddings/fallback.js";
 import {
@@ -50,7 +50,6 @@ export { IndexIntegrityError, UnsupportedIndexOperationError, type IndexIntegrit
 import {
   clearVectorIntegrityFailure,
   getKnownVectorIntegrityFailure,
-  getVectorStoreArtifactPaths,
   inspectVectorPublication,
   recordVectorIntegrityFailure,
   type VectorIntegrityFailure,
@@ -4199,6 +4198,34 @@ export class Indexer {
     return ["ocbi", "repair", "--host", this.host, "--project", this.projectRoot].map(quoteShellWord).join(" ");
   }
 
+  /**
+   * How to replace the whole store when its vector index cannot be rebuilt from
+   * what the database holds. A forced rebuild is refused on a secondary checkout,
+   * builds a separate index from a worktree that inherits one, and on a global
+   * store does not get past a broken vector index, so each gets its own words.
+   * The command carries the override where the config refuses forced rebuilds.
+   */
+  private getFullRebuildGuidance(): string {
+    const force = this.config.indexing.allowForceRebuild ? ["--force"] : ["--force", FORCE_REBUILD_OVERRIDE_FLAG];
+    const command = (projectRoot: string): string =>
+      ["ocbi", "index", ...force, "--host", this.host, "--project", projectRoot].map(quoteShellWord).join(" ");
+    if (this.config.scope === "global") {
+      return "This store is shared by every project in global scope, and a forced rebuild from one project does not replace its vector index. " +
+        `Remove or restore the store ${this.indexPath} by hand while no host is using it, then index each project again.`;
+    }
+    const secondaryRoute = this.getRoutedSecondaryCheckout();
+    if (secondaryRoute) {
+      return secondaryRoute.primaryPath
+        ? `Rebuild the store, which re-embeds every file, from its primary checkout: \`${command(secondaryRoute.primaryPath)}\`.`
+        : `Rebuild the store, which re-embeds every file, with \`ocbi index ${force.join(" ")}\` from ${this.describeSharedStoreRepairCheckout(secondaryRoute)}.`;
+    }
+    if (!this.isProjectOwnedIndexPath()) {
+      return "This worktree reads an index that another checkout owns. " +
+        `Rebuild the store, which re-embeds every file, with \`ocbi index ${force.join(" ")}\` from the checkout that owns it.`;
+    }
+    return `Rebuild the store, which re-embeds every file: \`${command(this.projectRoot)}\`.`;
+  }
+
   private createVectorIntegrityIssue(publication: VectorPublication, failure: VectorIntegrityFailure): IndexIntegrityIssue {
     return {
       storePath: this.indexPath,
@@ -5063,10 +5090,12 @@ export class Indexer {
       // removed: a reset that fails or stops here has changed nothing, and the publication it
       // replaces stays on disk as the previous one.
       new VectorStore(storePath, this.configuredProviderInfo.modelInfo.dimensions).save();
-      clearVectorIntegrityFailure(storePath);
     } else {
-      resetPaths.push(...getVectorStoreArtifactPaths(storePath));
+      // No vector index is read here. What an earlier mode left goes in the order the store
+      // removes a publication, which never leaves half of one.
+      new VectorStore(storePath, 1).clear();
     }
+    clearVectorIntegrityFailure(storePath);
     await Promise.all(resetPaths.map((targetPath) => fsPromises.rm(targetPath, { recursive: true, force: true })));
     await this.removeProjectRuntimeStateArtifacts();
     await fsPromises.mkdir(this.indexPath, { recursive: true });
@@ -8540,13 +8569,12 @@ export class Indexer {
       }
     }
 
-    const rebuildCommand = ["ocbi", "index", "--force", "--host", this.host, "--project", this.projectRoot]
-      .map(quoteShellWord).join(" ");
+    const rebuild = this.getFullRebuildGuidance();
     if (!existsSync(dbPath)) {
       if (!broken) return providerInfo;
       throw new VectorRepairBlockedError(
         `The store has no index database (${dbPath}), so there are no stored embeddings to rebuild the vector index from. ` +
-        `Nothing was changed. Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`,
+        `Nothing was changed. ${rebuild}`,
       );
     }
     let database: Database;
@@ -8572,15 +8600,14 @@ export class Indexer {
   ): Promise<VectorRepairResult> {
     const { store, database, configuredProviderInfo } = this.requireLoadedIndexState();
     const vectorStore = requireLoadedCapability(store, "vector store");
-    const rebuildCommand = ["ocbi", "index", "--force", "--host", this.host, "--project", this.projectRoot]
-      .map(quoteShellWord).join(" ");
+    const rebuild = this.getFullRebuildGuidance();
 
     const compatibility = this.checkCompatibility();
     if (!compatibility.compatible) {
       result.outcome = "unsupported";
       result.message = "The stored embeddings do not match the configured embedding provider or model " +
         `(${compatibility.reason ?? "incompatible index"}), so they cannot rebuild the vector index. ` +
-        `Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+        rebuild;
       return result;
     }
 
@@ -8590,7 +8617,7 @@ export class Indexer {
     if (chunkIds.length === 0 && database.getChunkCount() > 0) {
       result.outcome = "unsupported";
       result.message = "The database names no branch catalog for its chunks, so it does not say which vectors the index held. " +
-        `Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+        rebuild;
       return result;
     }
 
@@ -8626,8 +8653,7 @@ export class Indexer {
       result.message = `${result.missingChunks} of ${result.catalogChunks} chunks have no chunk row or stored embedding, ` +
         "so the vector index cannot be rebuilt completely without re-embedding. Nothing was changed. " +
         `Run \`${this.getVectorRepairCommand()} --allow-partial\` to restore the ${result.restoredChunks} chunks that have both ` +
-        "and leave the others out of search until their files change, " +
-        `or rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+        `and leave the others out of search until their files change. Otherwise: ${rebuild}`;
       return result;
     }
     throwIfOperationAborted(options.signal);

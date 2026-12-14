@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, realpathSync, statSync } from "fs";
 import * as path from "path";
-import { parseConfig } from "../config/schema.js";
+import { FORCE_REBUILD_OVERRIDE_FLAG, parseConfig } from "../config/schema.js";
 import { getHostProjectConfigRelativePath } from "../config/paths.js";
 import type { HostMode } from "../config/host.js";
 import type { CallEdgeData, PathHopData, SymbolData } from "../native/index.js";
@@ -90,7 +90,7 @@ type PrImpactResult = Awaited<ReturnType<Indexer["getPrImpact"]>>;
 type IndexMessageResult = { kind: "message"; text: string };
 
 export const FORCE_REBUILD_DISABLED_CODE = "FORCE_REBUILD_DISABLED" as const;
-export const FORCE_REBUILD_OVERRIDE_FLAG = "--allow-shared-rebuild" as const;
+export { FORCE_REBUILD_OVERRIDE_FLAG };
 export type IndexForceRefusedResult = {
   kind: "refused";
   code: typeof FORCE_REBUILD_DISABLED_CODE;

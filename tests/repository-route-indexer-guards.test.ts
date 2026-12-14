@@ -9,6 +9,7 @@ import { loadMergedConfig } from "../src/config/merger.js";
 import { getRepositoryConfigPath, resetRepositoryRoutesForTests } from "../src/config/repository-route.js";
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
+import { inspectVectorPublication } from "../src/indexer/vector-publication.js";
 import { Database } from "../src/native/index.js";
 
 function git(directory: string, ...args: string[]): string {
@@ -211,6 +212,29 @@ describe("shared repository store guards on secondary checkouts", () => {
       expect((await primary.index()).failedChunks).toBe(0);
       expect(fs.readFileSync(keywordPath, "utf8")).not.toBe("{ not a keyword index");
       expect((await primary.search("sharedGuardTarget")).length).toBeGreaterThan(0);
+    });
+
+    it("sends a repair that needs a full rebuild to the primary checkout, where that rebuild is allowed", async () => {
+      writeRepoConfig();
+      await indexFromPrimary();
+      fs.truncateSync(inspectVectorPublication(path.join(store, "vectors")).vectorsPath, 10);
+      for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(path.join(store, `codebase.db${suffix}`), { force: true });
+      const primaryPath = fs.realpathSync(mainRoot);
+
+      const result = await createIndexer(worktreeRoot).repairVectorStore();
+      expect(result.outcome).toBe("unsupported");
+      expect(result.message).toContain(
+        `from its primary checkout: \`ocbi index --force --host codex --project ${primaryPath}\``,
+      );
+      expect(result.message).not.toContain(`--project ${fs.realpathSync(worktreeRoot)}`);
+
+      // The checkout it names can run that rebuild over the broken vector index; this one cannot.
+      await expect(createIndexer(worktreeRoot).forceIndex()).rejects.toThrow("limited to the primary checkout");
+      const rebuilt = await createIndexer(mainRoot, "claude").forceIndex();
+      expect(rebuilt.failedChunks).toBe(0);
+      const status = await createIndexer(mainRoot, "claude").getStatus();
+      expect(status.indexed).toBe(true);
+      expect(status.readIssues ?? []).toEqual([]);
     });
 
     it("keeps a corrupted database on a secondary and names the primary, while the primary still resets it", async () => {

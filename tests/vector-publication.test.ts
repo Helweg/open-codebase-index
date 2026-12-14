@@ -9,7 +9,6 @@ import {
   getVectorGenerationsPath,
   getVectorIntegrityRecordPath,
   getVectorPointerPath,
-  getVectorStoreArtifactPaths,
   inspectVectorPublication,
   readVectorIntegrityRecord,
   recordVectorIntegrityFailure,
@@ -193,16 +192,6 @@ describe("vector publication", () => {
         expect(publication.identity.startsWith("pointer-unparseable:")).toBe(true);
         expect(publication.vectorsPath).toBe(getVectorPointerPath(storePath));
       }
-    });
-
-    it("lists every path a store can occupy", () => {
-      expect(getVectorStoreArtifactPaths(storePath)).toEqual([
-        storePath,
-        `${storePath}.meta.json`,
-        `${storePath}.pointer.json`,
-        `${storePath}.generations`,
-        `${storePath}.integrity.json`,
-      ]);
     });
   });
 

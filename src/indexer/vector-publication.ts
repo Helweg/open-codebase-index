@@ -99,17 +99,6 @@ export function getVectorIntegrityRecordPath(storePath: string): string {
   return `${storePath}${VECTOR_INTEGRITY_RECORD_SUFFIX}`;
 }
 
-/** Every path a vector store's publication can occupy, for code that removes a whole index. */
-export function getVectorStoreArtifactPaths(storePath: string): string[] {
-  return [
-    storePath,
-    `${storePath}.meta.json`,
-    getVectorPointerPath(storePath),
-    getVectorGenerationsPath(storePath),
-    getVectorIntegrityRecordPath(storePath),
-  ];
-}
-
 /**
  * Whether a generation of this store has been published: the rename that
  * publishes one takes its pointer out of it. Only a directory or file that is

@@ -668,6 +668,54 @@ describe("vector index integrity", () => {
     });
   });
 
+  describe("a repair that has to name a full rebuild", () => {
+    function breakBeyondRepair(index: string): void {
+      const publication = inspectVectorPublication(path.join(index, "vectors"));
+      fs.truncateSync(publication.vectorsPath, 10);
+      for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(path.join(index, `codebase.db${suffix}`), { force: true });
+    }
+
+    it("names a forced rebuild the project's policy lets through", async () => {
+      await indexProject();
+      breakBeyondRepair(indexPath);
+
+      const allowed = await createIndexer().repairVectorStore();
+      expect(allowed.outcome).toBe("unsupported");
+      expect(allowed.message).toContain(`\`ocbi index --force --host opencode --project ${tempDir}\``);
+      await closeAll();
+
+      // Where forced rebuilds are refused, the bare command would be too.
+      const refusing = await createIndexer({ indexing: { watchFiles: false, retries: 0, retryDelayMs: 1, allowForceRebuild: false } })
+        .repairVectorStore();
+      expect(refusing.outcome).toBe("unsupported");
+      expect(refusing.message).toContain(`\`ocbi index --force --allow-shared-rebuild --host opencode --project ${tempDir}\``);
+    });
+
+    it("does not send a global store to a forced rebuild, which stops at its broken vector index", async () => {
+      const tempHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vector-integrity-home-")));
+      vi.stubEnv("HOME", tempHome);
+      try {
+        const globalIndex = path.join(tempHome, ".opencode", "global-index");
+        expect((await createIndexer({ scope: "global" }).index()).failedChunks).toBe(0);
+        await closeAll();
+        breakBeyondRepair(globalIndex);
+
+        const result = await createIndexer({ scope: "global" }).repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain("shared by every project in global scope");
+        expect(result.message).toContain(`Remove or restore the store ${globalIndex} by hand`);
+        expect(result.message).not.toContain("ocbi index");
+        await closeAll();
+        // The forced rebuild it does not name is refused for the broken vector index.
+        await expect(createIndexer({ scope: "global" }).forceIndex()).rejects.toBeInstanceOf(IndexIntegrityError);
+        await closeAll();
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(tempHome, { recursive: true, force: true });
+      }
+    });
+  });
+
   it("does not call a pointer written by a later release broken, and does not repair over it", async () => {
     await indexProject();
     const pointerPath = getVectorPointerPath(storePath);

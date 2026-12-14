@@ -367,12 +367,12 @@ impl VectorStoreInner {
         Ok(false)
     }
 
-    fn published_generation(pointer_path: &Path) -> Option<String> {
-        Self::read_pointer_bytes(pointer_path)
-            .ok()
-            .flatten()
+    /// The generation the pointer names, if there is a pointer and it parses.
+    /// A pointer that cannot be read is an error: it may name a generation.
+    fn published_generation(pointer_path: &Path) -> io::Result<Option<String>> {
+        Ok(Self::read_pointer_bytes(pointer_path)?
             .and_then(|bytes| serde_json::from_slice::<PublicationManifest>(&bytes).ok())
-            .map(|manifest| manifest.generation)
+            .map(|manifest| manifest.generation))
     }
 
     pub fn add(&mut self, key: &str, vector: &[f32], metadata: &str) -> Result<()> {
@@ -678,11 +678,13 @@ impl VectorStoreInner {
     pub fn publish_staged(&mut self, staged: &StagedGeneration) -> Result<()> {
         let pointer_path = self.pointer_path();
         let mut manifest = staged.manifest.clone();
-        manifest.previous_generation = Self::published_generation(&pointer_path)
-            .filter(|previous| is_generation_id(previous) && *previous != manifest.generation);
-
         let directory = self.generations_path().join(&manifest.generation);
         let published = (|| -> Result<()> {
+            // The generation this one replaces is kept by the next cleanup, so
+            // a pointer that cannot be read stops the publication.
+            manifest.previous_generation = Self::published_generation(&pointer_path)
+                .map_err(|error| anyhow!("Could not read {}: {}", pointer_path.display(), error))?
+                .filter(|previous| is_generation_id(previous) && *previous != manifest.generation);
             let mut pointer_file = fs::OpenOptions::new()
                 .write(true)
                 .create_new(true)
@@ -699,8 +701,11 @@ impl VectorStoreInner {
             Ok(())
         })();
         if let Err(error) = published {
-            if Self::published_generation(&pointer_path).as_deref()
-                != Some(manifest.generation.as_str())
+            if Self::published_generation(&pointer_path)
+                .ok()
+                .flatten()
+                .as_deref()
+                != Some(staged.manifest.generation.as_str())
             {
                 let _ = fs::remove_dir_all(&staged.directory);
                 let _ = fs::remove_dir_all(&directory);
@@ -1065,8 +1070,14 @@ impl VectorStoreInner {
         const INCOMPLETE: &str =
             "Incomplete vector publication: vectors and vectors.meta.json must both exist";
 
-        let index_exists = self.index_path.exists();
-        let metadata_exists = self.metadata_path.exists();
+        // A file that cannot be examined is not a file that is not there.
+        let exists = |path: &Path| {
+            path.try_exists().map_err(|error| {
+                LoadError::Other(anyhow!("Could not read {}: {}", path.display(), error))
+            })
+        };
+        let index_exists = exists(&self.index_path)?;
+        let metadata_exists = exists(&self.metadata_path)?;
         if index_exists != metadata_exists {
             return Err(if index_exists {
                 integrity("metadata", "missing", &self.metadata_path, INCOMPLETE)
@@ -1291,17 +1302,21 @@ impl VectorStoreInner {
 
         // A pointer outranks the legacy pair, so the pair goes first: removing
         // the pointer first would bring a stale pair back if this stopped here.
-        if self.index_path.is_file() {
-            fs::remove_file(&self.index_path)?;
-        }
-        if self.metadata_path.exists() {
-            fs::remove_file(&self.metadata_path)?;
-        }
-        match fs::remove_file(self.pointer_path()) {
-            Ok(()) => {}
+        // A pair that is itself the publication goes file by file, as the
+        // releases that wrote it removed it.
+        let remove_file = |path: &Path| match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error),
+        };
+        match fs::metadata(&self.index_path) {
+            Ok(metadata) if metadata.is_file() => remove_file(&self.index_path)?,
+            Ok(_) => {}
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
+        remove_file(&self.metadata_path)?;
+        remove_file(&self.pointer_path())?;
 
         // Each generation leaves under a name no reader takes for one, so a
         // removal that stops part-way never leaves one that reads as published.
