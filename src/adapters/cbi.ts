@@ -12,6 +12,7 @@ import { parseConfig } from "../config/schema.js";
 import { resolveDefaultProjectRoot } from "../git/index.js";
 import type { WorkspaceStatusResult } from "../tools/workspace-status.js";
 import type { BranchPruneResult } from "../indexer/branch-prune.js";
+import type { VectorRepairResult } from "../indexer/index.js";
 import type { BreakIndexLockResult, IndexLockEntry } from "../indexer/index-lock.js";
 import { FRESH_INDEX_LOCK_MS } from "../indexer/index-lock.js";
 import type { handleIndexCommand } from "./mcp/cli.js";
@@ -40,6 +41,11 @@ export interface CbiDeps {
     host: HostMode,
     options: { keys?: readonly string[]; apply: boolean },
   ) => Promise<BranchPruneResult>;
+  runRepair?: (
+    projectRoot: string,
+    host: HostMode,
+    options: { allowPartial: boolean },
+  ) => Promise<VectorRepairResult>;
   runWorkspaceStatus?: (repoSpecs: string[], cwd: string, host: HostMode) => Promise<WorkspaceStatusResult>;
   initializeRuntimeForConfig?: (projectRoot: string, config: ReturnType<typeof parseConfig>, host: HostMode) => void;
   readConfigFile?: (filePath: string) => unknown;
@@ -60,13 +66,18 @@ export interface CbiCommandArgs {
   json: boolean;
   apply: boolean;
   force: boolean;
+  allowPartial: boolean;
 }
 
 function printUsage(output: TextSink): void {
   output(`Usage: ocbi <command> [options]
 
 Commands:
-  status [--check-freshness] [--json] Show stored status; optionally check source freshness
+  status [--check-freshness] [--json] Show stored status; optionally check source freshness.
+                                  Exits 2 when the store cannot be read
+  repair [--allow-partial] [--json]
+                                  Rebuild a broken vector index from the embeddings stored in the
+                                  database, without re-embedding
   impact --working-tree [--json]  Inspect current indexed working-tree file impact
   prune [<catalog-key>...] [--apply] [--json]
                                   Remove branch catalogs no checked-out worktree uses (dry run unless --apply)
@@ -94,7 +105,15 @@ Global options:
 
 function printCommandUsage(output: TextSink, command: string): void {
   const usage: Record<string, string> = {
-    status: "Usage: ocbi status [--check-freshness] [--json] [--project <path>] [--host <mode>] [--config <path>]",
+    status: "Usage: ocbi status [--check-freshness] [--json] [--project <path>] [--host <mode>] [--config <path>]\n"
+      + "Exits 0 when the store can be read, 2 when its vector index, database or (structural mode) keyword index\n"
+      + "cannot, and 1 when the command itself fails. The status is printed in every case that reaches the store.",
+    repair: "Usage: ocbi repair [--allow-partial] [--json] [--project <path>] [--host <mode>] [--config <path>]\n"
+      + "Checks the store's vector index and, when it is broken, rebuilds it from the embeddings the database\n"
+      + "stores for every chunk the branch catalogs name. Nothing is embedded again and the database is only read.\n"
+      + "A readable vector index is left as it is. When some chunks have no stored embedding, nothing is published\n"
+      + "unless --allow-partial accepts a vector index without them. Exits 0 when the vector index is readable\n"
+      + "afterwards, 1 otherwise.",
     impact: "Usage: ocbi impact --working-tree [--json] [--project <path>] [--host <mode>] [--config <path>]",
     prune: "Usage: ocbi prune [<catalog-key>...] [--apply] [--json] [--project <path>] [--host <mode>] [--config <path>]",
     unlock: "Usage: ocbi unlock [<index-path>] [--force] [--json] [--project <path>] [--host <mode>]\n"
@@ -130,6 +149,7 @@ export function parseCbiCommandArgs(command: string, args: string[], cwd: string
   let json = false;
   let apply = false;
   let force = false;
+  let allowPartial = false;
   const positionals: string[] = [];
 
   for (let index = 0; index < args.length; index += 1) {
@@ -147,7 +167,11 @@ export function parseCbiCommandArgs(command: string, args: string[], cwd: string
       force = true;
       continue;
     }
-    if ((command === "status" || command === "impact" || command === "prune" || command === "unlock") && arg === "--json") {
+    if (command === "repair" && arg === "--allow-partial") {
+      allowPartial = true;
+      continue;
+    }
+    if ((command === "status" || command === "impact" || command === "prune" || command === "unlock" || command === "repair") && arg === "--json") {
       json = true;
       continue;
     }
@@ -191,7 +215,7 @@ export function parseCbiCommandArgs(command: string, args: string[], cwd: string
     positionals.push(arg);
   }
 
-  return { project: project ?? resolveDefaultProjectRoot(cwd), host, config, limit, filePath, positionals, checkFreshness, workingTree, json, apply, force };
+  return { project: project ?? resolveDefaultProjectRoot(cwd), host, config, limit, filePath, positionals, checkFreshness, workingTree, json, apply, force, allowPartial };
 }
 
 async function initializeFromConfig(args: CbiCommandArgs, deps: CbiDeps): Promise<void> {
@@ -236,7 +260,7 @@ export async function runCbiCli(argv: string[], cwd: string, deps: CbiDeps = {})
     return 0;
   }
 
-  if (!["status", "impact", "prune", "index", "unlock", "search", "definition", "graph", "workspace"].includes(command)) {
+  if (!["status", "impact", "prune", "index", "unlock", "repair", "search", "definition", "graph", "workspace"].includes(command)) {
     stderr(`Unknown command: ${command}`);
     printUsage(stderr);
     return 1;
@@ -305,7 +329,28 @@ export async function runCbiCli(argv: string[], cwd: string, deps: CbiDeps = {})
       if (result.isError) { stderr(result.text); return 1; }
       if (args.json && result.details === undefined) throw new Error("Status did not return structured details.");
       stdout(args.json ? JSON.stringify(result.details, null, 2) : result.text);
-      return 0;
+      // The status was read and printed; the exit code says whether the store behind it can be.
+      return hasBlockingReadIssue(result.details) ? STATUS_UNREADABLE_EXIT_CODE : 0;
+    }
+    if (command === "repair") {
+      requirePositionals(args, command, 0);
+      const run = deps.runRepair ?? (async (root, hostMode, options) => {
+        // Static imports would load the native code runtime for help/history-only CLI use.
+        const { repairVectorStore } = await import("../tools/operations.js");
+        return repairVectorStore(root, hostMode, options);
+      });
+      let result: VectorRepairResult;
+      try {
+        result = await run(args.project, args.host, { allowPartial: args.allowPartial });
+      } catch (error) {
+        const { isIndexLockContentionError } = await import("../indexer/index-lock.js");
+        if (!isIndexLockContentionError(error)) throw error;
+        stderr(`INDEX_BUSY: another index operation holds the store; run the repair again when it finishes. ${error.message}`);
+        return 1;
+      }
+      const succeeded = result.outcome === "healthy" || result.outcome === "repaired";
+      (succeeded ? stdout : stderr)(args.json ? JSON.stringify(result, null, 2) : formatVectorRepairResult(result));
+      return succeeded ? 0 : 1;
     }
     if (command === "prune") {
       const run = deps.runPrune ?? (async (root, hostMode, options) => {
@@ -361,6 +406,39 @@ export async function runCbiCli(argv: string[], cwd: string, deps: CbiDeps = {})
     printCommandUsage(stderr, command);
     return 1;
   }
+}
+
+/** `ocbi status` exits with this when it printed the status of a store that cannot be read. */
+export const STATUS_UNREADABLE_EXIT_CODE = 2;
+
+function hasBlockingReadIssue(details: unknown): boolean {
+  if (typeof details !== "object" || details === null) return false;
+  const { readIssues } = details as { readIssues?: unknown };
+  return Array.isArray(readIssues)
+    && readIssues.some((issue) => typeof issue === "object" && issue !== null && (issue as { blocking?: unknown }).blocking === true);
+}
+
+export function formatVectorRepairResult(result: VectorRepairResult): string {
+  const lines = [`Store: ${result.storePath}`];
+  if (result.broken) {
+    lines.push(`Broken: ${result.broken.artifact} ${result.broken.artifactPath} (${result.broken.reason})`);
+  }
+  switch (result.outcome) {
+    case "healthy":
+      lines.push("The vector index is readable; nothing was rebuilt.");
+      break;
+    case "repaired":
+      lines.push(`Rebuilt the vector index from stored embeddings: ${result.restoredChunks} of ${result.catalogChunks} chunks restored, nothing re-embedded.`);
+      if (result.missingChunks > 0) {
+        lines.push(`${result.missingChunks} chunks have no stored embedding and stay out of search until their files change or the store is rebuilt.`);
+      }
+      break;
+    case "incomplete":
+    case "unsupported":
+      lines.push(`Not repaired. ${result.message ?? "The store has no source to rebuild the vector index from."}`);
+      break;
+  }
+  return lines.join("\n");
 }
 
 function formatAge(ageMs: number): string {

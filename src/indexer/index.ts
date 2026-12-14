@@ -19,6 +19,7 @@ import { collectFiles, isExcludedByPatterns, type SkippedFile } from "../utils/f
 import { createCostEstimate, CostEstimate, DryRunEstimate } from "../utils/cost.js";
 import { Logger, initializeLogger } from "../utils/logger.js";
 import {
+  VectorIntegrityError,
   VectorStore,
   InvertedIndex,
   Database,
@@ -44,8 +45,17 @@ import { resolveMatchedRepositoryRoute, type RepositoryRoute } from "../config/r
 import { getChangedFiles, getWorkingTreeChanges } from "../tools/changed-files.js";
 import type { SharedPrImpactArgs } from "../tools/contracts.js";
 import type { PrImpactResult } from "./pr-impact-types.js";
-import { UnsupportedIndexOperationError } from "./errors.js";
-export { UnsupportedIndexOperationError } from "./errors.js";
+import { IndexIntegrityError, UnsupportedIndexOperationError, type IndexIntegrityIssue } from "./errors.js";
+export { IndexIntegrityError, UnsupportedIndexOperationError, type IndexIntegrityIssue } from "./errors.js";
+import {
+  clearVectorIntegrityFailure,
+  getKnownVectorIntegrityFailure,
+  getVectorStoreArtifactPaths,
+  inspectVectorPublication,
+  recordVectorIntegrityFailure,
+  type VectorIntegrityFailure,
+  type VectorPublication,
+} from "./vector-publication.js";
 import { getChunkGitBlame, type GitBlameMetadata } from "./git-blame.js";
 import { applyBranchPrune, BRANCH_PRUNE_ORPHAN_GC_PENDING_KEY, BRANCH_SEED_METADATA_PREFIXES, collectBranchPruneOrphans, planBranchPrune, withoutLiveCatalogs, type BranchPrunePlan, type BranchPruneResult } from "./branch-prune.js";
 import { listWorktreeCatalogIdentities } from "../git/worktree-catalogs.js";
@@ -368,6 +378,10 @@ function bufferToFloat32Array(buf: Buffer): Float32Array {
   return new Float32Array(buf.buffer, buf.byteOffset, buf.byteLength / 4);
 }
 
+function quoteShellWord(value: string): string {
+  return /^[A-Za-z0-9_./:=@%+-]+$/.test(value) ? value : `'${value.replace(/'/g, `'\\''`)}'`;
+}
+
 function getErrorMessage(error: unknown): string {
   if (error instanceof Error) {
     return error.message;
@@ -613,6 +627,29 @@ export interface StatusResult {
   failedBatchesCount: number;
   failedBatchesPath?: string;
   warning?: string;
+  /** Parts of the store that could not be read; absent when every part was. */
+  readIssues?: IndexReadIssue[];
+}
+
+export interface VectorRepairResult {
+  /**
+   * `healthy`: the vector index loaded, nothing was rebuilt. `repaired`: it was
+   * rebuilt from the stored embeddings. `incomplete`: some chunks have no stored
+   * embedding, so nothing was published. `unsupported`: this store has no
+   * source to rebuild from.
+   */
+  outcome: "healthy" | "repaired" | "incomplete" | "unsupported";
+  storePath: string;
+  /** The broken publication the repair found, if any. */
+  broken?: IndexIntegrityIssue;
+  /** Chunks the branch catalogs name. */
+  catalogChunks: number;
+  /** Chunks whose vector was restored from the stored embeddings. */
+  restoredChunks: number;
+  /** Chunks with no chunk row or no stored embedding of the configured size. */
+  missingChunks: number;
+  /** Why an `unsupported` or `incomplete` store was not rebuilt, and what to do instead. */
+  message?: string;
 }
 
 export interface BranchReadiness {
@@ -639,6 +676,10 @@ export interface IndexFreshnessResult {
   readable: boolean;
   current: boolean;
   reason: IndexFreshnessReason;
+  /** Set when the store is unreadable because its vector publication is broken on disk. */
+  integrity?: IndexIntegrityIssue;
+  /** The read issues behind an `unreadable` store, as index_status words them. */
+  message?: string;
 }
 
 interface LocalModuleResolutionState {
@@ -650,10 +691,12 @@ interface LocalModuleResolutionState {
 
 type InitializationMode = "none" | "reader" | "writer";
 
-interface IndexReadIssue {
+export interface IndexReadIssue {
   component: "vectors" | "keyword" | "database";
   message: string;
   blocking: boolean;
+  /** Set when the component is broken on disk, so only a repair changes the answer. */
+  integrity?: IndexIntegrityIssue;
 }
 
 interface ReaderArtifactFingerprint {
@@ -1415,6 +1458,8 @@ export class Indexer {
   private readerArtifactFingerprint: ReaderArtifactFingerprint | null = null;
   private writerArtifactFingerprint: ReaderArtifactFingerprint | null = null;
   private readerArtifactRetryAfter = new Map<IndexReadIssue["component"], number>();
+  /** Set while repairVectorStore holds the lease: a broken publication is then rebuilt, not refused. */
+  private vectorRepair: { broken: IndexIntegrityIssue | null } | null = null;
   private readonly fileBatchLimits?: FileBatchLimits;
   private readonly checkpointIntervalChunks?: number;
   private localModuleResolutionConfigHash: string | null = null;
@@ -4099,8 +4144,9 @@ export class Indexer {
     component: IndexReadIssue["component"],
     message: string,
     error?: unknown,
+    integrity?: IndexIntegrityIssue,
   ): void {
-    this.readIssues.push(this.createReadIssue(component, message));
+    this.readIssues.push(this.createReadIssue(component, message, integrity));
     this.readerArtifactRetryAfter.set(component, Date.now() + READER_ARTIFACT_RETRY_INTERVAL_MS);
     this.logger.warn(message, error === undefined ? undefined : { error: getErrorMessage(error) });
   }
@@ -4108,27 +4154,135 @@ export class Indexer {
   private createReadIssue(
     component: IndexReadIssue["component"],
     message: string,
+    integrity?: IndexIntegrityIssue,
   ): IndexReadIssue {
     return {
       component,
       message,
       blocking: component !== "keyword" || this.config.indexing.mode === "structural",
+      ...(integrity ? { integrity } : {}),
     };
   }
 
-  private getVectorReadIssueMessage(): string {
-    if (this.config.scope === "global") {
-      return "Shared vector index could not be read. Restore or repair the complete fingerprinted shared vector artifacts; automatic reset is disabled for global scope.";
-    }
+  /** The command that rebuilds this store's vector index from its stored embeddings. */
+  private getVectorRepairCommand(): string {
+    return ["ocbi", "repair", "--host", this.host, "--project", this.projectRoot].map(quoteShellWord).join(" ");
+  }
+
+  private createVectorIntegrityIssue(publication: VectorPublication, failure: VectorIntegrityFailure): IndexIntegrityIssue {
+    return {
+      storePath: this.indexPath,
+      artifact: failure.artifact,
+      reason: failure.reason,
+      artifactPath: failure.path,
+      identity: publication.identity,
+      detail: failure.detail,
+      repairCommand: this.getVectorRepairCommand(),
+    };
+  }
+
+  /** Names the store, the broken file and the recovery step of a broken vector publication. */
+  private getVectorIntegrityMessage(issue: IndexIntegrityIssue): string {
+    const artifact = issue.artifact === "pointer"
+      ? "publication pointer"
+      : issue.artifact === "metadata" ? "vector metadata file" : "vectors file";
+    return `The vector index of the store ${issue.storePath} is broken: ${artifact} ${issue.artifactPath} (${issue.reason}). ` +
+      `${issue.detail}. Retrying or running index_codebase does not repair it. ` +
+      `Run \`${issue.repairCommand}\` in a terminal: it rebuilds the vector index from the embeddings stored in the store's database ` +
+      "without re-embedding, and says so when the store needs a full rebuild instead.";
+  }
+
+  /** A read failure that is not a broken publication: a missing fingerprint, an active writer, an I/O error. */
+  private getVectorReadIssueMessage(error?: unknown): string {
+    const cause = error === undefined ? "" : ` (${getErrorMessage(error)})`;
+    const repair = `If no index run is active and it stays unreadable, run \`${this.getVectorRepairCommand()}\` in a terminal ` +
+      "to rebuild the vector index from the stored embeddings without re-embedding.";
     const secondaryRoute = this.getRoutedSecondaryCheckout();
-    if (secondaryRoute) {
-      return `Vector index could not be read from the shared repository store. This secondary checkout does not repair the shared store; ` +
-        `run index_codebase with force=true from ${this.describeSharedStoreRepairCheckout(secondaryRoute)}.`;
+    if (this.config.scope === "global" || secondaryRoute || !this.isProjectOwnedIndexPath()) {
+      return `Vector index of the shared store ${this.indexPath} could not be read${cause}. ` +
+        `If an index run is active, retry when it finishes. ${repair} Nothing here resets a shared store automatically.`;
     }
-    if (!this.isProjectOwnedIndexPath()) {
-      return "Vector index could not be read from an inherited project index. Restore or fingerprint it from the checkout that owns the index; do not remove or rebuild it from this worktree.";
+    return `Vector index of the store ${this.indexPath} could not be read${cause}. ` +
+      `Run index_codebase normally (no force) after any active index run finishes: it publishes a fingerprinted vector index. ${repair}`;
+  }
+
+  /**
+   * Remembers a load's integrity failure for every reader of the store, unless
+   * the publication was replaced during the load: then it was not this one that failed.
+   */
+  private rememberVectorIntegrityFailure(
+    storePath: string,
+    publication: VectorPublication,
+    error: VectorIntegrityError,
+  ): IndexIntegrityIssue | null {
+    if (inspectVectorPublication(storePath).identity !== publication.identity) return null;
+    const record = recordVectorIntegrityFailure(storePath, publication, {
+      artifact: error.artifact,
+      reason: error.reason,
+      path: error.artifactPath,
+      detail: error.detail,
+    });
+    return this.createVectorIntegrityIssue(publication, record);
+  }
+
+  /**
+   * Loads the published vector index for a reader. A publication already known
+   * to be broken is reported from its record, without reading it again.
+   */
+  private loadVectorStoreForReader(
+    storePath: string,
+    dimensions: number,
+    publication: VectorPublication = inspectVectorPublication(storePath),
+  ): { store: VectorStore } | { store: null; message: string; error?: unknown; integrity?: IndexIntegrityIssue } {
+    const known = getKnownVectorIntegrityFailure(storePath, publication);
+    if (known) {
+      const integrity = this.createVectorIntegrityIssue(publication, known);
+      return { store: null, message: this.getVectorIntegrityMessage(integrity), integrity };
     }
-    return "Vector index could not be read. Run index_codebase after the active writer finishes to fingerprint a structurally valid legacy pair, or remove this checkout's local index directory and run index_codebase to rebuild it.";
+    const store = new VectorStore(storePath, dimensions);
+    try {
+      store.loadStrict();
+    } catch (error) {
+      const integrity = error instanceof VectorIntegrityError
+        ? this.rememberVectorIntegrityFailure(storePath, publication, error)
+        : null;
+      return integrity
+        ? { store: null, message: this.getVectorIntegrityMessage(integrity), error, integrity }
+        : { store: null, message: this.getVectorReadIssueMessage(error), error };
+    }
+    clearVectorIntegrityFailure(storePath);
+    return { store };
+  }
+
+  /**
+   * Loads the published vector index for a writer. A broken publication stops
+   * the run with the repair to use; only the repair itself goes on with an empty store.
+   */
+  private loadVectorStoreForWriter(store: VectorStore, storePath: string): void {
+    const publication = inspectVectorPublication(storePath);
+    if (publication.layout === "absent") return;
+    // The repair reads the publication itself, so a wrong record cannot keep a sound store broken.
+    const known = this.vectorRepair ? null : getKnownVectorIntegrityFailure(storePath, publication);
+    let integrity = known ? this.createVectorIntegrityIssue(publication, known) : null;
+    let cause: unknown;
+    if (!integrity) {
+      try {
+        store.load();
+        clearVectorIntegrityFailure(storePath);
+        return;
+      } catch (error) {
+        if (!(error instanceof VectorIntegrityError)) throw error;
+        integrity = this.rememberVectorIntegrityFailure(storePath, publication, error);
+        if (!integrity) throw error;
+        cause = error;
+      }
+    }
+    if (this.vectorRepair) {
+      this.vectorRepair.broken = integrity;
+      store.reset();
+      return;
+    }
+    throw new IndexIntegrityError(this.getVectorIntegrityMessage(integrity), integrity, { cause });
   }
 
   private getKeywordReadIssueMessage(): string {
@@ -4180,8 +4334,13 @@ export class Indexer {
   private captureReaderArtifactFingerprint(): ReaderArtifactFingerprint {
     const storePath = path.join(this.indexPath, "vectors");
     const databasePath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
+    const publication = inspectVectorPublication(storePath);
     return {
-      vectors: `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}`,
+      // A generation never changes once published, so its identity is enough. The legacy
+      // pair is rewritten in place and needs the files' own fingerprints.
+      vectors: publication.layout === "legacy"
+        ? `${this.getReaderFileFingerprint(storePath)}|${this.getReaderFileFingerprint(`${storePath}.meta.json`)}`
+        : publication.identity,
       keyword: this.getReaderFileFingerprint(path.join(this.indexPath, "inverted-index.json")),
       structuralGeneration: this.getReaderFileFingerprint(this.getStructuralGenerationPath()),
       database: `${this.getReaderFileFingerprint(databasePath)}|${this.getReaderFileFingerprint(`${databasePath}-wal`)}`,
@@ -4225,16 +4384,16 @@ export class Indexer {
       component: IndexReadIssue["component"],
       message: string,
       error?: unknown,
+      integrity?: IndexIntegrityIssue,
     ): void => {
       if (!issues.has(component)) {
         this.logger.warn(message, error === undefined ? undefined : { error: getErrorMessage(error) });
       }
-      issues.set(component, this.createReadIssue(component, message));
+      issues.set(component, this.createReadIssue(component, message, integrity));
       this.readerArtifactRetryAfter.set(component, Date.now() + READER_ARTIFACT_RETRY_INTERVAL_MS);
     };
 
     const storePath = path.join(this.indexPath, "vectors");
-    const vectorMetadataPath = `${storePath}.meta.json`;
     const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     const dbPath = this.readOnlyDatabasePathOverride ?? path.join(this.indexPath, "codebase.db");
 
@@ -4244,19 +4403,17 @@ export class Indexer {
       retryDue("vectors")
       )
     ) {
-      const vectorStoreExists = existsSync(storePath);
-      const vectorMetadataExists = existsSync(vectorMetadataPath);
-      if (vectorStoreExists && vectorMetadataExists) {
-        try {
-          const store = new VectorStore(storePath, configuredProviderInfo!.modelInfo.dimensions);
-          store.loadStrict();
-          this.store = store;
+      const publication = inspectVectorPublication(storePath);
+      if (publication.layout !== "absent") {
+        const loaded = this.loadVectorStoreForReader(storePath, configuredProviderInfo!.modelInfo.dimensions, publication);
+        if (loaded.store) {
+          this.store = loaded.store;
           issues.delete("vectors");
           this.readerArtifactRetryAfter.delete("vectors");
-        } catch (error) {
-          setIssue("vectors", this.getVectorReadIssueMessage(), error);
+        } else {
+          setIssue("vectors", loaded.message, loaded.error, loaded.integrity);
         }
-      } else if (vectorStoreExists !== vectorMetadataExists || issues.has("vectors")) {
+      } else if (issues.has("vectors")) {
         setIssue("vectors", this.getVectorReadIssueMessage());
       }
     }
@@ -4433,7 +4590,6 @@ export class Indexer {
 
     const dimensions = this.configuredProviderInfo.modelInfo.dimensions;
     const storePath = path.join(this.indexPath, "vectors");
-    const vectorMetadataPath = `${storePath}.meta.json`;
     const invertedIndexPath = path.join(this.indexPath, "inverted-index.json");
     const dbPath = path.join(this.indexPath, "codebase.db");
     const readerDbPath = this.readOnlyDatabasePathOverride ?? dbPath;
@@ -4478,9 +4634,7 @@ export class Indexer {
       }
 
       this.store = new VectorStore(storePath, dimensions);
-      if (existsSync(storePath) || existsSync(vectorMetadataPath)) {
-        this.store.load();
-      }
+      this.loadVectorStoreForWriter(this.store, storePath);
 
       this.invertedIndex = new InvertedIndex(invertedIndexPath);
       try {
@@ -4514,17 +4668,13 @@ export class Indexer {
       }
     } else {
       this.store = new VectorStore(storePath, dimensions);
-      const vectorStoreExists = existsSync(storePath);
-      const vectorMetadataExists = existsSync(vectorMetadataPath);
-      const vectorReadFailureMessage = this.getVectorReadIssueMessage();
-      if (vectorStoreExists !== vectorMetadataExists) {
-        this.recordReadIssue("vectors", vectorReadFailureMessage);
-      } else if (vectorStoreExists) {
-        try {
-          this.store.loadStrict();
-        } catch (error) {
-          this.recordReadIssue("vectors", vectorReadFailureMessage, error);
-          this.store = new VectorStore(storePath, dimensions);
+      const publication = inspectVectorPublication(storePath);
+      if (publication.layout !== "absent") {
+        const loaded = this.loadVectorStoreForReader(storePath, dimensions, publication);
+        if (loaded.store) {
+          this.store = loaded.store;
+        } else {
+          this.recordReadIssue("vectors", loaded.message, loaded.error, loaded.integrity);
         }
       }
 
@@ -4800,36 +4950,13 @@ export class Indexer {
       .getAllMetadata()
       .filter(({ key }) => !excludedSet.has(key));
 
-    const storeBasePath = path.join(this.indexPath, "vectors");
-    const storeIndexPath = storeBasePath;
-    const storeMetadataPath = `${storeBasePath}.meta.json`;
-    const lease = this.requireActiveLease();
-    const backupIndexPath = createLeaseTemporaryPath(storeIndexPath, lease.owner, "bak");
-    const backupMetadataPath = createLeaseTemporaryPath(storeMetadataPath, lease.owner, "bak");
-
-    let backedUpIndex = false;
-    let backedUpMetadata = false;
     let rebuiltCount = 0;
     let skippedCount = 0;
 
-    if (existsSync(backupIndexPath)) {
-      unlinkSync(backupIndexPath);
-    }
-    if (existsSync(backupMetadataPath)) {
-      unlinkSync(backupMetadataPath);
-    }
-
     try {
-      if (existsSync(storeIndexPath)) {
-        renameSync(storeIndexPath, backupIndexPath);
-        backedUpIndex = true;
-      }
-      if (existsSync(storeMetadataPath)) {
-        renameSync(storeMetadataPath, backupMetadataPath);
-        backedUpMetadata = true;
-      }
-
-      store.clear();
+      // Only the in-memory store is emptied: the published vector index stays
+      // current until the save below replaces it with one rename.
+      store.reset();
 
       for (const { key, metadata } of retainedEntries) {
         const chunk = database.getChunk(key);
@@ -4851,43 +4978,14 @@ export class Indexer {
 
       store.save();
 
-      if (backedUpIndex && existsSync(backupIndexPath)) {
-        unlinkSync(backupIndexPath);
-      }
-      if (backedUpMetadata && existsSync(backupMetadataPath)) {
-        unlinkSync(backupMetadataPath);
-      }
-
       this.logger.gc("info", "Rebuilt vector store to avoid native remove", {
         excludedChunks: excludedSet.size,
         rebuiltChunks: rebuiltCount,
         skippedChunks: skippedCount,
       });
     } catch (error) {
-      try {
-        store.clear();
-      } catch {
-        // Ignore best-effort cleanup before restore.
-      }
-
-      if (existsSync(storeIndexPath)) {
-        unlinkSync(storeIndexPath);
-      }
-      if (existsSync(storeMetadataPath)) {
-        unlinkSync(storeMetadataPath);
-      }
-
-      if (backedUpIndex && existsSync(backupIndexPath)) {
-        renameSync(backupIndexPath, storeIndexPath);
-      }
-      if (backedUpMetadata && existsSync(backupMetadataPath)) {
-        renameSync(backupMetadataPath, storeMetadataPath);
-      }
-
-      if (backedUpIndex || backedUpMetadata) {
-        store.load();
-      }
-
+      // The failed rebuild published nothing; go back to what is on disk.
+      store.load();
       throw error;
     }
   }
@@ -4929,9 +5027,8 @@ export class Indexer {
       path.join(this.indexPath, "codebase.db"),
       path.join(this.indexPath, "codebase.db-shm"),
       path.join(this.indexPath, "codebase.db-wal"),
-      path.join(this.indexPath, "vectors"),
+      ...getVectorStoreArtifactPaths(path.join(this.indexPath, "vectors")),
       path.join(this.indexPath, "vectors.usearch"),
-      path.join(this.indexPath, "vectors.meta.json"),
       path.join(this.indexPath, "inverted-index.json"),
     ];
 
@@ -5277,7 +5374,9 @@ export class Indexer {
     const componentSet = new Set(components);
     const issues = readIssues.filter((issue) => issue.blocking && componentSet.has(issue.component));
     if (issues.length > 0) {
-      throw new Error(issues.map((issue) => issue.message).join(" "));
+      const message = issues.map((issue) => issue.message).join(" ");
+      const integrity = issues.find((issue) => issue.integrity)?.integrity;
+      throw integrity ? new IndexIntegrityError(message, integrity) : new Error(message);
     }
   }
 
@@ -6956,11 +7055,11 @@ export class Indexer {
           previousBranchSymbolIds,
           Array.from(allSymbolIds),
         );
-        const vectorPath = path.join(this.indexPath, "vectors");
-        const shouldFingerprintLegacyPair = !isStructural && !requireLoadedCapability(store, "vector store").hasFingerprint() &&
-          existsSync(vectorPath) &&
-          existsSync(`${vectorPath}.meta.json`);
-        if (backfilledBlameMetadata || shouldFingerprintLegacyPair || removedStoredChunks) {
+        // A store still in the layout older releases wrote in place is published as a
+        // generation by this run even when nothing else changed, fingerprinted or not.
+        const shouldPublishLegacyPair = !isStructural &&
+          inspectVectorPublication(path.join(this.indexPath, "vectors")).layout === "legacy";
+        if (backfilledBlameMetadata || shouldPublishLegacyPair || removedStoredChunks) {
           if (!isStructural) requireLoadedCapability(store, "vector store").save();
         }
         if ((removedStoredChunks || keywordTokenizerUpdated) && !isStructural) {
@@ -7888,6 +7987,7 @@ export class Indexer {
       failedBatchesCount,
       failedBatchesPath: failedBatchesCount > 0 ? this.failedBatchesPath : undefined,
       warning: warning || undefined,
+      ...(statusReadIssues.length > 0 ? { readIssues: statusReadIssues } : {}),
     };
   }
 
@@ -7898,9 +7998,16 @@ export class Indexer {
     throwIfOperationAborted(options.signal);
     const { store, database, readIssues, compatibility } = await this.ensureInitialized();
     throwIfOperationAborted(options.signal);
-    const blockingReadIssue = readIssues.some((issue) => issue.blocking);
-    if (blockingReadIssue) {
-      return { readable: false, current: false, reason: "unreadable" };
+    const blockingReadIssues = readIssues.filter((issue) => issue.blocking);
+    if (blockingReadIssues.length > 0) {
+      const integrity = blockingReadIssues.find((issue) => issue.integrity)?.integrity;
+      return {
+        readable: false,
+        current: false,
+        reason: "unreadable",
+        message: blockingReadIssues.map((issue) => issue.message).join(" "),
+        ...(integrity ? { integrity } : {}),
+      };
     }
     const indexedCount = this.config.indexing.mode === "structural"
       ? database.getBranchChunkIds(this.getBranchCatalogKey()).length
@@ -8242,6 +8349,132 @@ export class Indexer {
       ? { compatible: true }
       : this.validateIndexCompatibility(this.configuredProviderInfo!);
     throwIfOperationAborted(signal);
+  }
+
+  /**
+   * Rebuilds a broken vector index from the embeddings the database stores for
+   * every chunk the branch catalogs name. Nothing is embedded again and the
+   * database is only read. A store whose vector index loads is left alone. When
+   * a chunk has no stored embedding the rebuild publishes nothing, unless
+   * `allowPartial` accepts a vector index without those chunks.
+   */
+  async repairVectorStore(
+    options: IndexOperationOptions & { allowPartial?: boolean } = {},
+  ): Promise<VectorRepairResult> {
+    throwIfOperationAborted(options.signal);
+    if (this.config.indexing.mode === "structural") {
+      return {
+        outcome: "unsupported",
+        storePath: this.indexPath,
+        catalogChunks: 0,
+        restoredChunks: 0,
+        missingChunks: 0,
+        message: "A structural index has no vector index to repair.",
+      };
+    }
+    return this.withIndexMutationLease("recovery", async (recoveredOwners) => {
+      throwIfOperationAborted(options.signal);
+      if (this.initializationPromise) await this.initializationPromise;
+      const repair: { broken: IndexIntegrityIssue | null } = { broken: null };
+      this.vectorRepair = repair;
+      try {
+        this.resetLoadedIndexState(this.initializationMode === "reader");
+        await this.initializeOnce("writer", recoveredOwners, { skipAutoGc: true });
+      } finally {
+        this.vectorRepair = null;
+      }
+      const result: VectorRepairResult = {
+        outcome: "healthy",
+        storePath: this.indexPath,
+        catalogChunks: 0,
+        restoredChunks: 0,
+        missingChunks: 0,
+      };
+      if (!repair.broken) return result;
+      result.broken = repair.broken;
+      try {
+        return await this.rebuildBrokenVectorStore(result, options);
+      } finally {
+        // Without a new publication the loaded store is an empty stand-in for the broken one.
+        if (result.outcome !== "repaired") this.resetLoadedIndexState();
+      }
+    }, options.signal);
+  }
+
+  private async rebuildBrokenVectorStore(
+    result: VectorRepairResult,
+    options: IndexOperationOptions & { allowPartial?: boolean },
+  ): Promise<VectorRepairResult> {
+    const { store, database, configuredProviderInfo } = this.requireLoadedIndexState();
+    const vectorStore = requireLoadedCapability(store, "vector store");
+    const rebuildCommand = ["ocbi", "index", "--force", "--host", this.host, "--project", this.projectRoot]
+      .map(quoteShellWord).join(" ");
+
+    const compatibility = this.checkCompatibility();
+    if (!compatibility.compatible) {
+      result.outcome = "unsupported";
+      result.message = "The stored embeddings do not match the configured embedding provider or model " +
+        `(${compatibility.reason ?? "incompatible index"}), so they cannot rebuild the vector index. ` +
+        `Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+      return result;
+    }
+
+    const dimensions = requireLoadedCapability(configuredProviderInfo, "embedding provider configuration").modelInfo.dimensions;
+    const chunkIds = Array.from(new Set(database.getAllBranches().flatMap((branchKey) => database.getBranchChunkIds(branchKey))));
+    result.catalogChunks = chunkIds.length;
+    if (chunkIds.length === 0 && database.getChunkCount() > 0) {
+      result.outcome = "unsupported";
+      result.message = "The database names no branch catalog for its chunks, so it does not say which vectors the index held. " +
+        `Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+      return result;
+    }
+
+    vectorStore.reset();
+    let batch: Array<{ id: string; vector: number[]; metadata: ChunkMetadata }> = [];
+    const flush = (): void => {
+      if (batch.length > 0) vectorStore.addBatch(batch);
+      batch = [];
+    };
+    for (const [index, chunkId] of chunkIds.entries()) {
+      if (index % 256 === 0) {
+        await options.heartbeat?.();
+        throwIfOperationAborted(options.signal);
+      }
+      const chunk = database.getChunk(chunkId);
+      const embedding = chunk ? database.getEmbedding(chunk.contentHash) : null;
+      if (!chunk || !embedding || embedding.byteLength !== dimensions * Float32Array.BYTES_PER_ELEMENT) {
+        result.missingChunks += 1;
+        continue;
+      }
+      batch.push({
+        id: chunkId,
+        vector: Array.from(bufferToFloat32Array(embedding)),
+        metadata: this.chunkMetadataFromData(chunk),
+      });
+      result.restoredChunks += 1;
+      if (batch.length >= 256) flush();
+    }
+    flush();
+
+    if (result.missingChunks > 0 && !options.allowPartial) {
+      result.outcome = "incomplete";
+      result.message = `${result.missingChunks} of ${result.catalogChunks} chunks have no chunk row or stored embedding, ` +
+        "so the vector index cannot be rebuilt completely without re-embedding. Nothing was changed. " +
+        `Run \`${this.getVectorRepairCommand()} --allow-partial\` to restore the ${result.restoredChunks} chunks that have both ` +
+        "and leave the others out of search until their files change, " +
+        `or rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`;
+      return result;
+    }
+    throwIfOperationAborted(options.signal);
+    vectorStore.save();
+    clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
+    result.outcome = "repaired";
+    this.logger.info("Rebuilt the vector index from stored embeddings", {
+      catalogChunks: result.catalogChunks,
+      restoredChunks: result.restoredChunks,
+      missingChunks: result.missingChunks,
+    });
+    return result;
   }
 
   async healthCheck(options: IndexOperationOptions = {}): Promise<HealthCheckResult> {

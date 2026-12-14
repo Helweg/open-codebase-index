@@ -1,6 +1,32 @@
 import type { ChunkMetadata, SearchResult } from "./types.js";
 import { native } from "./binding.js";
 
+/**
+ * A load refused a publication that is broken on disk: the failure stays true
+ * until the publication is replaced, so retrying the load cannot help.
+ */
+export class VectorIntegrityError extends Error {
+  /** `pointer`, `vectors` or `metadata`. */
+  readonly artifact: string;
+  /** A stable code such as `trailer-missing` or `fingerprint-mismatch`. */
+  readonly reason: string;
+  /** The broken file. */
+  readonly artifactPath: string;
+  readonly detail: string;
+
+  constructor(
+    failure: { artifact: string; reason: string; path: string; detail: string },
+    options?: ErrorOptions,
+  ) {
+    super(failure.detail, options);
+    this.name = "VectorIntegrityError";
+    this.artifact = failure.artifact;
+    this.reason = failure.reason;
+    this.artifactPath = failure.path;
+    this.detail = failure.detail;
+  }
+}
+
 export class VectorStore {
   private inner: any;
   private dimensions: number;
@@ -8,6 +34,16 @@ export class VectorStore {
   constructor(indexPath: string, dimensions: number) {
     this.inner = new native.VectorStore(indexPath, dimensions);
     this.dimensions = dimensions;
+  }
+
+  private runLoad(load: () => void): void {
+    try {
+      load();
+    } catch (error: unknown) {
+      const failure = this.inner.integrityFailure();
+      if (failure) throw new VectorIntegrityError(failure, { cause: error });
+      throw error;
+    }
   }
 
   add(id: string, vector: number[], metadata: ChunkMetadata): void {
@@ -55,16 +91,22 @@ export class VectorStore {
     return this.inner.remove(id);
   }
 
+  /**
+   * Publishes the store as a new generation behind one pointer rename. The
+   * publication before it stays on disk until the next save.
+   */
   save(): void {
     this.inner.save();
   }
 
+  /** Throws VectorIntegrityError when the publication on disk is broken. */
   load(): void {
-    this.inner.load();
+    this.runLoad(() => this.inner.load());
   }
 
+  /** As load, and also refuses a missing or unfingerprinted publication. */
   loadStrict(): void {
-    this.inner.loadStrict();
+    this.runLoad(() => this.inner.loadStrict());
   }
 
   hasFingerprint(): boolean {
@@ -75,8 +117,14 @@ export class VectorStore {
     return this.inner.count();
   }
 
+  /** Empties the store and removes its publication from disk. */
   clear(): void {
     this.inner.clear();
+  }
+
+  /** Empties the in-memory store; the publication on disk stays until the next save. */
+  reset(): void {
+    this.inner.reset();
   }
 
   getDimensions(): number {

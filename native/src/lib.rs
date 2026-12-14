@@ -163,6 +163,14 @@ pub fn extract_api_usages(content: String, language: String) -> Result<ApiUsageE
         .map_err(|error| Error::from_reason(error.to_string()))
 }
 
+#[napi(object)]
+pub struct VectorIntegrityFailure {
+    pub artifact: String,
+    pub reason: String,
+    pub path: String,
+    pub detail: String,
+}
+
 #[napi]
 pub struct VectorStore {
     inner: store::VectorStoreInner,
@@ -253,6 +261,28 @@ impl VectorStore {
     #[napi]
     pub fn has_fingerprint(&self) -> bool {
         self.inner.has_fingerprint()
+    }
+
+    /// The broken artifact the last failed load found; null when the failure
+    /// was not one that lasts until the publication is replaced.
+    #[napi]
+    pub fn integrity_failure(&self) -> Option<VectorIntegrityFailure> {
+        self.inner
+            .integrity_failure()
+            .map(|failure| VectorIntegrityFailure {
+                artifact: failure.artifact.to_string(),
+                reason: failure.reason.to_string(),
+                path: failure.path.clone(),
+                detail: failure.detail.clone(),
+            })
+    }
+
+    /// Empties the in-memory store without touching the publication on disk.
+    #[napi]
+    pub fn reset(&mut self) -> Result<()> {
+        self.inner
+            .reset()
+            .map_err(|e| Error::from_reason(e.to_string()))
     }
 
     #[napi]

@@ -39,7 +39,7 @@ import type { BranchPruneResult } from "../indexer/branch-prune.js";
 import type { LogEntry } from "../utils/logger.js";
 import type { CostEstimate, DryRunEstimate } from "../utils/cost.js";
 import type { AutoIndexStatusSnapshot } from "../utils/auto-index.js";
-import type { IndexFreshnessResult, SearchTrace } from "../indexer/index.js";
+import type { IndexFreshnessResult, SearchTrace, VectorRepairResult } from "../indexer/index.js";
 import {
   formatEffectivenessMetrics,
   getProcessEffectivenessMetrics,
@@ -870,6 +870,21 @@ export async function pruneBranchCatalogs(
 ): Promise<BranchPruneResult> {
   const root = getProjectRoot(projectRoot, host);
   return getIndexerForProject(root, host).pruneBranchCatalogs({ ...args, signal: control?.signal });
+}
+
+/** Rebuilds a broken vector index from the embeddings the store's database holds. */
+export async function repairVectorStore(
+  projectRoot: string | undefined,
+  host: HostMode,
+  args: { allowPartial?: boolean } = {},
+  control?: OperationControl,
+): Promise<VectorRepairResult> {
+  const root = getProjectRoot(projectRoot, host);
+  return getIndexerForProject(root, host).repairVectorStore({
+    ...args,
+    signal: control?.signal,
+    heartbeat: control?.heartbeat,
+  });
 }
 
 export async function getIndexHealthCheck(

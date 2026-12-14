@@ -3,15 +3,38 @@ use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 use usearch::{new_index, Index, IndexOptions, MetricKind, ScalarKind};
-use xxhash_rust::xxh3::Xxh3;
+use xxhash_rust::xxh3::{xxh3_64, Xxh3};
 
 // The usearch loader accepts trailing bytes. Embedding the metadata digest here
 // makes the vector artifact carry the other half of the publication binding.
 const METADATA_BINDING_PREFIX: &[u8] = b"\nOCBI_METADATA_XXH3:";
 const METADATA_BINDING_SUFFIX: &[u8] = b"\n";
+const METADATA_BINDING_HEX_LEN: usize = 16;
+
+// A publication is one immutable generation directory holding the vector file
+// and its metadata, named by a pointer file that is replaced with one rename.
+// `<store>` is the path the store was opened with:
+//   <store>.pointer.json                          the current generation
+//   <store>.generations/<id>/vectors              usearch index plus trailer
+//   <store>.generations/<id>/vectors.meta.json    keys and chunk metadata
+// A store without a pointer is read from the layout older releases wrote,
+// `<store>` and `<store>.meta.json`, and moves to generations on its next save.
+const POINTER_SUFFIX: &str = ".pointer.json";
+const GENERATIONS_SUFFIX: &str = ".generations";
+const GENERATION_VECTOR_FILE: &str = "vectors";
+const GENERATION_METADATA_FILE: &str = "vectors.meta.json";
+const PUBLICATION_FORMAT: &str = "ocbi-vector-publication";
+const PUBLICATION_VERSION: u32 = 1;
+const LOAD_ATTEMPTS: usize = 4;
+const FINGERPRINT_MISMATCH: &str =
+    "Vector fingerprint mismatch: vectors and vectors.meta.json do not belong to the same publication";
+
+static GENERATION_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Serialize, Deserialize, Default)]
 struct StoredMetadata {
@@ -23,12 +46,156 @@ struct StoredMetadata {
     vector_fingerprint: Option<String>,
 }
 
+/// The pointer file's content: which generation is current and what its files must hash to.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublicationManifest {
+    pub format: String,
+    pub version: u32,
+    pub generation: String,
+    pub vector_bytes: u64,
+    pub vector_fingerprint: String,
+    pub metadata_bytes: u64,
+    pub metadata_fingerprint: String,
+    pub metadata_binding: String,
+    pub vector_count: u64,
+    pub dimensions: u64,
+    #[serde(default)]
+    pub previous_generation: Option<String>,
+    pub published_at_ms: u64,
+}
+
+/// A failure that stays true until the publication on disk is replaced.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct IntegrityFailure {
+    /// `pointer`, `vectors` or `metadata`.
+    pub artifact: &'static str,
+    /// A stable code such as `trailer-missing` or `fingerprint-mismatch`.
+    pub reason: &'static str,
+    pub path: String,
+    pub detail: String,
+}
+
+enum LoadError {
+    /// The publication on disk is broken.
+    Integrity(IntegrityFailure),
+    /// Anything a retry or a writer can change: an active legacy writer, an I/O error.
+    Other(anyhow::Error),
+}
+
+impl From<anyhow::Error> for LoadError {
+    fn from(error: anyhow::Error) -> Self {
+        LoadError::Other(error)
+    }
+}
+
+type LoadResult<T> = std::result::Result<T, LoadError>;
+
+struct LoadedPublication {
+    index: Index,
+    stored: StoredMetadata,
+}
+
+/// A complete generation on disk that no pointer names yet.
+pub struct StagedGeneration {
+    pub manifest: PublicationManifest,
+    pub directory: PathBuf,
+}
+
 pub struct VectorStoreInner {
     index: Index,
     index_path: PathBuf,
     metadata_path: PathBuf,
     stored: StoredMetadata,
     dimensions: usize,
+    last_integrity_failure: Option<IntegrityFailure>,
+}
+
+fn integrity(
+    artifact: &'static str,
+    reason: &'static str,
+    path: &Path,
+    detail: impl Into<String>,
+) -> LoadError {
+    LoadError::Integrity(IntegrityFailure {
+        artifact,
+        reason,
+        path: path.to_string_lossy().into_owned(),
+        detail: detail.into(),
+    })
+}
+
+/// A missing file is a broken publication; any other I/O error may pass.
+fn io_load_error(
+    artifact: &'static str,
+    path: &Path,
+    error: io::Error,
+    missing_detail: &str,
+) -> LoadError {
+    if error.kind() == io::ErrorKind::NotFound {
+        integrity(artifact, "missing", path, missing_detail)
+    } else {
+        LoadError::Other(anyhow!("Could not read {}: {}", path.display(), error))
+    }
+}
+
+fn append_to_file_name(path: &Path, suffix: &str) -> PathBuf {
+    let mut name = path
+        .file_name()
+        .map(|name| name.to_os_string())
+        .unwrap_or_default();
+    name.push(suffix);
+    path.with_file_name(name)
+}
+
+fn sync_dir(path: &Path) -> io::Result<()> {
+    // Directories cannot be opened for syncing on Windows; the rename is still atomic there.
+    #[cfg(unix)]
+    {
+        fs::File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = path;
+    }
+    Ok(())
+}
+
+fn read_tail(path: &Path, length: usize) -> io::Result<Option<Vec<u8>>> {
+    let mut file = fs::File::open(path)?;
+    if file.metadata()?.len() < length as u64 {
+        return Ok(None);
+    }
+    file.seek(SeekFrom::End(-(length as i64)))?;
+    let mut tail = vec![0; length];
+    file.read_exact(&mut tail)?;
+    Ok(Some(tail))
+}
+
+fn is_generation_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 128
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
+}
+
+fn new_generation_id() -> String {
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    let counter = GENERATION_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let mut hasher = Xxh3::new();
+    hasher.update(&now.as_nanos().to_le_bytes());
+    hasher.update(&std::process::id().to_le_bytes());
+    hasher.update(&counter.to_le_bytes());
+    hasher.update(&(&counter as *const u64 as usize).to_le_bytes());
+    format!(
+        "{:013x}-{:x}-{:016x}",
+        now.as_millis(),
+        std::process::id(),
+        hasher.digest()
+    )
 }
 
 fn create_vector_index(dimensions: usize) -> Result<Index> {
@@ -90,32 +257,50 @@ impl VectorStoreInner {
         index_file.write_all(METADATA_BINDING_PREFIX)?;
         index_file.write_all(binding.as_bytes())?;
         index_file.write_all(METADATA_BINDING_SUFFIX)?;
+        index_file.sync_all()?;
         Ok(())
     }
 
-    fn verify_metadata_binding(index_path: &Path, stored: &StoredMetadata) -> Result<()> {
-        let binding = Self::metadata_binding(stored);
-        let expected = [
+    fn binding_trailer(binding: &str) -> Vec<u8> {
+        [
             METADATA_BINDING_PREFIX,
             binding.as_bytes(),
             METADATA_BINDING_SUFFIX,
         ]
-        .concat();
-        let mut index_file = fs::File::open(index_path)?;
-        if index_file.metadata()?.len() < expected.len() as u64 {
-            return Err(anyhow!(
-                "Vector fingerprint mismatch: vectors and vectors.meta.json do not belong to the same publication"
-            ));
-        }
-        index_file.seek(SeekFrom::End(-(expected.len() as i64)))?;
-        let mut actual = vec![0; expected.len()];
-        index_file.read_exact(&mut actual)?;
-        if actual != expected {
-            return Err(anyhow!(
-                "Vector fingerprint mismatch: vectors and vectors.meta.json do not belong to the same publication"
-            ));
-        }
-        Ok(())
+        .concat()
+    }
+
+    /// Whether the file ends with a well-formed trailer, whatever binding it carries.
+    fn has_binding_trailer(index_path: &Path) -> io::Result<bool> {
+        let length =
+            METADATA_BINDING_PREFIX.len() + METADATA_BINDING_HEX_LEN + METADATA_BINDING_SUFFIX.len();
+        let Some(tail) = read_tail(index_path, length)? else {
+            return Ok(false);
+        };
+        let hex = &tail[METADATA_BINDING_PREFIX.len()..length - METADATA_BINDING_SUFFIX.len()];
+        Ok(tail.starts_with(METADATA_BINDING_PREFIX)
+            && tail.ends_with(METADATA_BINDING_SUFFIX)
+            && hex.iter().all(|byte| byte.is_ascii_hexdigit()))
+    }
+
+    /// Whether the file ends with the trailer for exactly this binding.
+    fn ends_with_binding(index_path: &Path, binding: &str) -> io::Result<bool> {
+        let expected = Self::binding_trailer(binding);
+        Ok(read_tail(index_path, expected.len())?.is_some_and(|tail| tail == expected))
+    }
+
+    /// Whether a legacy metadata file declares a fingerprint, read from its last
+    /// bytes: `vector_fingerprint` is the last field the serializer writes.
+    fn legacy_metadata_declares_fingerprint(metadata_path: &Path) -> io::Result<bool> {
+        const FIELD: &[u8] = b"\"vector_fingerprint\":\"";
+        let length = FIELD.len() + METADATA_BINDING_HEX_LEN + 2;
+        let Some(tail) = read_tail(metadata_path, length)? else {
+            return Ok(false);
+        };
+        let hex = &tail[FIELD.len()..FIELD.len() + METADATA_BINDING_HEX_LEN];
+        Ok(tail.starts_with(FIELD)
+            && tail.ends_with(b"\"}")
+            && hex.iter().all(|byte| byte.is_ascii_hexdigit()))
     }
 
     pub fn new(index_path: PathBuf, dimensions: usize) -> Result<Self> {
@@ -129,9 +314,18 @@ impl VectorStoreInner {
             metadata_path,
             stored: StoredMetadata::default(),
             dimensions,
+            last_integrity_failure: None,
         };
 
         Ok(store)
+    }
+
+    fn pointer_path(&self) -> PathBuf {
+        append_to_file_name(&self.index_path, POINTER_SUFFIX)
+    }
+
+    fn generations_path(&self) -> PathBuf {
+        append_to_file_name(&self.index_path, GENERATIONS_SUFFIX)
     }
 
     pub fn add(&mut self, key: &str, vector: &[f32], metadata: &str) -> Result<()> {
@@ -328,35 +522,201 @@ impl VectorStoreInner {
         }
     }
 
+    /// Publishes the in-memory store as a new generation: stages the complete
+    /// vector file and metadata, checks and syncs them, then replaces the pointer
+    /// with one rename. A failure before the rename leaves the previous
+    /// publication current.
     pub fn save(&mut self) -> Result<()> {
         self.validate_structure()?;
-        self.stored.vector_fingerprint = None;
-
-        if let Some(parent) = self.index_path.parent() {
-            fs::create_dir_all(parent)?;
-        }
-
-        let index_path_str = self
-            .index_path
-            .to_str()
-            .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", self.index_path))?;
-        self.index.save(index_path_str)?;
-        let metadata_binding = Self::metadata_binding(&self.stored);
-        Self::append_metadata_binding(&self.index_path, &metadata_binding)?;
-        let fingerprint = xxhash_file(index_path_str)?;
-
-        self.stored.vector_fingerprint = Some(fingerprint);
-        let publication = (|| -> Result<()> {
-            let metadata_json = serde_json::to_string(&self.stored)?;
-            fs::write(&self.metadata_path, metadata_json)?;
-            Ok(())
-        })();
-        if let Err(error) = publication {
+        let staged = self.stage_generation()?;
+        if let Err(error) = self.publish_staged(&staged) {
+            let _ = fs::remove_dir_all(&staged.directory);
             self.stored.vector_fingerprint = None;
             return Err(error);
         }
-
+        self.remove_superseded_publications(&staged.manifest);
         Ok(())
+    }
+
+    /// Writes a complete generation that no pointer names yet.
+    pub fn stage_generation(&mut self) -> Result<StagedGeneration> {
+        let generation = new_generation_id();
+        let generations_path = self.generations_path();
+        fs::create_dir_all(&generations_path)?;
+        let directory = generations_path.join(&generation);
+        fs::create_dir(&directory)?;
+
+        let previous_fingerprint = self.stored.vector_fingerprint.take();
+        match self.write_generation(&directory, generation) {
+            Ok(manifest) => Ok(StagedGeneration {
+                manifest,
+                directory,
+            }),
+            Err(error) => {
+                let _ = fs::remove_dir_all(&directory);
+                self.stored.vector_fingerprint = previous_fingerprint;
+                Err(error)
+            }
+        }
+    }
+
+    fn write_generation(
+        &mut self,
+        directory: &Path,
+        generation: String,
+    ) -> Result<PublicationManifest> {
+        let vector_path = directory.join(GENERATION_VECTOR_FILE);
+        let metadata_path = directory.join(GENERATION_METADATA_FILE);
+        let vector_path_str = vector_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", vector_path))?;
+
+        self.index.save(vector_path_str)?;
+        let metadata_binding = Self::metadata_binding(&self.stored);
+        Self::append_metadata_binding(&vector_path, &metadata_binding)?;
+        let vector_fingerprint = xxhash_file(vector_path_str)?;
+
+        // The metadata repeats the fingerprint, so a generation's two files are
+        // also a valid pair in the layout older releases read.
+        self.stored.vector_fingerprint = Some(vector_fingerprint.clone());
+        let metadata_json = serde_json::to_vec(&self.stored)?;
+        let metadata_fingerprint = format!("{:016x}", xxh3_64(&metadata_json));
+        let mut metadata_file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&metadata_path)?;
+        metadata_file.write_all(&metadata_json)?;
+        metadata_file.sync_all()?;
+        drop(metadata_file);
+
+        let manifest = PublicationManifest {
+            format: PUBLICATION_FORMAT.to_string(),
+            version: PUBLICATION_VERSION,
+            generation,
+            vector_bytes: fs::metadata(&vector_path)?.len(),
+            vector_fingerprint,
+            metadata_bytes: metadata_json.len() as u64,
+            metadata_fingerprint,
+            metadata_binding,
+            vector_count: self.index.size() as u64,
+            dimensions: self.dimensions as u64,
+            previous_generation: None,
+            published_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        };
+
+        // Read the staged files back before any pointer can name them.
+        match Self::verify_generation_files(directory, &manifest) {
+            Ok(_) => {}
+            Err(LoadError::Integrity(failure)) => {
+                return Err(anyhow!(
+                    "Staged vector generation failed verification: {}",
+                    failure.detail
+                ));
+            }
+            Err(LoadError::Other(error)) => {
+                return Err(error.context("Staged vector generation could not be verified"));
+            }
+        }
+        sync_dir(directory)?;
+        sync_dir(&self.generations_path())?;
+        Ok(manifest)
+    }
+
+    /// Makes a staged generation current by replacing the pointer with one rename.
+    pub fn publish_staged(&mut self, staged: &StagedGeneration) -> Result<()> {
+        let pointer_path = self.pointer_path();
+        let mut manifest = staged.manifest.clone();
+        manifest.previous_generation = Self::read_pointer_bytes(&pointer_path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<PublicationManifest>(&bytes).ok())
+            .map(|previous| previous.generation)
+            .filter(|previous| is_generation_id(previous) && *previous != manifest.generation);
+
+        let temporary_path = append_to_file_name(
+            &pointer_path,
+            &format!(".tmp.{}.{}", std::process::id(), manifest.generation),
+        );
+        let written = (|| -> Result<()> {
+            let mut pointer_file = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temporary_path)?;
+            pointer_file.write_all(&serde_json::to_vec(&manifest)?)?;
+            pointer_file.write_all(b"\n")?;
+            pointer_file.sync_all()?;
+            drop(pointer_file);
+            fs::rename(&temporary_path, &pointer_path)?;
+            Ok(())
+        })();
+        if let Err(error) = written {
+            let _ = fs::remove_file(&temporary_path);
+            return Err(error);
+        }
+        if let Some(parent) = pointer_path.parent() {
+            // The rename is already visible; a failed directory sync only weakens durability.
+            let _ = sync_dir(parent);
+        }
+        Ok(())
+    }
+
+    /// Keeps the current publication and the one before it, and removes the rest.
+    /// Failures are left for the next save: the publication is already current.
+    fn remove_superseded_publications(&self, current: &PublicationManifest) {
+        let pointer_path = self.pointer_path();
+        let published = Self::read_pointer_bytes(&pointer_path)
+            .ok()
+            .flatten()
+            .and_then(|bytes| serde_json::from_slice::<PublicationManifest>(&bytes).ok());
+        let Some(published) = published.filter(|manifest| manifest.generation == current.generation)
+        else {
+            return;
+        };
+
+        if let Ok(entries) = fs::read_dir(self.generations_path()) {
+            for entry in entries.flatten() {
+                let name = entry.file_name();
+                let keep = name.to_str().is_some_and(|name| {
+                    name == published.generation
+                        || published.previous_generation.as_deref() == Some(name)
+                });
+                if !keep {
+                    let _ = fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+
+        // The legacy pair is the previous publication of a store's first
+        // generation only; once a generation precedes the current one it is older
+        // than both.
+        if published.previous_generation.is_some() {
+            let _ = fs::remove_file(&self.metadata_path);
+            if self.index_path.is_file() {
+                let _ = fs::remove_file(&self.index_path);
+            }
+        }
+
+        let Some(parent) = pointer_path.parent() else {
+            return;
+        };
+        let Some(pointer_name) = pointer_path.file_name().and_then(|name| name.to_str()) else {
+            return;
+        };
+        let temporary_prefix = format!("{pointer_name}.tmp.");
+        if let Ok(entries) = fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                if entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|name| name.starts_with(&temporary_prefix))
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
     }
 
     pub fn load(&mut self) -> Result<()> {
@@ -367,78 +727,385 @@ impl VectorStoreInner {
         self.load_with_fingerprint_requirement(true)
     }
 
+    /// The broken artifact the last failed load found, if the failure was one
+    /// that stays true until the publication is replaced.
+    pub fn integrity_failure(&self) -> Option<&IntegrityFailure> {
+        self.last_integrity_failure.as_ref()
+    }
+
     fn load_with_fingerprint_requirement(&mut self, require_fingerprint: bool) -> Result<()> {
+        self.last_integrity_failure = None;
+        match self.load_publication(require_fingerprint) {
+            Ok(Some(loaded)) => {
+                self.index = loaded.index;
+                self.stored = loaded.stored;
+                Ok(())
+            }
+            Ok(None) => {
+                self.index = create_vector_index(self.dimensions)?;
+                self.stored = StoredMetadata::default();
+                Ok(())
+            }
+            Err(LoadError::Integrity(failure)) => {
+                let message = failure.detail.clone();
+                self.last_integrity_failure = Some(failure);
+                Err(anyhow!(message))
+            }
+            Err(LoadError::Other(error)) => Err(error),
+        }
+    }
+
+    fn read_pointer_bytes(pointer_path: &Path) -> io::Result<Option<Vec<u8>>> {
+        match fs::read(pointer_path) {
+            Ok(bytes) => Ok(Some(bytes)),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Loads the publication the pointer names, or the legacy pair when there is
+    /// no pointer. A publication that completes during the load supersedes what
+    /// was read, so the load starts over from the new pointer.
+    fn load_publication(&self, require_fingerprint: bool) -> LoadResult<Option<LoadedPublication>> {
+        let pointer_path = self.pointer_path();
+        let read_pointer = || {
+            Self::read_pointer_bytes(&pointer_path).map_err(|error| {
+                LoadError::Other(anyhow!(
+                    "Could not read {}: {}",
+                    pointer_path.display(),
+                    error
+                ))
+            })
+        };
+
+        let mut pointer = read_pointer()?;
+        for attempt in 0..LOAD_ATTEMPTS {
+            let result = match &pointer {
+                Some(bytes) => self.load_generation(&pointer_path, bytes).map(Some),
+                None => self.load_legacy(require_fingerprint),
+            };
+            let pointer_after = read_pointer()?;
+            if pointer_after == pointer {
+                return result;
+            }
+            if attempt + 1 == LOAD_ATTEMPTS {
+                // Each attempt read a complete generation or failed against one
+                // that was being replaced; only the first is an answer.
+                return match result {
+                    Ok(loaded) => Ok(loaded),
+                    Err(_) => Err(LoadError::Other(anyhow!(
+                        "Vector publication changed while it was being loaded; retry after the active writer finishes"
+                    ))),
+                };
+            }
+            pointer = pointer_after;
+        }
+        unreachable!("the last load attempt returns")
+    }
+
+    fn parse_pointer(pointer_path: &Path, bytes: &[u8]) -> LoadResult<PublicationManifest> {
+        let manifest: PublicationManifest = serde_json::from_slice(bytes).map_err(|error| {
+            integrity(
+                "pointer",
+                "unparseable",
+                pointer_path,
+                format!("Vector publication pointer is not valid: {error}"),
+            )
+        })?;
+        if manifest.format != PUBLICATION_FORMAT || manifest.version != PUBLICATION_VERSION {
+            return Err(integrity(
+                "pointer",
+                "unsupported-version",
+                pointer_path,
+                format!(
+                    "Vector publication pointer has format {} version {}; this release reads {} version {}",
+                    manifest.format, manifest.version, PUBLICATION_FORMAT, PUBLICATION_VERSION
+                ),
+            ));
+        }
+        if !is_generation_id(&manifest.generation) {
+            return Err(integrity(
+                "pointer",
+                "invalid-generation",
+                pointer_path,
+                "Vector publication pointer names an invalid generation",
+            ));
+        }
+        Ok(manifest)
+    }
+
+    /// Checks a generation's files against its manifest, cheapest checks first:
+    /// sizes, the trailer, the metadata digest, and only then the digest of the
+    /// whole vector file.
+    fn verify_generation_files(
+        directory: &Path,
+        manifest: &PublicationManifest,
+    ) -> LoadResult<Vec<u8>> {
+        let vector_path = directory.join(GENERATION_VECTOR_FILE);
+        let metadata_path = directory.join(GENERATION_METADATA_FILE);
+
+        let vector_bytes = fs::metadata(&vector_path)
+            .map_err(|error| {
+                io_load_error(
+                    "vectors",
+                    &vector_path,
+                    error,
+                    "Vector publication is incomplete: the current generation has no vectors file",
+                )
+            })?
+            .len();
+        if vector_bytes != manifest.vector_bytes {
+            return Err(integrity(
+                "vectors",
+                "size-mismatch",
+                &vector_path,
+                format!(
+                    "{FINGERPRINT_MISMATCH}: the vectors file has {vector_bytes} bytes, the publication recorded {}",
+                    manifest.vector_bytes
+                ),
+            ));
+        }
+        let metadata_bytes = fs::metadata(&metadata_path)
+            .map_err(|error| {
+                io_load_error(
+                    "metadata",
+                    &metadata_path,
+                    error,
+                    "Vector publication is incomplete: the current generation has no vectors.meta.json file",
+                )
+            })?
+            .len();
+        if metadata_bytes != manifest.metadata_bytes {
+            return Err(integrity(
+                "metadata",
+                "size-mismatch",
+                &metadata_path,
+                format!(
+                    "{FINGERPRINT_MISMATCH}: vectors.meta.json has {metadata_bytes} bytes, the publication recorded {}",
+                    manifest.metadata_bytes
+                ),
+            ));
+        }
+
+        let has_trailer = Self::ends_with_binding(&vector_path, &manifest.metadata_binding)
+            .map_err(|error| {
+                io_load_error(
+                    "vectors",
+                    &vector_path,
+                    error,
+                    "Vector publication is incomplete: the current generation has no vectors file",
+                )
+            })?;
+        if !has_trailer {
+            return Err(integrity(
+                "vectors",
+                "trailer-mismatch",
+                &vector_path,
+                format!("{FINGERPRINT_MISMATCH}: the vectors file does not end with this publication's metadata trailer"),
+            ));
+        }
+
+        let metadata_json = fs::read(&metadata_path).map_err(|error| {
+            io_load_error(
+                "metadata",
+                &metadata_path,
+                error,
+                "Vector publication is incomplete: the current generation has no vectors.meta.json file",
+            )
+        })?;
+        if format!("{:016x}", xxh3_64(&metadata_json)) != manifest.metadata_fingerprint {
+            return Err(integrity(
+                "metadata",
+                "fingerprint-mismatch",
+                &metadata_path,
+                format!("{FINGERPRINT_MISMATCH}: vectors.meta.json does not match the digest the publication recorded"),
+            ));
+        }
+
+        let vector_path_str = vector_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", vector_path))?;
+        let vector_fingerprint = xxhash_file(vector_path_str).map_err(|error| {
+            match error.downcast::<io::Error>() {
+                Ok(error) => io_load_error(
+                    "vectors",
+                    &vector_path,
+                    error,
+                    "Vector publication is incomplete: the current generation has no vectors file",
+                ),
+                Err(error) => LoadError::Other(error),
+            }
+        })?;
+        if vector_fingerprint != manifest.vector_fingerprint {
+            return Err(integrity(
+                "vectors",
+                "fingerprint-mismatch",
+                &vector_path,
+                format!("{FINGERPRINT_MISMATCH}: the vectors file does not match the digest the publication recorded"),
+            ));
+        }
+        Ok(metadata_json)
+    }
+
+    fn load_generation(&self, pointer_path: &Path, pointer: &[u8]) -> LoadResult<LoadedPublication> {
+        let manifest = Self::parse_pointer(pointer_path, pointer)?;
+        let directory = self.generations_path().join(&manifest.generation);
+        let metadata_json = Self::verify_generation_files(&directory, &manifest)?;
+        let metadata_path = directory.join(GENERATION_METADATA_FILE);
+        let stored: StoredMetadata = serde_json::from_slice(&metadata_json).map_err(|error| {
+            integrity(
+                "metadata",
+                "unparseable",
+                &metadata_path,
+                format!("Vector metadata is not valid: {error}"),
+            )
+        })?;
+
+        // A generation's files never change once a pointer names them, so one
+        // digest before loading is enough.
+        let vector_path = directory.join(GENERATION_VECTOR_FILE);
+        let vector_path_str = vector_path
+            .to_str()
+            .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", vector_path))?;
+        let index = create_vector_index(self.dimensions)?;
+        index.load(vector_path_str).map_err(|error| {
+            LoadError::Other(anyhow!(
+                "Could not load {}: {}",
+                vector_path.display(),
+                error
+            ))
+        })?;
+        Self::validate_structure_parts(&index, &stored).map_err(|error| {
+            integrity(
+                "metadata",
+                "structure-mismatch",
+                &metadata_path,
+                error.to_string(),
+            )
+        })?;
+        Ok(LoadedPublication { index, stored })
+    }
+
+    /// Loads the pair older releases wrote in place. Their saves are not atomic,
+    /// so the files are compared again after the load.
+    fn load_legacy(&self, require_fingerprint: bool) -> LoadResult<Option<LoadedPublication>> {
+        const MISSING_FINGERPRINT: &str = "Missing vector fingerprint: a leased writer must publish this legacy vector pair before readers can load it";
+        const INCOMPLETE: &str =
+            "Incomplete vector publication: vectors and vectors.meta.json must both exist";
+
         let index_exists = self.index_path.exists();
         let metadata_exists = self.metadata_path.exists();
         if index_exists != metadata_exists {
-            return Err(anyhow!(
-                "Incomplete vector publication: vectors and vectors.meta.json must both exist"
-            ));
+            return Err(if index_exists {
+                integrity("metadata", "missing", &self.metadata_path, INCOMPLETE)
+            } else {
+                integrity("vectors", "missing", &self.index_path, INCOMPLETE)
+            });
         }
         if !index_exists {
             if require_fingerprint {
-                return Err(anyhow!(
-                    "Missing vector fingerprint: a leased writer must publish this legacy vector pair before readers can load it"
-                ));
+                return Err(LoadError::Other(anyhow!(MISSING_FINGERPRINT)));
             }
-            self.index = create_vector_index(self.dimensions)?;
-            self.stored = StoredMetadata::default();
-            return Ok(());
+            return Ok(None);
         }
 
-        let metadata_json = Some(fs::read_to_string(&self.metadata_path)?);
-        let stored: StoredMetadata = metadata_json
-            .as_deref()
-            .map(serde_json::from_str)
-            .transpose()?
-            .unwrap_or_default();
+        // An interrupted save leaves a vectors file with no trailer beside
+        // metadata that expects one. Two short reads find that before the
+        // metadata is parsed or the vectors hashed.
+        let declares_fingerprint = Self::legacy_metadata_declares_fingerprint(&self.metadata_path)
+            .map_err(|error| io_load_error("metadata", &self.metadata_path, error, INCOMPLETE))?;
+        if declares_fingerprint {
+            let has_trailer = Self::has_binding_trailer(&self.index_path)
+                .map_err(|error| io_load_error("vectors", &self.index_path, error, INCOMPLETE))?;
+            if !has_trailer {
+                return Err(integrity(
+                    "vectors",
+                    "trailer-missing",
+                    &self.index_path,
+                    format!("{FINGERPRINT_MISMATCH}: the vectors file does not end with a metadata trailer, as after a save that stopped before it finished"),
+                ));
+            }
+        }
+
+        let metadata_json = fs::read_to_string(&self.metadata_path)
+            .map_err(|error| io_load_error("metadata", &self.metadata_path, error, INCOMPLETE))?;
+        let stored: StoredMetadata = serde_json::from_str(&metadata_json).map_err(|error| {
+            integrity(
+                "metadata",
+                "unparseable",
+                &self.metadata_path,
+                format!("Vector metadata is not valid: {error}"),
+            )
+        })?;
 
         // Structural validation cannot prove that an unfingerprinted legacy pair is
         // semantically matched. A leased writer may only establish a new baseline,
         // while readers require an existing fingerprint.
         if stored.vector_fingerprint.is_none() && require_fingerprint {
-            return Err(anyhow!(
-                "Missing vector fingerprint: a leased writer must publish this legacy vector pair before readers can load it"
-            ));
+            return Err(LoadError::Other(anyhow!(MISSING_FINGERPRINT)));
         }
 
         let index_path_str = self
             .index_path
             .to_str()
             .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", self.index_path))?;
+        if stored.vector_fingerprint.is_some() {
+            let binding = Self::metadata_binding(&stored);
+            let bound = Self::ends_with_binding(&self.index_path, &binding)
+                .map_err(|error| io_load_error("vectors", &self.index_path, error, INCOMPLETE))?;
+            if !bound {
+                return Err(integrity(
+                    "vectors",
+                    "trailer-mismatch",
+                    &self.index_path,
+                    format!("{FINGERPRINT_MISMATCH}: the vectors file carries the trailer of other metadata"),
+                ));
+            }
+        }
         let vector_fingerprint_before = xxhash_file(index_path_str)?;
         if let Some(expected) = stored.vector_fingerprint.as_deref() {
-            Self::verify_metadata_binding(&self.index_path, &stored)?;
             if vector_fingerprint_before != expected {
-                return Err(anyhow!(
-                    "Vector fingerprint mismatch: vectors and vectors.meta.json do not belong to the same publication"
+                return Err(integrity(
+                    "vectors",
+                    "fingerprint-mismatch",
+                    &self.index_path,
+                    format!("{FINGERPRINT_MISMATCH}: the vectors file does not match the digest vectors.meta.json recorded"),
                 ));
             }
         }
 
         let index = create_vector_index(self.dimensions)?;
-        index.load(index_path_str)?;
+        index.load(index_path_str).map_err(|error| {
+            LoadError::Other(anyhow!(
+                "Could not load {}: {}",
+                self.index_path.display(),
+                error
+            ))
+        })?;
 
         let vector_fingerprint_after = xxhash_file(index_path_str)?;
         if vector_fingerprint_before != vector_fingerprint_after {
-            return Err(anyhow!(
+            return Err(LoadError::Other(anyhow!(
                 "Vector publication changed while it was being loaded; retry after the active writer finishes"
-            ));
+            )));
         }
-        if let Some(metadata_before) = metadata_json.as_deref() {
-            let metadata_after = fs::read_to_string(&self.metadata_path)?;
-            if metadata_after != metadata_before {
-                return Err(anyhow!(
-                    "Vector metadata changed while it was being loaded; retry after the active writer finishes"
-                ));
-            }
+        let metadata_after = fs::read_to_string(&self.metadata_path)
+            .map_err(|error| io_load_error("metadata", &self.metadata_path, error, INCOMPLETE))?;
+        if metadata_after != metadata_json {
+            return Err(LoadError::Other(anyhow!(
+                "Vector metadata changed while it was being loaded; retry after the active writer finishes"
+            )));
         }
 
-        Self::validate_structure_parts(&index, &stored)?;
-        self.index = index;
-        self.stored = stored;
-
-        Ok(())
+        Self::validate_structure_parts(&index, &stored).map_err(|error| {
+            integrity(
+                "metadata",
+                "structure-mismatch",
+                &self.metadata_path,
+                error.to_string(),
+            )
+        })?;
+        Ok(Some(LoadedPublication { index, stored }))
     }
 
     fn validate_structure(&self) -> Result<()> {
@@ -503,15 +1170,33 @@ impl VectorStoreInner {
         self.stored.key_to_id.len()
     }
 
-    pub fn clear(&mut self) -> Result<()> {
+    /// Empties the in-memory store and leaves the publication on disk as it is.
+    pub fn reset(&mut self) -> Result<()> {
         self.index = create_vector_index(self.dimensions)?;
         self.stored = StoredMetadata::default();
+        Ok(())
+    }
 
-        if self.index_path.exists() {
+    /// Empties the store and removes its publication. The pointer goes before
+    /// the generations it names, so a reader never follows it to a removed file.
+    pub fn clear(&mut self) -> Result<()> {
+        self.reset()?;
+
+        // A pointer outranks the legacy pair, so the pair goes first: removing
+        // the pointer first would bring a stale pair back if this stopped here.
+        if self.index_path.is_file() {
             fs::remove_file(&self.index_path)?;
         }
         if self.metadata_path.exists() {
             fs::remove_file(&self.metadata_path)?;
+        }
+        let pointer_path = self.pointer_path();
+        if pointer_path.exists() {
+            fs::remove_file(&pointer_path)?;
+        }
+        let generations_path = self.generations_path();
+        if generations_path.exists() {
+            fs::remove_dir_all(&generations_path)?;
         }
 
         Ok(())
@@ -610,5 +1295,544 @@ mod tests {
             store.load().unwrap();
             assert_eq!(store.count(), 1);
         }
+    }
+
+    fn store_at(dir: &Path) -> VectorStoreInner {
+        VectorStoreInner::new(dir.join("vectors"), 3).unwrap()
+    }
+
+    fn pointer_of(dir: &Path) -> PublicationManifest {
+        serde_json::from_slice(&fs::read(dir.join("vectors.pointer.json")).unwrap()).unwrap()
+    }
+
+    fn generation_dirs(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(dir.join("vectors.generations"))
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.sort();
+        names
+    }
+
+    fn current_generation_file(dir: &Path, name: &str) -> PathBuf {
+        dir.join("vectors.generations")
+            .join(pointer_of(dir).generation)
+            .join(name)
+    }
+
+    /// Writes the pair the way releases before generations did: in place, vectors first.
+    fn write_legacy_pair(store: &mut VectorStoreInner) {
+        store.stored.vector_fingerprint = None;
+        let index_path = store.index_path.to_str().unwrap().to_string();
+        store.index.save(&index_path).unwrap();
+        let binding = VectorStoreInner::metadata_binding(&store.stored);
+        VectorStoreInner::append_metadata_binding(&store.index_path, &binding).unwrap();
+        store.stored.vector_fingerprint = Some(xxhash_file(&index_path).unwrap());
+        fs::write(
+            &store.metadata_path,
+            serde_json::to_string(&store.stored).unwrap(),
+        )
+        .unwrap();
+    }
+
+    fn load_failure(dir: &Path) -> IntegrityFailure {
+        let mut reader = store_at(dir);
+        assert!(reader.load_strict().is_err());
+        reader
+            .integrity_failure()
+            .cloned()
+            .expect("the load should report a broken artifact")
+    }
+
+    #[test]
+    fn save_publishes_a_generation_behind_one_pointer() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "meta-a").unwrap();
+        store.save().unwrap();
+
+        assert!(!dir.path().join("vectors").exists());
+        assert!(!dir.path().join("vectors.meta.json").exists());
+        let manifest = pointer_of(dir.path());
+        assert_eq!(manifest.format, PUBLICATION_FORMAT);
+        assert_eq!(manifest.vector_count, 1);
+        assert_eq!(manifest.previous_generation, None);
+        assert_eq!(generation_dirs(dir.path()), vec![manifest.generation.clone()]);
+
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 1);
+        assert!(reader.has_fingerprint());
+        assert_eq!(reader.get_metadata("a").as_deref(), Some("meta-a"));
+    }
+
+    #[test]
+    fn keeps_the_previous_generation_until_the_next_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let first = pointer_of(dir.path()).generation;
+
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        store.save().unwrap();
+        let second = pointer_of(dir.path());
+        assert_eq!(second.previous_generation.as_deref(), Some(first.as_str()));
+        let mut expected = vec![first.clone(), second.generation.clone()];
+        expected.sort();
+        assert_eq!(generation_dirs(dir.path()), expected);
+
+        store.add("c", &[0.0, 0.0, 1.0], "c").unwrap();
+        store.save().unwrap();
+        let third = pointer_of(dir.path());
+        let mut expected = vec![second.generation.clone(), third.generation.clone()];
+        expected.sort();
+        assert_eq!(generation_dirs(dir.path()), expected);
+    }
+
+    #[test]
+    fn loads_a_legacy_pair_and_moves_it_to_generations_on_the_next_save() {
+        let dir = tempdir().unwrap();
+        let mut legacy = store_at(dir.path());
+        legacy.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        write_legacy_pair(&mut legacy);
+        let legacy_vectors = fs::read(dir.path().join("vectors")).unwrap();
+
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 1);
+        assert!(!dir.path().join("vectors.pointer.json").exists());
+        assert_eq!(fs::read(dir.path().join("vectors")).unwrap(), legacy_vectors);
+
+        let mut writer = store_at(dir.path());
+        writer.load().unwrap();
+        writer.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        writer.save().unwrap();
+        // The legacy pair is the first generation's previous publication.
+        assert_eq!(fs::read(dir.path().join("vectors")).unwrap(), legacy_vectors);
+        assert_eq!(pointer_of(dir.path()).previous_generation, None);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 2);
+
+        writer.add("c", &[0.0, 0.0, 1.0], "c").unwrap();
+        writer.save().unwrap();
+        assert!(!dir.path().join("vectors").exists());
+        assert!(!dir.path().join("vectors.meta.json").exists());
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 3);
+    }
+
+    #[test]
+    fn a_pointer_outranks_a_legacy_pair() {
+        let dir = tempdir().unwrap();
+        let mut legacy = store_at(dir.path());
+        legacy.add("old", &[1.0, 0.0, 0.0], "old").unwrap();
+        write_legacy_pair(&mut legacy);
+
+        let mut writer = store_at(dir.path());
+        writer.add("new", &[0.0, 1.0, 0.0], "new").unwrap();
+        writer.save().unwrap();
+
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["new".to_string()]);
+    }
+
+    #[test]
+    fn a_generation_is_a_valid_legacy_pair() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+
+        let legacy_dir = tempdir().unwrap();
+        fs::copy(
+            current_generation_file(dir.path(), GENERATION_VECTOR_FILE),
+            legacy_dir.path().join("vectors"),
+        )
+        .unwrap();
+        fs::copy(
+            current_generation_file(dir.path(), GENERATION_METADATA_FILE),
+            legacy_dir.path().join("vectors.meta.json"),
+        )
+        .unwrap();
+        let mut reader = store_at(legacy_dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 1);
+    }
+
+    #[test]
+    fn a_save_interrupted_before_the_pointer_swap_leaves_the_previous_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let published = pointer_of(dir.path());
+
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        let staged = store.stage_generation().unwrap();
+        assert!(staged.directory.exists());
+        // A generation cut short while its vectors were written.
+        let torn = dir.path().join("vectors.generations").join("torn");
+        fs::create_dir(&torn).unwrap();
+        fs::write(torn.join(GENERATION_VECTOR_FILE), b"partial").unwrap();
+        drop(store);
+
+        assert_eq!(pointer_of(dir.path()), published);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["a".to_string()]);
+
+        // The next save removes what the interrupted ones left.
+        let mut writer = store_at(dir.path());
+        writer.load().unwrap();
+        writer.add("c", &[0.0, 0.0, 1.0], "c").unwrap();
+        writer.save().unwrap();
+        let current = pointer_of(dir.path());
+        let mut expected = vec![published.generation.clone(), current.generation.clone()];
+        expected.sort();
+        assert_eq!(generation_dirs(dir.path()), expected);
+        assert_eq!(current.previous_generation, Some(published.generation));
+    }
+
+    #[test]
+    fn a_save_interrupted_after_the_pointer_swap_leaves_the_new_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let first = pointer_of(dir.path()).generation;
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        store.save().unwrap();
+        let second = pointer_of(dir.path()).generation;
+
+        store.add("c", &[0.0, 0.0, 1.0], "c").unwrap();
+        let staged = store.stage_generation().unwrap();
+        store.publish_staged(&staged).unwrap();
+        // Stopped here: nothing removed the generations this publication superseded.
+        drop(store);
+        assert_eq!(generation_dirs(dir.path()).len(), 3);
+
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 3);
+        assert_eq!(pointer_of(dir.path()).previous_generation, Some(second.clone()));
+
+        let mut writer = store_at(dir.path());
+        writer.load().unwrap();
+        writer.add("d", &[1.0, 1.0, 0.0], "d").unwrap();
+        writer.save().unwrap();
+        let dirs = generation_dirs(dir.path());
+        assert_eq!(dirs.len(), 2);
+        assert!(!dirs.contains(&first));
+        assert!(!dirs.contains(&second));
+    }
+
+    #[test]
+    fn a_failed_publication_keeps_the_previous_one_and_removes_its_staging() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let published = pointer_of(dir.path());
+
+        // A directory where the pointer's temporary file goes makes the swap fail.
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        let pointer = dir.path().join("vectors.pointer.json");
+        let pointer_bytes = fs::read(&pointer).unwrap();
+        fs::remove_file(&pointer).unwrap();
+        fs::create_dir(&pointer).unwrap();
+        fs::write(pointer.join("occupied"), b"").unwrap();
+        assert!(store.save().is_err());
+        fs::remove_dir_all(&pointer).unwrap();
+        fs::write(&pointer, pointer_bytes).unwrap();
+
+        assert_eq!(generation_dirs(dir.path()), vec![published.generation.clone()]);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["a".to_string()]);
+    }
+
+    #[test]
+    fn reports_the_broken_artifact_of_a_generation() {
+        let cases: Vec<(&str, &str, Box<dyn Fn(&Path)>)> = vec![
+            (
+                "vectors",
+                "size-mismatch",
+                Box::new(|dir: &Path| {
+                    let path = current_generation_file(dir, GENERATION_VECTOR_FILE);
+                    let bytes = fs::read(&path).unwrap();
+                    fs::write(&path, &bytes[..bytes.len() - 5]).unwrap();
+                }),
+            ),
+            (
+                "vectors",
+                "trailer-mismatch",
+                Box::new(|dir: &Path| {
+                    let path = current_generation_file(dir, GENERATION_VECTOR_FILE);
+                    let mut bytes = fs::read(&path).unwrap();
+                    let length = bytes.len();
+                    bytes[length - 2] = if bytes[length - 2] == b'0' { b'1' } else { b'0' };
+                    fs::write(&path, bytes).unwrap();
+                }),
+            ),
+            (
+                "vectors",
+                "fingerprint-mismatch",
+                Box::new(|dir: &Path| {
+                    let path = current_generation_file(dir, GENERATION_VECTOR_FILE);
+                    let mut bytes = fs::read(&path).unwrap();
+                    bytes[0] ^= 0xff;
+                    fs::write(&path, bytes).unwrap();
+                }),
+            ),
+            (
+                "vectors",
+                "missing",
+                Box::new(|dir: &Path| {
+                    fs::remove_file(current_generation_file(dir, GENERATION_VECTOR_FILE)).unwrap();
+                }),
+            ),
+            (
+                "metadata",
+                "size-mismatch",
+                Box::new(|dir: &Path| {
+                    let path = current_generation_file(dir, GENERATION_METADATA_FILE);
+                    let mut bytes = fs::read(&path).unwrap();
+                    bytes.push(b' ');
+                    fs::write(&path, bytes).unwrap();
+                }),
+            ),
+            (
+                "metadata",
+                "fingerprint-mismatch",
+                Box::new(|dir: &Path| {
+                    let path = current_generation_file(dir, GENERATION_METADATA_FILE);
+                    let text = fs::read_to_string(&path).unwrap();
+                    fs::write(&path, text.replace("meta-a", "meta-b")).unwrap();
+                }),
+            ),
+            (
+                "metadata",
+                "missing",
+                Box::new(|dir: &Path| {
+                    fs::remove_file(current_generation_file(dir, GENERATION_METADATA_FILE))
+                        .unwrap();
+                }),
+            ),
+            (
+                "pointer",
+                "unparseable",
+                Box::new(|dir: &Path| {
+                    fs::write(dir.join("vectors.pointer.json"), b"{").unwrap();
+                }),
+            ),
+            (
+                "pointer",
+                "unsupported-version",
+                Box::new(|dir: &Path| {
+                    let mut manifest = pointer_of(dir);
+                    manifest.version = PUBLICATION_VERSION + 1;
+                    fs::write(
+                        dir.join("vectors.pointer.json"),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                    .unwrap();
+                }),
+            ),
+            (
+                "pointer",
+                "invalid-generation",
+                Box::new(|dir: &Path| {
+                    let mut manifest = pointer_of(dir);
+                    manifest.generation = "../elsewhere".to_string();
+                    fs::write(
+                        dir.join("vectors.pointer.json"),
+                        serde_json::to_vec(&manifest).unwrap(),
+                    )
+                    .unwrap();
+                }),
+            ),
+        ];
+
+        for (artifact, reason, damage) in cases {
+            let dir = tempdir().unwrap();
+            let mut store = store_at(dir.path());
+            store.add("a", &[1.0, 0.0, 0.0], "meta-a").unwrap();
+            store.save().unwrap();
+            damage(dir.path());
+
+            let failure = load_failure(dir.path());
+            assert_eq!((failure.artifact, failure.reason), (artifact, reason));
+            // A writer's load refuses the same publication.
+            let mut writer = store_at(dir.path());
+            assert!(writer.load().is_err());
+            assert_eq!(writer.integrity_failure(), Some(&failure));
+        }
+    }
+
+    #[test]
+    fn finds_a_legacy_save_that_stopped_before_its_trailer_without_parsing_metadata() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        write_legacy_pair(&mut store);
+
+        // The next in-place save rewrote the vectors and stopped before the
+        // trailer and the metadata.
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        store
+            .index
+            .save(dir.path().join("vectors").to_str().unwrap())
+            .unwrap();
+        // Only the end of the metadata is read: its body is not valid JSON here.
+        let metadata_path = dir.path().join("vectors.meta.json");
+        let metadata = fs::read_to_string(&metadata_path).unwrap();
+        fs::write(&metadata_path, metadata.replacen("{", "{{{", 1)).unwrap();
+
+        let failure = load_failure(dir.path());
+        assert_eq!(
+            (failure.artifact, failure.reason),
+            ("vectors", "trailer-missing")
+        );
+        assert!(failure.detail.starts_with(FINGERPRINT_MISMATCH));
+    }
+
+    #[test]
+    fn reports_the_broken_artifact_of_a_legacy_pair() {
+        let build = |dir: &Path| {
+            let mut store = store_at(dir);
+            store.add("a", &[1.0, 0.0, 0.0], "meta-a").unwrap();
+            write_legacy_pair(&mut store);
+        };
+
+        let dir = tempdir().unwrap();
+        build(dir.path());
+        fs::remove_file(dir.path().join("vectors.meta.json")).unwrap();
+        let failure = load_failure(dir.path());
+        assert_eq!((failure.artifact, failure.reason), ("metadata", "missing"));
+
+        let dir = tempdir().unwrap();
+        build(dir.path());
+        fs::remove_file(dir.path().join("vectors")).unwrap();
+        let failure = load_failure(dir.path());
+        assert_eq!((failure.artifact, failure.reason), ("vectors", "missing"));
+
+        // Metadata of another publication: the trailer names other metadata.
+        let dir = tempdir().unwrap();
+        build(dir.path());
+        let metadata_path = dir.path().join("vectors.meta.json");
+        let metadata = fs::read_to_string(&metadata_path).unwrap();
+        fs::write(&metadata_path, metadata.replace("meta-a", "meta-b")).unwrap();
+        let failure = load_failure(dir.path());
+        assert_eq!(
+            (failure.artifact, failure.reason),
+            ("vectors", "trailer-mismatch")
+        );
+
+        let dir = tempdir().unwrap();
+        build(dir.path());
+        let vectors_path = dir.path().join("vectors");
+        let mut bytes = fs::read(&vectors_path).unwrap();
+        bytes[0] ^= 0xff;
+        fs::write(&vectors_path, bytes).unwrap();
+        let failure = load_failure(dir.path());
+        assert_eq!(
+            (failure.artifact, failure.reason),
+            ("vectors", "fingerprint-mismatch")
+        );
+    }
+
+    #[test]
+    fn a_missing_publication_is_not_an_integrity_failure() {
+        let dir = tempdir().unwrap();
+        let mut reader = store_at(dir.path());
+        assert!(reader.load_strict().is_err());
+        assert_eq!(reader.integrity_failure(), None);
+        reader.load().unwrap();
+        assert_eq!(reader.count(), 0);
+    }
+
+    #[test]
+    fn a_successful_load_forgets_the_last_failure() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let vectors = current_generation_file(dir.path(), GENERATION_VECTOR_FILE);
+        let good = fs::read(&vectors).unwrap();
+        fs::write(&vectors, &good[..good.len() - 1]).unwrap();
+
+        let mut reader = store_at(dir.path());
+        assert!(reader.load_strict().is_err());
+        assert!(reader.integrity_failure().is_some());
+        fs::write(&vectors, good).unwrap();
+        reader.load_strict().unwrap();
+        assert_eq!(reader.integrity_failure(), None);
+    }
+
+    #[test]
+    fn reset_keeps_the_publication_and_clear_removes_it() {
+        let dir = tempdir().unwrap();
+        let mut legacy = store_at(dir.path());
+        legacy.add("old", &[1.0, 0.0, 0.0], "old").unwrap();
+        write_legacy_pair(&mut legacy);
+        let mut store = store_at(dir.path());
+        store.load().unwrap();
+        store.save().unwrap();
+
+        store.reset().unwrap();
+        assert_eq!(store.count(), 0);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 1);
+
+        store.clear().unwrap();
+        for name in [
+            "vectors",
+            "vectors.meta.json",
+            "vectors.pointer.json",
+            "vectors.generations",
+        ] {
+            assert!(!dir.path().join(name).exists(), "{name} should be removed");
+        }
+        let mut reader = store_at(dir.path());
+        reader.load().unwrap();
+        assert_eq!(reader.count(), 0);
+    }
+
+    #[test]
+    fn a_reader_follows_a_pointer_that_moved_during_its_load() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let first_pointer = fs::read(dir.path().join("vectors.pointer.json")).unwrap();
+        let first_manifest = pointer_of(dir.path());
+        store.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        store.save().unwrap();
+        store.add("c", &[0.0, 0.0, 1.0], "c").unwrap();
+        store.save().unwrap();
+
+        // The reader read the first pointer, then two publications removed its generation.
+        let reader = store_at(dir.path());
+        let stale = reader.load_generation(&dir.path().join("vectors.pointer.json"), &first_pointer);
+        assert!(matches!(
+            stale,
+            Err(LoadError::Integrity(IntegrityFailure { reason: "missing", .. }))
+        ));
+        assert!(!dir
+            .path()
+            .join("vectors.generations")
+            .join(first_manifest.generation)
+            .exists());
+        let loaded = reader.load_publication(true).ok().flatten().unwrap();
+        assert_eq!(loaded.stored.key_to_id.len(), 3);
     }
 }

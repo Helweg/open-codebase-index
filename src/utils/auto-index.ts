@@ -1,5 +1,6 @@
 import type { ParsedCodebaseIndexConfig } from "../config/schema.js";
 import type { HostMode } from "../config/host.js";
+import type { IndexIntegrityIssue } from "../indexer/errors.js";
 import type { Indexer, IndexProgress, IndexStats } from "../indexer/index.js";
 import type { OperationControl, ProviderRequestError } from "./operation-control.js";
 import type { BackgroundIndexingPolicy } from "./power-source.js";
@@ -71,6 +72,8 @@ export interface CoordinatedIndexResult {
 export interface AutoIndexRetrievalResult {
   ready: boolean;
   text?: string;
+  /** Set when retrieval is unavailable because the store's vector publication is broken on disk. */
+  integrity?: IndexIntegrityIssue;
 }
 
 export interface AutoIndexStopResult {
@@ -1143,7 +1146,7 @@ async function waitForAutoIndexForRetrievalFromCoordinator(
     if (readiness.searchable) {
       return { ready: true };
     }
-    if (readiness.blocked) return unavailableSnapshotResult(readiness.reason);
+    if (readiness.blocked) return unavailableSnapshotResult(readiness);
   } catch {
     throwIfOperationAborted(control?.signal);
     // The coordinator reports a sanitized actionable failure below.
@@ -1159,7 +1162,7 @@ async function waitForAutoIndexForRetrievalFromCoordinator(
   try {
     const readiness = await getSearchReadiness(coordinator, control);
     if (readiness.searchable) return { ready: true };
-    if (readiness.blocked) return unavailableSnapshotResult(readiness.reason);
+    if (readiness.blocked) return unavailableSnapshotResult(readiness);
   } catch {
     throwIfOperationAborted(control?.signal);
     // The coordinator reports a sanitized actionable failure below.
@@ -1233,6 +1236,10 @@ interface SearchReadiness {
   blocked: boolean;
   reason?: string;
   searchable: boolean;
+  /** The store's vector publication is broken on disk: waiting for an index run cannot make it readable. */
+  integrity?: IndexIntegrityIssue;
+  /** The read issues behind an unreadable store. */
+  message?: string;
 }
 
 async function getSearchReadiness(
@@ -1259,6 +1266,8 @@ async function getSearchReadiness(
         || freshness.reason === "migration-required",
       reason: freshness.reason,
       searchable,
+      integrity: freshness.integrity,
+      message: freshness.message,
     };
   }
   const indexed = (await indexer.getStatus()).indexed;
@@ -1267,7 +1276,11 @@ async function getSearchReadiness(
   return { blocked: false, searchable: indexed };
 }
 
-function unavailableSnapshotResult(reason: string | undefined): AutoIndexRetrievalResult {
+function unavailableSnapshotResult(readiness: SearchReadiness): AutoIndexRetrievalResult {
+  const { reason } = readiness;
+  if (readiness.integrity && readiness.message) {
+    return { ready: false, text: readiness.message, integrity: readiness.integrity };
+  }
   const detail = reason === "incompatible"
     ? "The existing index is incompatible with the configured embedding provider."
     : reason === "migration-required"
@@ -1304,7 +1317,9 @@ export async function waitForPublishedSnapshot(
   const deadline = startedAt + waitMs;
   while (Date.now() < deadline) {
     throwIfOperationAborted(control?.signal);
-    if ((await getSearchReadiness(coordinator, control)).searchable) return;
+    const readiness = await getSearchReadiness(coordinator, control);
+    // No index run publishes over a broken vector index, so there is nothing to wait for.
+    if (readiness.searchable || readiness.integrity) return;
     await control?.reportProgress?.(Math.floor(((Date.now() - startedAt) / waitMs) * 99));
     await raceWithOperationSignal(
       new Promise<void>((resolve) => setTimeout(resolve, Math.min(250, deadline - Date.now()))),

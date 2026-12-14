@@ -6,6 +6,7 @@ import { parseConfig } from "../config/schema.js";
 import { configureAutoIndex, waitForAutoIndexForRetrieval } from "../utils/auto-index.js";
 import { isBackgroundWorkerManaged } from "../utils/background-worker.js";
 import { Indexer } from "../indexer/index.js";
+import { IndexIntegrityError } from "../indexer/errors.js";
 import { isIndexLockContentionError } from "../indexer/index-lock.js";
 import {
   recordProcessEffectiveness,
@@ -216,6 +217,7 @@ export async function ensureAutoIndexReadyForRetrieval(
     control?.signal,
   );
   if (!result.ready) {
+    if (result.integrity && result.text) throw new IndexIntegrityError(result.text, result.integrity);
     throw new AutoIndexRetrievalUnavailableError(
       result.text ?? "Automatic indexing has not produced a readable index yet. Call index_status and retry.",
     );

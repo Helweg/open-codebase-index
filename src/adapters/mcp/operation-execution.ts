@@ -7,7 +7,7 @@ import type {
 } from "@modelcontextprotocol/sdk/types.js";
 
 import { isIndexLockContentionError } from "../../indexer/index-lock.js";
-import { UnsupportedIndexOperationError } from "../../indexer/errors.js";
+import { IndexIntegrityError, UnsupportedIndexOperationError } from "../../indexer/errors.js";
 import { FORCE_REBUILD_DISABLED_CODE, FORCE_REBUILD_OVERRIDE_FLAG } from "../../tools/operations.js";
 import type { McpDiagnosticsSnapshot } from "./runtime-diagnostics.js";
 import {
@@ -157,6 +157,11 @@ function errorDetails(
     nextAction = "Run index_codebase without force for a normal refresh. For a full rebuild, the user runs "
       + `\`ocbi index --force ${FORCE_REBUILD_OVERRIDE_FLAG}\` in a terminal with this server's --host and --project; `
       + "the text result names the exact command.";
+  } else if (error instanceof IndexIntegrityError) {
+    // The message names the store, the broken file and the repair; a retry cannot change it.
+    code = "INDEX_UNAVAILABLE";
+    retryable = false;
+    nextAction = error.message;
   } else if (error instanceof AutoIndexRetrievalUnavailableError
     || (error instanceof ReportedToolError && error.kind === "unavailable")) {
     code = "INDEX_UNAVAILABLE";

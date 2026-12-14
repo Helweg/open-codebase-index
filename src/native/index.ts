@@ -54,6 +54,6 @@ export {
   generateChunkHash,
 } from "./parsing.js";
 
-export { VectorStore } from "./vector-store.js";
+export { VectorIntegrityError, VectorStore } from "./vector-store.js";
 export { InvertedIndex } from "./inverted-index.js";
 export { Database } from "./database.js";

@@ -6,8 +6,10 @@ import * as os from "node:os";
 import * as path from "node:path";
 
 import { loadMergedConfig } from "../config/merger.js";
+import { resolveProjectIndexPath } from "../config/paths.js";
 import { REPOSITORY_CONFIG_DIRNAME, resolveMatchedRepositoryRoute } from "../config/repository-route.js";
 import { parseConfig } from "../config/schema.js";
+import { getKnownVectorIntegrityFailure } from "../indexer/vector-publication.js";
 import { resolveDefaultProjectRoot } from "./index.js";
 
 /** The variables git's `local_repo_env` lists: each pins a git command to one repository view. */
@@ -514,6 +516,21 @@ export interface CompatibilityVerdict {
   reason?: string;
 }
 
+/** A broken vector publication: which store, which file, and the publication it was found in. */
+export interface BrokenVectorIndex {
+  storePath: string;
+  artifact: string;
+  artifactPath: string;
+  reason: string;
+  /** Changes when the store is repaired or replaced. */
+  identity: string;
+}
+
+export interface IntegrityVerdict {
+  /** Null when the store's vector index and metadata are sound. */
+  broken: BrokenVectorIndex | null;
+}
+
 /** A notification button: its label and the shell command it runs. */
 export interface NotifyAction {
   label: string;
@@ -529,6 +546,13 @@ export interface RefreshWorkerDeps {
   countPrunable?: (options: RefreshWorkerOptions) => number | null;
   /** The store's compatibility verdict, as `ocbi status` reports it; null when it has none. */
   checkCompatibility?: (options: RefreshWorkerOptions) => Promise<CompatibilityVerdict | null> | CompatibilityVerdict | null;
+  /** Whether the store's vector index and metadata load, as `ocbi status` finds; null when that is unknown. */
+  checkIntegrity?: (options: RefreshWorkerOptions) => Promise<IntegrityVerdict | null> | IntegrityVerdict | null;
+  /**
+   * The broken vector publication already recorded for the store's current publication, or null.
+   * Read from the record next to the store, without loading or hashing the index.
+   */
+  readKnownBroken?: (options: RefreshWorkerOptions) => BrokenVectorIndex | null;
   /** Absolute path of an executable named `name` on PATH, or null. */
   findExecutable?: (name: string) => string | null;
   /** Runs the notifier as `command TITLE BODY [ACTION_LABEL ACTION_COMMAND]`. */
@@ -591,16 +615,60 @@ function defaultCountPrunable(entryScript: string, env: HookEnv) {
   };
 }
 
-async function defaultCheckCompatibility(options: RefreshWorkerOptions): Promise<CompatibilityVerdict | null> {
-  // `ocbi status` reads the verdict this way; the import keeps the native runtime out of the hook.
-  const { getIndexerForProject, readIndexStatusSnapshot } = await import("../tools/operations.js");
+/**
+ * The compatibility and integrity verdicts of one read of the store's status, shared by the two
+ * daily checks so the vector index is loaded once.
+ */
+function defaultStoreChecks(): Pick<DailyCheckDeps, "checkCompatibility" | "checkIntegrity"> {
+  let snapshot: Promise<{ compatibility: CompatibilityVerdict | null; integrity: IntegrityVerdict | null }> | undefined;
+  const read = (options: RefreshWorkerOptions): NonNullable<typeof snapshot> => {
+    snapshot ??= (async () => {
+      // `ocbi status` reads the verdicts this way; the import keeps the native runtime out of the hook.
+      const { getIndexerForProject, readIndexStatusSnapshot } = await import("../tools/operations.js");
+      try {
+        const { status } = await readIndexStatusSnapshot(options.checkoutRoot, options.host);
+        const { compatibility } = status;
+        const vectors = (status.readIssues ?? []).filter((issue) => issue.component === "vectors");
+        const broken = vectors.find((issue) => issue.integrity)?.integrity;
+        return {
+          compatibility: compatibility ? { compatible: compatibility.compatible, reason: compatibility.reason } : null,
+          // A vector index that is unreadable for another reason (an active writer, say) has no verdict yet.
+          integrity: broken
+            ? { broken: { storePath: broken.storePath, artifact: broken.artifact, artifactPath: broken.artifactPath, reason: broken.reason, identity: broken.identity } }
+            : vectors.length > 0 || status.mode === "structural" ? null : { broken: null },
+        };
+      } finally {
+        await getIndexerForProject(options.checkoutRoot, options.host).close();
+      }
+    })();
+    return snapshot;
+  };
+  return {
+    checkCompatibility: async (options) => (await read(options)).compatibility,
+    checkIntegrity: async (options) => (await read(options)).integrity,
+  };
+}
+
+/** Reads the record a failed load left next to the checkout's store; no native code, no hashing. */
+function defaultReadKnownBroken(options: RefreshWorkerOptions): BrokenVectorIndex | null {
   try {
-    const { status } = await readIndexStatusSnapshot(options.checkoutRoot, options.host);
-    const { compatibility } = status;
-    return compatibility ? { compatible: compatibility.compatible, reason: compatibility.reason } : null;
-  } finally {
-    await getIndexerForProject(options.checkoutRoot, options.host).close();
+    const storePath = resolveProjectIndexPath(options.checkoutRoot, "project", options.host);
+    const record = getKnownVectorIntegrityFailure(path.join(storePath, "vectors"));
+    return record
+      ? { storePath, artifact: record.artifact, artifactPath: record.path, reason: record.reason, identity: record.identity }
+      : null;
+  } catch {
+    return null;
   }
+}
+
+function repairCommand(options: RefreshWorkerOptions, entryScript: string): string {
+  // The worker's own node and script: the CLI may not be on PATH (a private install, say).
+  return [process.execPath, entryScript, "repair", "--host", options.host, "--project", options.checkoutRoot].map(shellQuote).join(" ");
+}
+
+function describeBroken(broken: BrokenVectorIndex): string {
+  return `${broken.artifact} ${broken.artifactPath} (${broken.reason})`;
 }
 
 /** Looks `name` up on PATH as a shell in `cwd` would: relative and empty entries resolve against `cwd`. */
@@ -638,7 +706,7 @@ function repositoryName(commonDir: string): string {
   return base === ".git" ? path.basename(path.dirname(commonDir)) : base;
 }
 
-type DailyCheckDeps = Required<Pick<RefreshWorkerDeps, "countPrunable" | "checkCompatibility" | "findExecutable" | "notify" | "now">>;
+type DailyCheckDeps = Required<Pick<RefreshWorkerDeps, "countPrunable" | "checkCompatibility" | "checkIntegrity" | "findExecutable" | "notify" | "now">>;
 
 function runNotifier(options: RefreshWorkerOptions, paths: CheckoutStatePaths, deps: DailyCheckDeps, title: string, message: string, action?: NotifyAction): void {
   if (!options.staleNotify) return;
@@ -693,6 +761,41 @@ async function runCompatibilityCheck(
   return verdict;
 }
 
+/**
+ * Notifies when the store's vector index or its metadata no longer load. The notification's action
+ * runs `ocbi repair`, which rebuilds the vector index from the stored embeddings; the hook itself
+ * never repairs or rebuilds. Returns the verdict, or null when there is none to report.
+ */
+async function runIntegrityCheck(
+  options: RefreshWorkerOptions,
+  paths: CheckoutStatePaths,
+  entryScript: string,
+  deps: DailyCheckDeps,
+): Promise<IntegrityVerdict | null> {
+  let verdict: IntegrityVerdict | null;
+  try {
+    verdict = await deps.checkIntegrity(options);
+  } catch (error: unknown) {
+    appendHookLog(paths.log, `== integrity check: could not read the store's status: ${getErrorMessage(error)}`);
+    return null;
+  }
+  if (verdict === null) {
+    appendHookLog(paths.log, "== integrity check: unknown (the vector index could not be checked)");
+    return null;
+  }
+  if (verdict.broken === null) {
+    appendHookLog(paths.log, "== integrity check: sound");
+    return verdict;
+  }
+  const command = repairCommand(options, entryScript);
+  appendHookLog(paths.log, `== integrity check: broken: ${describeBroken(verdict.broken)} in ${verdict.broken.storePath}; repair with: ${command}`);
+  runNotifier(options, paths, deps, `Repair needed: ${repositoryName(options.commonDir)}`,
+    `The vector index of ${verdict.broken.storePath} cannot be read (${verdict.broken.artifact}: ${verdict.broken.reason}), so search is unavailable. `
+      + "Repair rebuilds it from the stored embeddings without re-embedding.",
+    { label: "Repair", command });
+  return verdict;
+}
+
 /** Counts the catalogs `ocbi prune` would remove and notifies from OCBI_STALE_THRESHOLD (15) on. */
 function runStaleCheck(
   options: RefreshWorkerOptions,
@@ -737,11 +840,12 @@ function isDue(stamp: string, now: number): boolean {
 
 /**
  * At most once a day per repository and check: checks that the store still matches the configured
- * embedding provider and model (OCBI_COMPAT_CHECK=0 skips it) and counts the catalogs of deleted
- * branches and worktrees (OCBI_STALE_CHECK=0 skips it). It only logs and notifies; a rebuild or a
- * prune waits for the user. A store that needs a rebuild is not counted, since the rebuild drops
- * every catalog. Each check keeps its own day; one that could not run is retried after the next
- * checkout.
+ * embedding provider and model (OCBI_COMPAT_CHECK=0 skips it), that its vector index and metadata
+ * load (OCBI_INTEGRITY_CHECK=0 skips it), and counts the catalogs of deleted branches and worktrees
+ * (OCBI_STALE_CHECK=0 skips it). It only logs and notifies; a rebuild, a repair or a prune waits
+ * for the user. A store that needs a rebuild is neither checked for integrity nor counted, since
+ * the rebuild replaces the vector index and drops every catalog. Each check keeps its own day; one
+ * that could not run is retried after the next checkout.
  */
 async function runDailyCheck(
   options: RefreshWorkerOptions,
@@ -753,9 +857,11 @@ async function runDailyCheck(
 ): Promise<void> {
   const compatStamp = path.join(paths.stateDir, "compat-check.stamp");
   const staleStamp = path.join(paths.stateDir, "stale-check.stamp");
+  const integrityStamp = path.join(paths.stateDir, "integrity-check.stamp");
   const compatDue = env.OCBI_COMPAT_CHECK !== "0" && isDue(compatStamp, deps.now());
   const staleDue = env.OCBI_STALE_CHECK !== "0" && isDue(staleStamp, deps.now());
-  if (!compatDue && !staleDue) return;
+  const integrityDue = env.OCBI_INTEGRITY_CHECK !== "0" && isDue(integrityStamp, deps.now());
+  if (!compatDue && !staleDue && !integrityDue) return;
   // One worker per repository: the generation lock hands a dead holder's claim to exactly one taker.
   // A shared git dir on another machine's worker is judged as local: at worst it notifies twice.
   const claim = path.join(paths.stateDir, "daily-check.lock");
@@ -771,6 +877,12 @@ async function runDailyCheck(
       incompatible = verdict?.compatible === false;
     } else if (env.OCBI_COMPAT_CHECK !== "0") {
       incompatible = readStampVerdict(compatStamp) === "incompatible";
+    }
+    if (integrityDue && !incompatible && isDue(integrityStamp, deps.now())) {
+      const verdict = await runIntegrityCheck(options, paths, entryScript, deps);
+      if (verdict !== null) {
+        fs.writeFileSync(integrityStamp, `${new Date(deps.now()).toISOString()} ${verdict.broken ? "broken" : "sound"}\n`);
+      }
     }
     if (staleDue && !incompatible && isDue(staleStamp, deps.now())) {
       const count = runStaleCheck(options, paths, env, entryScript, deps);
@@ -793,6 +905,7 @@ export async function runRefreshWorker(options: RefreshWorkerOptions, deps: Refr
   const entryScript = deps.entryScript ?? process.argv[1];
   const paths = getCheckoutStatePaths(options.commonDir, options.checkoutRoot);
   const runPass = deps.runPass ?? defaultRunPass(entryScript, env);
+  const readKnownBroken = deps.readKnownBroken ?? defaultReadKnownBroken;
   if (!tryAcquireRefreshLock(paths.lock, pid)) return 0;
   try {
     os.setPriority(10);
@@ -801,10 +914,25 @@ export async function runRefreshWorker(options: RefreshWorkerOptions, deps: Refr
   }
 
   let passes = 0;
+  let skippedBroken = false;
   let lastPassBusy = false;
   for (;;) {
     if (consumeRefreshRequest(paths.again)) {
       appendHookLog(paths.log, `== ${timestamp()} ${options.checkoutRoot} ${describeHead(options.checkoutRoot, env)}`);
+      // A refresh cannot write over a broken vector index, and the pass that found it left a
+      // record. Until the store's publication changes, by a repair or a rebuild, a pass would
+      // only fail the same way again.
+      const broken = readKnownBroken(options);
+      if (broken) {
+        skippedBroken = true;
+        lastPassBusy = false;
+        appendHookLog(paths.log, `== skipped ${timestamp()}: the store's vector index is broken: ${describeBroken(broken)}, `
+          + `publication ${broken.identity}; repair with: ${repairCommand(options, entryScript)}`);
+        if (fs.existsSync(paths.again)) continue;
+        releaseRefreshLock(paths.lock, pid);
+        if (fs.existsSync(paths.again) && tryAcquireRefreshLock(paths.lock, pid)) continue;
+        break;
+      }
       let result: RefreshPassResult;
       try {
         result = await runPass(options, paths);
@@ -825,10 +953,12 @@ export async function runRefreshWorker(options: RefreshWorkerOptions, deps: Refr
   }
 
   // A busy store may be mid-rebuild, whose intermediate state is no reason to notify.
-  if (passes > 0 && !lastPassBusy) {
+  if ((passes > 0 || skippedBroken) && !lastPassBusy) {
+    const storeChecks = defaultStoreChecks();
     await runDailyCheck(options, paths, env, entryScript, pid, {
       countPrunable: deps.countPrunable ?? defaultCountPrunable(entryScript, env),
-      checkCompatibility: deps.checkCompatibility ?? defaultCheckCompatibility,
+      checkCompatibility: deps.checkCompatibility ?? storeChecks.checkCompatibility,
+      checkIntegrity: deps.checkIntegrity ?? storeChecks.checkIntegrity,
       findExecutable: deps.findExecutable ?? defaultFindExecutable(env, options.checkoutRoot),
       notify: deps.notify ?? defaultNotify(env),
       now: deps.now ?? Date.now,
