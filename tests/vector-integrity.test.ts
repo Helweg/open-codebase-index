@@ -222,12 +222,10 @@ describe("vector index integrity", () => {
 
       // A later process has only the record. A file it could not even open still gets the answer.
       resetKnownVectorIntegrityFailuresForTests();
-      const size = fs.statSync(storePath).size;
-      const mtime = fs.statSync(storePath).mtime;
+      const identity = inspectVectorPublication(storePath).identity;
       fs.chmodSync(storePath, 0o000);
       try {
-        fs.utimesSync(storePath, mtime, mtime);
-        expect(fs.statSync(storePath).size).toBe(size);
+        expect(inspectVectorPublication(storePath).identity).toBe(identity);
         const status = await createIndexer().getStatus();
         expect(status.readIssues?.[0]?.integrity?.reason).toBe("trailer-missing");
         expect(readVectorIntegrityRecord(storePath)?.detectedAt).toBe(record?.detectedAt);
@@ -330,6 +328,20 @@ describe("vector index integrity", () => {
       expect(fetchSpy.mock.calls.length).toBe(embedCalls);
     });
 
+    it("can still be replaced by a forced rebuild", async () => {
+      const stats = await createIndexer().forceIndex();
+      expect(stats.failedChunks).toBe(0);
+      expect(stats.indexedChunks).toBe(keys.length);
+      expect(fetchSpy.mock.calls.length).toBeGreaterThan(embedCalls);
+      await closeAll();
+
+      expect(inspectVectorPublication(storePath).layout).toBe("generation");
+      expect(fs.existsSync(storePath)).toBe(false);
+      expect(fs.existsSync(getVectorIntegrityRecordPath(storePath))).toBe(false);
+      expect(storedKeys()).toEqual(keys);
+      expect((await createIndexer().getStatus()).indexed).toBe(true);
+    });
+
     it("sends a store whose embeddings belong to another model to a rebuild", async () => {
       const other = createIndexer({
         customProvider: { baseUrl: "http://localhost:11434/v1", model: "another-model", dimensions: DIMENSIONS },
@@ -399,7 +411,9 @@ describe("vector index integrity", () => {
       const after = inspectVectorPublication(storePath);
       expect(after.layout).toBe("generation");
       expect(after.identity).not.toBe(before.identity);
-      expect(fs.existsSync(before.vectorsPath)).toBe(true);
+      // Whatever the run saved, the pointer's publication and the one before it are on disk, and nothing else.
+      const pointer = JSON.parse(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")) as { generation: string; previousGeneration: string };
+      expect(fs.readdirSync(getVectorGenerationsPath(storePath)).sort()).toEqual([pointer.generation, pointer.previousGeneration].sort());
       const remaining = storedKeys();
       expect(remaining.length).toBeLessThan(keys.length);
       expect(remaining.every((key) => keys.includes(key))).toBe(true);
@@ -434,9 +448,13 @@ describe("vector index integrity", () => {
       await createIndexer().clearIndex();
       await closeAll();
 
-      expect(inspectVectorPublication(storePath).layout).toBe("absent");
-      expect(fs.existsSync(getVectorGenerationsPath(storePath))).toBe(false);
-      expect(fs.existsSync(getVectorPointerPath(storePath))).toBe(false);
+      // A clear publishes an empty vector index and keeps nothing of the cleared one.
+      const cleared = inspectVectorPublication(storePath);
+      expect(cleared.layout).toBe("generation");
+      expect(cleared.vectorCount).toBe(0);
+      expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toEqual([cleared.generation]);
+      expect(storedKeys()).toEqual([]);
+      expect(fs.existsSync(storePath)).toBe(false);
       expect(fs.existsSync(getVectorIntegrityRecordPath(storePath))).toBe(false);
     });
   });

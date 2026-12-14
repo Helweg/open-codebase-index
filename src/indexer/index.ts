@@ -1740,7 +1740,12 @@ export class Indexer {
 
   private refreshLoadedIndexState(): void {
     if (!this.store || !this.invertedIndex || !this.configuredProviderInfo) return;
-    this.store.load();
+    const storePath = path.join(this.indexPath, "vectors");
+    if (inspectVectorPublication(storePath).layout === "absent") {
+      this.store.load();
+    } else {
+      this.loadVectorStoreForWriter(this.store, storePath);
+    }
     this.invertedIndex.load();
     this.fileHashCache.clear();
     this.loadFileHashCache();
@@ -8143,7 +8148,7 @@ export class Indexer {
     this.assertForceRebuildAllowedOnThisCheckout();
     return this.withIndexMutationLease("force-index", async (recoveredOwners) => {
       throwIfOperationAborted(options.signal);
-      await this.ensureInitializedUnlocked(recoveredOwners);
+      await this.ensureInitializedForClear(recoveredOwners);
       throwIfOperationAborted(options.signal);
       const recovery = this.config.indexing.mode === "structural" ? null : this.beginClearRecoveryState();
       await this.clearIndexUnlocked(recovery?.compatibilityDecision, options.signal);
@@ -8161,10 +8166,29 @@ export class Indexer {
     }, options.signal);
   }
 
+  /**
+   * Initializes the writer for an operation that replaces the whole vector
+   * index. A project store's broken publication is then no obstacle: it goes on
+   * with an empty store, as the repair does. A global store keeps other
+   * projects' vectors, which a clear must read, so there the repair comes first.
+   */
+  private async ensureInitializedForClear(recoveredOwners: readonly IndexLockOwner[]): Promise<void> {
+    if (this.config.scope === "global" || this.config.indexing.mode === "structural") {
+      await this.ensureInitializedUnlocked(recoveredOwners);
+      return;
+    }
+    this.vectorRepair = { broken: null };
+    try {
+      await this.ensureInitializedUnlocked(recoveredOwners);
+    } finally {
+      this.vectorRepair = null;
+    }
+  }
+
   async clearIndex(): Promise<void> {
     this.assertForceRebuildAllowedOnThisCheckout();
     await this.withIndexMutationLease("clear", async (recoveredOwners) => {
-      await this.ensureInitializedUnlocked(recoveredOwners);
+      await this.ensureInitializedForClear(recoveredOwners);
       const recovery = this.config.indexing.mode === "structural" ? null : this.beginClearRecoveryState();
       await this.clearIndexUnlocked(recovery?.compatibilityDecision);
     });
@@ -8176,6 +8200,7 @@ export class Indexer {
     if (this.config.indexing.mode !== "structural") {
       requireLoadedCapability(store, "vector store").clear();
       requireLoadedCapability(store, "vector store").save();
+      clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
     }
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
@@ -8315,6 +8340,7 @@ export class Indexer {
     if (this.config.indexing.mode !== "structural") {
       requireLoadedCapability(store, "vector store").clear();
       requireLoadedCapability(store, "vector store").save();
+      clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
     }
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
