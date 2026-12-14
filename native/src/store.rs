@@ -22,10 +22,15 @@ const METADATA_BINDING_HEX_LEN: usize = 16;
 //   <store>.pointer.json                          the current generation
 //   <store>.generations/<id>/vectors              usearch index plus trailer
 //   <store>.generations/<id>/vectors.meta.json    keys and chunk metadata
+//   <store>.generations/.published                written after the first pointer
 // A store without a pointer is read from the layout older releases wrote,
 // `<store>` and `<store>.meta.json`, and moves to generations on its next save.
 const POINTER_SUFFIX: &str = ".pointer.json";
 const GENERATIONS_SUFFIX: &str = ".generations";
+/// Present once a pointer has been published. Without it a generation directory
+/// may be one a first save staged and never published; with it a missing
+/// pointer is a publication that lost its pointer.
+const PUBLISHED_MARKER: &str = ".published";
 const GENERATION_VECTOR_FILE: &str = "vectors";
 const GENERATION_METADATA_FILE: &str = "vectors.meta.json";
 const PUBLICATION_FORMAT: &str = "ocbi-vector-publication";
@@ -327,6 +332,27 @@ impl VectorStoreInner {
 
     fn generations_path(&self) -> PathBuf {
         append_to_file_name(&self.index_path, GENERATIONS_SUFFIX)
+    }
+
+    fn published_marker_path(&self) -> PathBuf {
+        self.generations_path().join(PUBLISHED_MARKER)
+    }
+
+    /// Records that this store has published a pointer. It runs after the
+    /// pointer is current, so the marker never exists before a pointer did.
+    fn mark_published(&self) -> io::Result<()> {
+        let marker_path = self.published_marker_path();
+        if marker_path.exists() {
+            return Ok(());
+        }
+        let marker = fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .open(&marker_path)?;
+        marker.sync_all()?;
+        drop(marker);
+        sync_dir(&self.generations_path())
     }
 
     pub fn add(&mut self, key: &str, vector: &[f32], metadata: &str) -> Result<()> {
@@ -661,6 +687,9 @@ impl VectorStoreInner {
             // The rename is already visible; a failed directory sync only weakens durability.
             let _ = sync_dir(parent);
         }
+        // Likewise the marker: without it a later loss of the pointer reads as a
+        // store that never published, and the next save writes it.
+        let _ = self.mark_published();
         Ok(())
     }
 
@@ -682,7 +711,8 @@ impl VectorStoreInner {
             for entry in entries.flatten() {
                 let name = entry.file_name();
                 let keep = name.to_str().is_some_and(|name| {
-                    name == published.generation
+                    name == PUBLISHED_MARKER
+                        || name == published.generation
                         || published.previous_generation.as_deref() == Some(name)
                 });
                 if !keep {
@@ -784,6 +814,15 @@ impl VectorStoreInner {
         for attempt in 0..LOAD_ATTEMPTS {
             let result = match &pointer {
                 Some(bytes) => self.load_generation(&pointer_path, bytes).map(Some),
+                // A pointer outranks the legacy pair for good: once one was
+                // published, the pair is at best an older publication.
+                None if self.published_marker_path().exists() => Err(integrity(
+                    "pointer",
+                    "missing",
+                    &pointer_path,
+                    "Vector publication pointer is missing from a store that has published generations"
+                        .to_string(),
+                )),
                 None => self.load_legacy(require_fingerprint),
             };
             let pointer_after = read_pointer()?;
@@ -1212,6 +1251,11 @@ impl VectorStoreInner {
         if self.metadata_path.exists() {
             fs::remove_file(&self.metadata_path)?;
         }
+        // The marker goes before the pointer, so no reader finds it without one.
+        let marker_path = self.published_marker_path();
+        if marker_path.exists() {
+            fs::remove_file(&marker_path)?;
+        }
         let pointer_path = self.pointer_path();
         if pointer_path.exists() {
             fs::remove_file(&pointer_path)?;
@@ -1333,6 +1377,7 @@ mod tests {
                 entries
                     .flatten()
                     .map(|entry| entry.file_name().to_string_lossy().into_owned())
+                    .filter(|name| name != PUBLISHED_MARKER)
                     .collect()
             })
             .unwrap_or_default();
@@ -1785,6 +1830,79 @@ mod tests {
         assert_eq!(reader.integrity_failure(), None);
         reader.load().unwrap();
         assert_eq!(reader.count(), 0);
+    }
+
+    #[test]
+    fn a_first_save_interrupted_before_its_pointer_is_no_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        let staged = store.stage_generation().unwrap();
+        assert!(staged.directory.exists());
+        drop(store);
+
+        let mut reader = store_at(dir.path());
+        assert!(reader.load_strict().is_err());
+        assert_eq!(reader.integrity_failure(), None);
+        reader.load().unwrap();
+        assert_eq!(reader.count(), 0);
+
+        // The same holds over a legacy pair: the staged generation changes nothing.
+        let mut legacy = store_at(dir.path());
+        legacy.add("old", &[0.0, 1.0, 0.0], "old").unwrap();
+        write_legacy_pair(&mut legacy);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["old".to_string()]);
+    }
+
+    #[test]
+    fn a_published_store_without_its_pointer_is_broken_not_empty() {
+        let dir = tempdir().unwrap();
+        let mut legacy = store_at(dir.path());
+        legacy.add("old", &[1.0, 0.0, 0.0], "old").unwrap();
+        write_legacy_pair(&mut legacy);
+        let mut store = store_at(dir.path());
+        store.load().unwrap();
+        store.add("new", &[0.0, 1.0, 0.0], "new").unwrap();
+        store.save().unwrap();
+        let pointer_path = dir.path().join("vectors.pointer.json");
+        let pointer = fs::read(&pointer_path).unwrap();
+
+        // The legacy pair is still there as the previous publication, and must not come back.
+        assert!(dir.path().join("vectors").is_file());
+        fs::remove_file(&pointer_path).unwrap();
+        for strict in [false, true] {
+            let mut reader = store_at(dir.path());
+            let result = if strict {
+                reader.load_strict()
+            } else {
+                reader.load()
+            };
+            assert!(result.is_err());
+            let failure = reader.integrity_failure().unwrap();
+            assert_eq!((failure.artifact, failure.reason), ("pointer", "missing"));
+            assert_eq!(failure.path, pointer_path.to_string_lossy());
+        }
+
+        // The pointer put back is the publication again.
+        fs::write(&pointer_path, &pointer).unwrap();
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.count(), 2);
+
+        // A save over the missing pointer publishes anew.
+        fs::remove_file(&pointer_path).unwrap();
+        let mut writer = store_at(dir.path());
+        writer.add("rebuilt", &[0.0, 0.0, 1.0], "rebuilt").unwrap();
+        writer.save().unwrap();
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["rebuilt".to_string()]);
+        assert_eq!(
+            generation_dirs(dir.path()),
+            vec![pointer_of(dir.path()).generation]
+        );
     }
 
     #[test]

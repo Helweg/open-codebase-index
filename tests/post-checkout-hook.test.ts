@@ -875,6 +875,31 @@ describe("post-checkout hook", () => {
       expect(replaced.calls.index).toBe(1);
     });
 
+    it("does not hold a structural index back for a vector record left from hybrid mode", async () => {
+      const { repo, commonDir, paths } = setup("structural");
+      // The store and record of the test above, in a repository now configured for a structural index.
+      writeRepositoryConfig(commonDir, { indexing: { mode: "structural" } });
+      const indexPath = resolveProjectIndexPath(repo, "project", "codex");
+      const storePath = path.join(indexPath, "vectors");
+      fs.mkdirSync(indexPath, { recursive: true });
+      fs.writeFileSync(storePath, "interrupted save");
+      fs.writeFileSync(`${storePath}.meta.json`, "{}");
+      recordVectorIntegrityFailure(storePath, inspectVectorPublication(storePath), {
+        artifact: "vectors",
+        reason: "trailer-missing",
+        path: storePath,
+        detail: "no trailer",
+      });
+      resetKnownVectorIntegrityFailuresForTests();
+      const env = { OCBI_STALE_CHECK: "0", OCBI_COMPAT_CHECK: "0", OCBI_INTEGRITY_CHECK: "0" };
+
+      // A structural refresh neither reads nor writes the vector index.
+      const structural = runWorker(repo, commonDir, { env });
+      expect(await structural.passes).toBe(1);
+      expect(structural.calls.index).toBe(1);
+      expect(fs.readFileSync(paths.log, "utf-8")).not.toContain("== skipped ");
+    });
+
     it("keeps a busy store's pass and does not record it as broken", async () => {
       const { repo, commonDir, paths } = setup("busy");
       const { passes, notifications } = runWorker(repo, commonDir, { runPass: () => ({ exitCode: 1, busy: true }) });

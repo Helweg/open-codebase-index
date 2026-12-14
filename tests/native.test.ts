@@ -1790,7 +1790,7 @@ const values = [1, 2].map(item => item * 2);
         vector_fingerprint?: string;
       };
       expect(persisted.vector_fingerprint).toBeTypeOf("string");
-      expect(publication.identity.startsWith(`generation:${publication.generation}:${persisted.vector_fingerprint}:`)).toBe(true);
+      expect(publication.identity.startsWith(`generation:${publication.generation}:`)).toBe(true);
       expect(store.hasFingerprint()).toBe(true);
 
       const strictStore = new VectorStore(path.join(tempDir, "vectors"), 3);
@@ -1979,7 +1979,7 @@ const values = [1, 2].map(item => item * 2);
       fs.mkdirSync(path.join(published.pointerPath, "occupied"), { recursive: true });
       expect(() => store.save()).toThrow();
       expect(store.hasFingerprint()).toBe(false);
-      expect(fs.readdirSync(generationsPath)).toEqual([published.generation]);
+      expect(fs.readdirSync(generationsPath).filter((name) => !name.startsWith("."))).toEqual([published.generation]);
 
       fs.rmSync(published.pointerPath, { recursive: true });
       fs.writeFileSync(published.pointerPath, pointer);

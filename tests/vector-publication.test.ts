@@ -91,10 +91,59 @@ describe("vector publication", () => {
       expect(publication.layout).toBe("generation");
       expect(publication.generation).toBe("g-1");
       // Neither file of the generation exists here.
-      expect(publication.identity).toBe("generation:g-1:00ff:-:-");
+      expect(publication.identity).toMatch(/^generation:g-1:[0-9a-f]{32}:-:-$/);
       expect(publication.vectorCount).toBe(7);
       expect(publication.vectorsPath).toBe(path.join(getVectorGenerationsPath(storePath), "g-1", "vectors"));
       expect(publication.metadataPath).toBe(path.join(getVectorGenerationsPath(storePath), "g-1", "vectors.meta.json"));
+    });
+
+    it("gives a pointer whose content changed another identity, whatever it still names", () => {
+      const pointer = { generation: "g-1", vectorFingerprint: "00ff", metadataBinding: "aa", vectorCount: 7 };
+      fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify(pointer));
+      const original = inspectVectorPublication(storePath).identity;
+      fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify({ ...pointer, metadataBinding: "bb" }));
+      const edited = inspectVectorPublication(storePath);
+      expect(edited.generation).toBe("g-1");
+      expect(edited.identity).not.toBe(original);
+      fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify(pointer));
+      expect(inspectVectorPublication(storePath).identity).toBe(original);
+    });
+
+    it("gives a generation file replaced under the same name, size and time another identity", () => {
+      const directory = path.join(getVectorGenerationsPath(storePath), "g-1");
+      fs.mkdirSync(directory, { recursive: true });
+      const vectorsPath = path.join(directory, "vectors");
+      fs.writeFileSync(vectorsPath, "one publication");
+      fs.writeFileSync(path.join(directory, "vectors.meta.json"), "{}");
+      fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify({ generation: "g-1" }));
+      const { mtime, atime } = fs.statSync(vectorsPath);
+      const original = inspectVectorPublication(storePath).identity;
+
+      fs.writeFileSync(`${vectorsPath}.new`, "two publication");
+      fs.renameSync(`${vectorsPath}.new`, vectorsPath);
+      fs.utimesSync(vectorsPath, atime, mtime);
+      expect(fs.statSync(vectorsPath).size).toBe("one publication".length);
+      expect(inspectVectorPublication(storePath).identity).not.toBe(original);
+    });
+
+    it("keeps a store that published a pointer and lost it in the generation layout", () => {
+      const generations = getVectorGenerationsPath(storePath);
+      fs.mkdirSync(path.join(generations, "g-1"), { recursive: true });
+      // A generation no pointer ever named: a first save that stopped before publishing.
+      expect(inspectVectorPublication(storePath).layout).toBe("absent");
+      fs.writeFileSync(storePath, "vectors");
+      fs.writeFileSync(`${storePath}.meta.json`, "{}");
+      expect(inspectVectorPublication(storePath).layout).toBe("legacy");
+
+      fs.writeFileSync(path.join(generations, ".published"), "");
+      const lost = inspectVectorPublication(storePath);
+      expect(lost.layout).toBe("generation");
+      expect(lost.generation).toBeUndefined();
+      expect(lost.identity.startsWith("pointer-missing:")).toBe(true);
+      expect(lost.vectorsPath).toBe(getVectorPointerPath(storePath));
+
+      fs.writeFileSync(getVectorPointerPath(storePath), JSON.stringify({ generation: "g-1" }));
+      expect(inspectVectorPublication(storePath).identity.startsWith("generation:g-1:")).toBe(true);
     });
 
     it("names a pointer that does not parse, or names a generation outside its directory, by the pointer file", () => {
@@ -110,6 +159,7 @@ describe("vector publication", () => {
 
     it("lists every path a store can occupy", () => {
       expect(getVectorStoreArtifactPaths(storePath)).toEqual([
+        path.join(`${storePath}.generations`, ".published"),
         storePath,
         `${storePath}.meta.json`,
         `${storePath}.pointer.json`,
@@ -211,7 +261,7 @@ describe("vector publication", () => {
       store.save();
       expect(fs.existsSync(first.vectorsPath)).toBe(false);
       expect(fs.existsSync(second.vectorsPath)).toBe(true);
-      expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toHaveLength(2);
+      expect(fs.readdirSync(getVectorGenerationsPath(storePath)).filter((name) => !name.startsWith("."))).toHaveLength(2);
     });
 
     it("reports a truncated generation as a typed failure naming the file", () => {

@@ -258,18 +258,25 @@ describe("vector index integrity", () => {
       expect(record).toMatchObject({ artifact: "vectors", reason: "trailer-missing", path: storePath });
       await closeAll();
 
-      // A later process has only the record. A file it could not even open still gets the answer.
+      // A later process has only the record, and answers from it without loading the index.
       resetKnownVectorIntegrityFailuresForTests();
-      const identity = inspectVectorPublication(storePath).identity;
-      fs.chmodSync(storePath, 0o000);
+      const loads = [vi.spyOn(VectorStore.prototype, "load"), vi.spyOn(VectorStore.prototype, "loadStrict")];
       try {
-        expect(inspectVectorPublication(storePath).identity).toBe(identity);
         const status = await createIndexer().getStatus();
         expect(status.readIssues?.[0]?.integrity?.reason).toBe("trailer-missing");
+        expect(loads.map((load) => load.mock.calls.length)).toEqual([0, 0]);
         expect(readVectorIntegrityRecord(storePath)?.detectedAt).toBe(record?.detectedAt);
       } finally {
-        fs.chmodSync(storePath, 0o644);
+        loads.forEach((load) => load.mockRestore());
       }
+
+      // The same bytes written again are another publication to judge: the record no longer answers.
+      fs.writeFileSync(storePath, fs.readFileSync(storePath));
+      expect(readVectorIntegrityRecord(storePath)?.identity).not.toBe(inspectVectorPublication(storePath).identity);
+      resetKnownVectorIntegrityFailuresForTests();
+      const rejudged = await createIndexer().getStatus();
+      expect(rejudged.readIssues?.[0]?.integrity?.reason).toBe("trailer-missing");
+      expect(readVectorIntegrityRecord(storePath)?.identity).toBe(inspectVectorPublication(storePath).identity);
     });
 
     it("stops an ordinary index run without touching the store", async () => {
@@ -478,6 +485,144 @@ describe("vector index integrity", () => {
     expect((await createIndexer().getStatus()).indexed).toBe(true);
   });
 
+  it("reports a published store that lost its pointer as broken, not as empty", async () => {
+    const { keys, embedCalls } = await indexProject();
+    const pointerPath = getVectorPointerPath(storePath);
+    const generation = inspectVectorPublication(storePath).generation;
+    fs.rmSync(pointerPath);
+
+    const status = await createIndexer().getStatus();
+    expect(status.indexed).toBe(false);
+    expect(status.readIssues?.[0]?.integrity).toMatchObject({ artifact: "pointer", reason: "missing", artifactPath: pointerPath });
+    expect(status.warning).toContain(`publication pointer ${pointerPath} (missing)`);
+    expect(status.warning).toContain("ocbi repair");
+    await closeAll();
+    await expect(createIndexer().index()).rejects.toBeInstanceOf(IndexIntegrityError);
+    await closeAll();
+    // Nothing was published over the generation the pointer named.
+    expect(fs.existsSync(pointerPath)).toBe(false);
+    expect(fs.existsSync(path.join(getVectorGenerationsPath(storePath), generation ?? "", "vectors"))).toBe(true);
+
+    const result = await createIndexer().repairVectorStore();
+    expect(result.outcome).toBe("repaired");
+    expect(result.broken).toMatchObject({ artifact: "pointer", reason: "missing" });
+    expect(result.restoredChunks).toBe(keys.length);
+    expect(fetchSpy.mock.calls.length).toBe(embedCalls);
+    await closeAll();
+    expect(storedKeys()).toEqual(keys);
+    const repaired = await createIndexer().getStatus();
+    expect(repaired.indexed).toBe(true);
+    expect(repaired.readIssues ?? []).toEqual([]);
+  });
+
+  it("notices an edited pointer in a reader that already loaded the index, and a restored one everywhere", async () => {
+    await indexProject();
+    const pointerPath = getVectorPointerPath(storePath);
+    const original = fs.readFileSync(pointerPath, "utf-8");
+    const warm = createIndexer();
+    expect((await warm.getStatus()).indexed).toBe(true);
+
+    // Only what binds the metadata to the vectors changes: same generation, same fingerprints.
+    const edited = { ...(JSON.parse(original) as Record<string, unknown>), metadataBinding: "0000000000000000" };
+    fs.writeFileSync(pointerPath, JSON.stringify(edited));
+    const afterEdit = await warm.getStatus();
+    expect(afterEdit.indexed).toBe(false);
+    expect(afterEdit.readIssues?.[0]?.integrity).toMatchObject({ artifact: "vectors", reason: "trailer-mismatch" });
+    resetKnownVectorIntegrityFailuresForTests();
+    const fresh = await createIndexer().getStatus();
+    expect(fresh.readIssues?.[0]?.integrity?.reason).toBe("trailer-mismatch");
+    expect(readVectorIntegrityRecord(storePath)?.identity).toBe(inspectVectorPublication(storePath).identity);
+
+    // The pointer put back is the sound publication again, whatever the record says.
+    fs.writeFileSync(pointerPath, original);
+    expect(readVectorIntegrityRecord(storePath)?.identity).not.toBe(inspectVectorPublication(storePath).identity);
+    resetKnownVectorIntegrityFailuresForTests();
+    const restored = await createIndexer().getStatus();
+    expect(restored.indexed).toBe(true);
+    expect(restored.readIssues ?? []).toEqual([]);
+    const warmAgain = await warm.getStatus();
+    expect(warmAgain.indexed).toBe(true);
+    expect(warmAgain.readIssues ?? []).toEqual([]);
+  });
+
+  describe("a repair that cannot read the database", () => {
+    function vectorFiles(): Record<string, string> {
+      const files: Record<string, string> = {};
+      const visit = (target: string): void => {
+        if (!fs.existsSync(target)) return;
+        if (fs.statSync(target).isDirectory()) {
+          fs.readdirSync(target).forEach((name) => visit(path.join(target, name)));
+        } else {
+          files[path.relative(indexPath, target)] = fs.readFileSync(target).toString("base64");
+        }
+      };
+      [storePath, `${storePath}.meta.json`, getVectorPointerPath(storePath), getVectorGenerationsPath(storePath), path.join(indexPath, "inverted-index.json")]
+        .forEach(visit);
+      return files;
+    }
+
+    function corruptDatabase(): Buffer {
+      const databasePath = path.join(indexPath, "codebase.db");
+      for (const suffix of ["-wal", "-shm"]) fs.rmSync(`${databasePath}${suffix}`, { force: true });
+      const garbage = Buffer.alloc(fs.statSync(databasePath).size, "not a database ");
+      fs.writeFileSync(databasePath, garbage);
+      return garbage;
+    }
+
+    it("leaves a vector index that loads exactly as it is", async () => {
+      const { keys } = await indexProject();
+      const garbage = corruptDatabase();
+      const before = vectorFiles();
+      expect(Object.keys(before).length).toBeGreaterThanOrEqual(4);
+
+      const result = await createIndexer().repairVectorStore();
+      expect(result.outcome).toBe("unsupported");
+      expect(result.broken).toBeUndefined();
+      expect(result.message).toContain(path.join(indexPath, "codebase.db"));
+      expect(result.message).toContain("Nothing was changed");
+      await closeAll();
+
+      expect(vectorFiles()).toEqual(before);
+      expect(fs.readFileSync(path.join(indexPath, "codebase.db")).equals(garbage)).toBe(true);
+      expect(storedKeys()).toEqual(keys);
+    });
+
+    it("leaves a broken vector index for the rebuild it names", async () => {
+      await indexProject();
+      const publication = inspectVectorPublication(storePath);
+      const content = fs.readFileSync(publication.vectorsPath);
+      content[Math.floor(content.length / 2)] ^= 0xff;
+      fs.writeFileSync(publication.vectorsPath, content);
+      const garbage = corruptDatabase();
+      const before = vectorFiles();
+
+      const result = await createIndexer().repairVectorStore();
+      expect(result.outcome).toBe("unsupported");
+      expect(result.broken).toMatchObject({ artifact: "vectors", reason: "fingerprint-mismatch" });
+      expect(result.message).toContain("Nothing was changed");
+      await closeAll();
+
+      expect(vectorFiles()).toEqual(before);
+      expect(fs.readFileSync(path.join(indexPath, "codebase.db")).equals(garbage)).toBe(true);
+    });
+
+    it("says so when a broken vector index has no database to rebuild from", async () => {
+      await indexProject();
+      fs.rmSync(getVectorPointerPath(storePath));
+      const databasePath = path.join(indexPath, "codebase.db");
+      for (const suffix of ["", "-wal", "-shm"]) fs.rmSync(`${databasePath}${suffix}`, { force: true });
+      const before = vectorFiles();
+
+      const result = await createIndexer().repairVectorStore();
+      expect(result.outcome).toBe("unsupported");
+      expect(result.message).toContain("no index database");
+      expect(result.message).toContain("index --force");
+      await closeAll();
+      expect(vectorFiles()).toEqual(before);
+      expect(fs.existsSync(databasePath)).toBe(false);
+    });
+  });
+
   it("does not call a pointer written by a later release broken, and does not repair over it", async () => {
     await indexProject();
     const pointerPath = getVectorPointerPath(storePath);
@@ -521,7 +666,7 @@ describe("vector index integrity", () => {
       expect(after.identity).not.toBe(before.identity);
       // Whatever the run saved, the pointer's publication and the one before it are on disk, and nothing else.
       const pointer = JSON.parse(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")) as { generation: string; previousGeneration: string };
-      expect(fs.readdirSync(getVectorGenerationsPath(storePath)).sort()).toEqual([pointer.generation, pointer.previousGeneration].sort());
+      expect(fs.readdirSync(getVectorGenerationsPath(storePath)).filter((name) => !name.startsWith(".")).sort()).toEqual([pointer.generation, pointer.previousGeneration].sort());
       const remaining = storedKeys();
       expect(remaining.length).toBeLessThan(keys.length);
       expect(remaining.every((key) => keys.includes(key))).toBe(true);
@@ -547,23 +692,54 @@ describe("vector index integrity", () => {
       expect(readVectorIntegrityRecord(storePath)).toBeNull();
     });
 
-    it("removes every vector artifact when the index is cleared", async () => {
+    it("publishes an empty vector index when the index is cleared, with the cleared one as the previous publication", async () => {
       await indexProject();
       await createIndexer().index();
       await closeAll();
+      const before = inspectVectorPublication(storePath);
       fs.writeFileSync(getVectorIntegrityRecordPath(storePath), "{}");
 
       await createIndexer().clearIndex();
       await closeAll();
 
-      // A clear publishes an empty vector index and keeps nothing of the cleared one.
       const cleared = inspectVectorPublication(storePath);
       expect(cleared.layout).toBe("generation");
       expect(cleared.vectorCount).toBe(0);
-      expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toEqual([cleared.generation]);
+      const pointer = JSON.parse(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")) as { previousGeneration?: string };
+      expect(pointer.previousGeneration).toBe(before.generation);
+      expect(fs.readdirSync(getVectorGenerationsPath(storePath)).filter((name) => !name.startsWith(".")).sort())
+        .toEqual([cleared.generation, before.generation].sort());
       expect(storedKeys()).toEqual([]);
       expect(fs.existsSync(storePath)).toBe(false);
       expect(fs.existsSync(getVectorIntegrityRecordPath(storePath))).toBe(false);
+    });
+
+    it.each(["clearIndex", "forceIndex"] as const)("keeps the published vector index when %s cannot publish its replacement", async (operation) => {
+      const { keys } = await indexProject();
+      const before = inspectVectorPublication(storePath);
+      const pointer = fs.readFileSync(getVectorPointerPath(storePath), "utf-8");
+      const reader = createIndexer();
+      expect((await reader.getStatus()).indexed).toBe(true);
+
+      // No new generation can be staged.
+      const generations = getVectorGenerationsPath(storePath);
+      fs.chmodSync(generations, 0o555);
+      try {
+        await expect(createIndexer()[operation]()).rejects.toThrow();
+      } finally {
+        fs.chmodSync(generations, 0o755);
+      }
+
+      expect(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")).toBe(pointer);
+      expect(inspectVectorPublication(storePath).generation).toBe(before.generation);
+      expect(storedKeys()).toEqual(keys);
+      // The catalog the vectors belong to is still there, and so is a reader's view of both.
+      const database = openDatabase();
+      expect(database.getAllBranches().flatMap((branch) => database.getBranchChunkIds(branch)).sort()).toEqual(keys);
+      const status = await reader.getStatus();
+      expect(status.indexed).toBe(true);
+      expect(status.readIssues ?? []).toEqual([]);
+      expect((await createIndexer().getStatus()).indexed).toBe(true);
     });
   });
 });

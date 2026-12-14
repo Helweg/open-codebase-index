@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import * as fs from "node:fs";
 import * as path from "node:path";
 
@@ -10,6 +11,7 @@ import * as path from "node:path";
  *   <store>.pointer.json                          names the current generation
  *   <store>.generations/<id>/vectors              usearch index plus trailer
  *   <store>.generations/<id>/vectors.meta.json    keys and chunk metadata
+ *   <store>.generations/.published                written once a pointer has been published
  *   <store>.integrity.json                        the broken publication, if one was found
  *
  * A store without a pointer is in the layout releases before generations
@@ -21,6 +23,7 @@ export const VECTOR_GENERATIONS_SUFFIX = ".generations";
 export const VECTOR_INTEGRITY_RECORD_SUFFIX = ".integrity.json";
 const GENERATION_VECTOR_FILE = "vectors";
 const GENERATION_METADATA_FILE = "vectors.meta.json";
+const PUBLISHED_MARKER_FILE = ".published";
 const INTEGRITY_RECORD_VERSION = 1;
 
 export type VectorPublicationLayout = "generation" | "legacy" | "absent";
@@ -64,13 +67,21 @@ function getErrorCode(error: unknown): string | undefined {
     : undefined;
 }
 
+/**
+ * Names the file at a path so that any replacement shows: another file under
+ * the same name, or the same file rewritten, even to the same size and time.
+ */
 function statIdentity(filePath: string): string {
   try {
-    const stats = fs.statSync(filePath);
-    return `${stats.size}:${Math.trunc(stats.mtimeMs)}`;
+    const stats = fs.statSync(filePath, { bigint: true });
+    return `${stats.dev}.${stats.ino}.${stats.size}.${stats.mtimeNs}.${stats.ctimeNs}`;
   } catch (error: unknown) {
     return getErrorCode(error) === "ENOENT" ? "-" : "?";
   }
+}
+
+function contentIdentity(content: string): string {
+  return createHash("sha256").update(content).digest("hex").slice(0, 32);
 }
 
 export function getVectorPointerPath(storePath: string): string {
@@ -85,9 +96,14 @@ export function getVectorIntegrityRecordPath(storePath: string): string {
   return `${storePath}${VECTOR_INTEGRITY_RECORD_SUFFIX}`;
 }
 
-/** Every path a vector store's publication can occupy, for code that removes a whole index. */
+/**
+ * Every path a vector store's publication can occupy, for code that removes a
+ * whole index, in the order to remove them: the marker before the pointer, so
+ * no reader finds a published store without one.
+ */
 export function getVectorStoreArtifactPaths(storePath: string): string[] {
   return [
+    path.join(getVectorGenerationsPath(storePath), PUBLISHED_MARKER_FILE),
     storePath,
     `${storePath}.meta.json`,
     getVectorPointerPath(storePath),
@@ -96,7 +112,11 @@ export function getVectorStoreArtifactPaths(storePath: string): string[] {
   ];
 }
 
-/** Reads which publication is current. It opens the pointer or stats the legacy pair, nothing more. */
+/**
+ * Reads which publication is current. It opens the pointer or stats the legacy pair, nothing more.
+ * A store that has published a pointer and lost it is still in the generation layout: its legacy
+ * pair, if one is left, is an older publication.
+ */
 export function inspectVectorPublication(storePath: string): VectorPublication {
   const pointerPath = getVectorPointerPath(storePath);
   let pointer: string | null;
@@ -117,7 +137,6 @@ export function inspectVectorPublication(storePath: string): VectorPublication {
 
   if (pointer !== null) {
     let generation: string | undefined;
-    let fingerprint: string | undefined;
     let vectorCount: number | undefined;
     try {
       const parsed: unknown = JSON.parse(pointer);
@@ -126,7 +145,6 @@ export function inspectVectorPublication(storePath: string): VectorPublication {
         if (typeof manifest.generation === "string" && /^[A-Za-z0-9_-]{1,128}$/.test(manifest.generation)) {
           generation = manifest.generation;
         }
-        if (typeof manifest.vectorFingerprint === "string") fingerprint = manifest.vectorFingerprint;
         if (typeof manifest.vectorCount === "number") vectorCount = manifest.vectorCount;
       }
     } catch {
@@ -135,7 +153,7 @@ export function inspectVectorPublication(storePath: string): VectorPublication {
     if (generation === undefined) {
       return {
         layout: "generation",
-        identity: `pointer-unparseable:${statIdentity(pointerPath)}`,
+        identity: `pointer-unparseable:${contentIdentity(pointer)}:${statIdentity(pointerPath)}`,
         pointerPath,
         vectorsPath: pointerPath,
         metadataPath: pointerPath,
@@ -146,14 +164,26 @@ export function inspectVectorPublication(storePath: string): VectorPublication {
     const metadataPath = path.join(directory, GENERATION_METADATA_FILE);
     return {
       layout: "generation",
-      // A generation's files are never rewritten by a save, but one restored by hand
-      // is a publication to judge again, so their sizes and times are part of the name.
-      identity: `generation:${generation}:${fingerprint ?? "-"}:${statIdentity(vectorsPath)}:${statIdentity(metadataPath)}`,
+      // Everything the pointer says is part of the name, so an edited pointer is another
+      // publication. A generation's files are never rewritten by a save, but one restored
+      // by hand is a publication to judge again, so the files are part of the name too.
+      identity: `generation:${generation}:${contentIdentity(pointer)}:${statIdentity(vectorsPath)}:${statIdentity(metadataPath)}`,
       generation,
       pointerPath,
       vectorsPath,
       metadataPath,
       vectorCount,
+    };
+  }
+
+  const markerPath = path.join(getVectorGenerationsPath(storePath), PUBLISHED_MARKER_FILE);
+  if (fs.existsSync(markerPath)) {
+    return {
+      layout: "generation",
+      identity: `pointer-missing:${statIdentity(markerPath)}`,
+      pointerPath,
+      vectorsPath: pointerPath,
+      metadataPath: pointerPath,
     };
   }
 

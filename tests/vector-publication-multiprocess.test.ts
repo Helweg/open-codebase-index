@@ -125,7 +125,7 @@ describe("vector publication across processes", () => {
     // The readers overlapped the writer: together they saw more than one publication.
     expect(Math.max(...results.map((result) => result.distinct ?? 0))).toBeGreaterThan(1);
     expect(loadStrictCount()).toBe(41 * BATCH_SIZE);
-    expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toHaveLength(2);
+    expect(fs.readdirSync(getVectorGenerationsPath(storePath)).filter((name) => !name.startsWith("."))).toHaveLength(2);
   }, 120_000);
 
   it("leaves a loadable publication when the writer is killed during a save", async () => {
@@ -158,7 +158,7 @@ describe("vector publication across processes", () => {
     await finisher.exited;
     expect(done.count).toBe(published + 2 * BATCH_SIZE);
     expect(loadStrictCount()).toBe(published + 2 * BATCH_SIZE);
-    expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toHaveLength(2);
+    expect(fs.readdirSync(getVectorGenerationsPath(storePath)).filter((name) => !name.startsWith("."))).toHaveLength(2);
     const pointerName = path.basename(getVectorPointerPath(storePath));
     expect(fs.readdirSync(tempDir).filter((name) => name.startsWith(pointerName) && name !== pointerName)).toEqual([]);
   }, 120_000);

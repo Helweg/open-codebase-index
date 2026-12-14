@@ -649,10 +649,16 @@ function defaultStoreChecks(): Pick<DailyCheckDeps, "checkCompatibility" | "chec
   };
 }
 
-/** Reads the record a failed load left next to the checkout's store; no native code, no hashing. */
+/**
+ * Reads the record a failed load left next to the store this checkout's refresh writes; no native
+ * code, no hashing. A structural index has no vector index, so a record left from before the mode
+ * changed does not concern it.
+ */
 function defaultReadKnownBroken(options: RefreshWorkerOptions): BrokenVectorIndex | null {
   try {
-    const storePath = resolveProjectIndexPath(options.checkoutRoot, "project", options.host);
+    const config = parseConfig(loadMergedConfig(options.checkoutRoot, options.host));
+    if (config.indexing.mode === "structural") return null;
+    const storePath = resolveProjectIndexPath(options.checkoutRoot, config.scope, options.host);
     const record = getKnownVectorIntegrityFailure(path.join(storePath, "vectors"));
     return record
       ? { storePath, artifact: record.artifact, artifactPath: record.path, reason: record.reason, identity: record.identity }

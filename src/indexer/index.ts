@@ -457,6 +457,9 @@ function isSqliteCorruptionError(error: unknown): boolean {
     || message.includes("sqlite_corrupt");
 }
 
+/** The repair stopped rather than change something that is not its to change. */
+class VectorRepairBlockedError extends Error {}
+
 export interface IndexStats {
   mode?: "hybrid" | "structural";
   totalFiles: number;
@@ -1459,7 +1462,13 @@ export class Indexer {
   private writerArtifactFingerprint: ReaderArtifactFingerprint | null = null;
   private readerArtifactRetryAfter = new Map<IndexReadIssue["component"], number>();
   /** Set while repairVectorStore holds the lease: a broken publication is then rebuilt, not refused. */
-  private vectorRepair: { broken: IndexIntegrityIssue | null } | null = null;
+  /**
+   * Set while a writer initializes for an operation that replaces the vector
+   * index: a broken publication is then noted here instead of stopping it.
+   * `keepArtifacts` is the repair's: nothing else in the store may be reset or
+   * removed on the way.
+   */
+  private vectorRepair: { broken: IndexIntegrityIssue | null; keepArtifacts?: boolean } | null = null;
   private readonly fileBatchLimits?: FileBatchLimits;
   private readonly checkpointIntervalChunks?: number;
   private localModuleResolutionConfigHash: string | null = null;
@@ -4646,7 +4655,8 @@ export class Indexer {
         this.invertedIndex.load();
       } catch (error) {
         if (isUnsupportedKeywordIndexVersion(error)) throw error;
-        if (existsSync(invertedIndexPath)) {
+        // The repair writes the vector index only: a keyword index that does not load stays for the next index run.
+        if (existsSync(invertedIndexPath) && !this.vectorRepair?.keepArtifacts) {
           const secondaryRoute = this.getRoutedSecondaryCheckout();
           if (secondaryRoute) {
             throw new Error(
@@ -4662,6 +4672,13 @@ export class Indexer {
       try {
         this.database = new Database(dbPath);
       } catch (error) {
+        if (this.vectorRepair?.keepArtifacts && isSqliteCorruptionError(error)) {
+          throw new VectorRepairBlockedError(
+            `The index database ${dbPath} is corrupt (${getErrorMessage(error)}), so the repair stopped before the store was reset. ` +
+            this.getDatabaseReadIssueMessage(),
+            { cause: error },
+          );
+        }
         if (!(await this.tryResetCorruptedIndex("initializing index database", error))) {
           throw error;
         }
@@ -5032,11 +5049,14 @@ export class Indexer {
       path.join(this.indexPath, "codebase.db"),
       path.join(this.indexPath, "codebase.db-shm"),
       path.join(this.indexPath, "codebase.db-wal"),
-      ...getVectorStoreArtifactPaths(path.join(this.indexPath, "vectors")),
       path.join(this.indexPath, "vectors.usearch"),
       path.join(this.indexPath, "inverted-index.json"),
     ];
 
+    // The vector publication goes in its own order, so a reader never finds half of it.
+    for (const targetPath of getVectorStoreArtifactPaths(path.join(this.indexPath, "vectors"))) {
+      await fsPromises.rm(targetPath, { recursive: true, force: true });
+    }
     await Promise.all(resetPaths.map((targetPath) => fsPromises.rm(targetPath, { recursive: true, force: true })));
     await this.removeProjectRuntimeStateArtifacts();
     await fsPromises.mkdir(this.indexPath, { recursive: true });
@@ -8194,14 +8214,31 @@ export class Indexer {
     });
   }
 
+  /**
+   * Replaces the vector index with an empty one. The empty index is published
+   * like any other, so the previous publication stays current, and on disk,
+   * if the save fails.
+   */
+  private publishEmptyVectorStore(store: VectorStore): void {
+    store.reset();
+    try {
+      store.save();
+    } catch (error) {
+      // The clear did not happen: memory follows what is still published.
+      try {
+        store.load();
+      } catch (loadError) {
+        this.logger.warn("Could not reload the vector index after a failed clear", { error: getErrorMessage(loadError) });
+      }
+      throw error;
+    }
+    clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
+  }
+
   private clearGlobalIndexDataUnlocked(projectRoot = this.projectRoot): void {
     const { store, invertedIndex, database } = this.requireLoadedIndexState();
     const clearedBranchKeys = database.getAllBranches();
-    if (this.config.indexing.mode !== "structural") {
-      requireLoadedCapability(store, "vector store").clear();
-      requireLoadedCapability(store, "vector store").save();
-      clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
-    }
+    if (this.config.indexing.mode !== "structural") this.publishEmptyVectorStore(requireLoadedCapability(store, "vector store"));
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") this.saveInvertedIndex(invertedIndex);
 
@@ -8337,11 +8374,7 @@ export class Indexer {
     }
 
     const clearedBranchKeys = database.getAllBranches();
-    if (this.config.indexing.mode !== "structural") {
-      requireLoadedCapability(store, "vector store").clear();
-      requireLoadedCapability(store, "vector store").save();
-      clearVectorIntegrityFailure(path.join(this.indexPath, "vectors"));
-    }
+    if (this.config.indexing.mode !== "structural") this.publishEmptyVectorStore(requireLoadedCapability(store, "vector store"));
     invertedIndex.clear();
     if (this.config.indexing.mode !== "structural") {
       this.saveInvertedIndex(invertedIndex);
@@ -8380,9 +8413,10 @@ export class Indexer {
   /**
    * Rebuilds a broken vector index from the embeddings the database stores for
    * every chunk the branch catalogs name. Nothing is embedded again and the
-   * database is only read. A store whose vector index loads is left alone. When
-   * a chunk has no stored embedding the rebuild publishes nothing, unless
-   * `allowPartial` accepts a vector index without those chunks.
+   * database is only read. A store whose vector index loads is left alone, and
+   * so is one whose database cannot be read: that is `unsupported`, with the
+   * recovery to use. When a chunk has no stored embedding the rebuild publishes
+   * nothing, unless `allowPartial` accepts a vector index without those chunks.
    */
   async repairVectorStore(
     options: IndexOperationOptions & { allowPartial?: boolean } = {},
@@ -8398,33 +8432,102 @@ export class Indexer {
         message: "A structural index has no vector index to repair.",
       };
     }
-    return this.withIndexMutationLease("recovery", async (recoveredOwners) => {
-      throwIfOperationAborted(options.signal);
-      if (this.initializationPromise) await this.initializationPromise;
-      const repair: { broken: IndexIntegrityIssue | null } = { broken: null };
-      this.vectorRepair = repair;
+    const result: VectorRepairResult = {
+      outcome: "healthy",
+      storePath: this.indexPath,
+      catalogChunks: 0,
+      restoredChunks: 0,
+      missingChunks: 0,
+    };
+    try {
+      return await this.withIndexMutationLease("recovery", async (recoveredOwners) => {
+        throwIfOperationAborted(options.signal);
+        if (this.initializationPromise) await this.initializationPromise;
+        result.storePath = this.indexPath;
+        // A writer resets a project store whose database is corrupt. The repair reads the store
+        // itself first: a vector index that loads is left as it is without a writer ever
+        // initializing, and an unreadable database stops the repair before anything changes.
+        await this.probeStoreForVectorRepair(result);
+        // An interrupted writer's leftovers are a writer's to recover, whatever the vectors say.
+        if (!result.broken && recoveredOwners.length === 0) return result;
+
+        const repair: NonNullable<Indexer["vectorRepair"]> = { broken: null, keepArtifacts: true };
+        this.vectorRepair = repair;
+        try {
+          this.resetLoadedIndexState(this.initializationMode === "reader");
+          await this.initializeOnce("writer", recoveredOwners, { skipAutoGc: true });
+        } finally {
+          this.vectorRepair = null;
+        }
+        if (!repair.broken) {
+          delete result.broken;
+          return result;
+        }
+        result.broken = repair.broken;
+        try {
+          return await this.rebuildBrokenVectorStore(result, options);
+        } finally {
+          // Without a new publication the loaded store is an empty stand-in for the broken one.
+          if (result.outcome !== "repaired") this.resetLoadedIndexState();
+        }
+      }, options.signal);
+    } catch (error) {
+      if (!(error instanceof VectorRepairBlockedError)) throw error;
+      return { ...result, outcome: "unsupported", message: error.message };
+    }
+  }
+
+  /**
+   * Reads the vector publication and opens the database read-only, changing
+   * nothing but the integrity record. Notes a broken publication in `result`,
+   * and throws when the database gives the repair nothing to work with.
+   */
+  private async probeStoreForVectorRepair(result: VectorRepairResult): Promise<void> {
+    const providerInfo = await resolveConfiguredEmbeddingProvider(this.config);
+    if (!providerInfo) {
+      throw new Error(
+        "No embedding provider available. Configure OpenAI, Google, Ollama, or a custom OpenAI-compatible endpoint."
+      );
+    }
+    const storePath = path.join(this.indexPath, "vectors");
+    const dbPath = path.join(this.indexPath, "codebase.db");
+    const publication = inspectVectorPublication(storePath);
+    let broken: IndexIntegrityIssue | null = null;
+    if (publication.layout !== "absent") {
       try {
-        this.resetLoadedIndexState(this.initializationMode === "reader");
-        await this.initializeOnce("writer", recoveredOwners, { skipAutoGc: true });
-      } finally {
-        this.vectorRepair = null;
+        new VectorStore(storePath, providerInfo.modelInfo.dimensions).load();
+        clearVectorIntegrityFailure(storePath);
+      } catch (error) {
+        if (!(error instanceof VectorIntegrityError)) throw error;
+        broken = this.rememberVectorIntegrityFailure(storePath, publication, error);
+        if (!broken) throw error;
+        result.broken = broken;
       }
-      const result: VectorRepairResult = {
-        outcome: "healthy",
-        storePath: this.indexPath,
-        catalogChunks: 0,
-        restoredChunks: 0,
-        missingChunks: 0,
-      };
-      if (!repair.broken) return result;
-      result.broken = repair.broken;
-      try {
-        return await this.rebuildBrokenVectorStore(result, options);
-      } finally {
-        // Without a new publication the loaded store is an empty stand-in for the broken one.
-        if (result.outcome !== "repaired") this.resetLoadedIndexState();
-      }
-    }, options.signal);
+    }
+
+    const rebuildCommand = ["ocbi", "index", "--force", "--host", this.host, "--project", this.projectRoot]
+      .map(quoteShellWord).join(" ");
+    if (!existsSync(dbPath)) {
+      if (!broken) return;
+      throw new VectorRepairBlockedError(
+        `The store has no index database (${dbPath}), so there are no stored embeddings to rebuild the vector index from. ` +
+        `Nothing was changed. Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`,
+      );
+    }
+    let database: Database;
+    try {
+      database = Database.openReadOnly(dbPath);
+    } catch (error) {
+      throw new VectorRepairBlockedError(
+        `The index database ${dbPath} could not be read (${getErrorMessage(error)}), so ` +
+        (broken
+          ? "the stored embeddings cannot rebuild the vector index. "
+          : "the store cannot be checked against it; the vector index itself loads. ") +
+        `Nothing was changed. ${this.getDatabaseReadIssueMessage()}`,
+        { cause: error },
+      );
+    }
+    database.close();
   }
 
   private async rebuildBrokenVectorStore(
