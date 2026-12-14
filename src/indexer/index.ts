@@ -7,7 +7,8 @@ import { promisify } from "util";
 import PQueue from "p-queue";
 import pRetry from "p-retry";
 
-import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, FORCE_REBUILD_OVERRIDE_FLAG, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
+import { loadMergedConfig } from "../config/merger.js";
+import { type EmbeddingBatchConfig, type EmbeddingFallbackConfig, FORCE_REBUILD_OVERRIDE_FLAG, parseConfig, ParsedCodebaseIndexConfig, type RerankerConfig } from "../config/schema.js";
 import { ConfiguredProviderInfo, resolveConfiguredEmbeddingProvider } from "../embeddings/detector.js";
 import { EmbeddingFallbackError, reportEmbeddingFallback } from "../embeddings/fallback.js";
 import {
@@ -4199,31 +4200,51 @@ export class Indexer {
   }
 
   /**
+   * The `ocbi index` command that rebuilds the whole store from `projectRoot`.
+   * It carries the override where that checkout's own config refuses forced
+   * rebuilds, and says when to add it where that config cannot be read.
+   */
+  private getForceRebuildCommand(projectRoot: string): string {
+    let allowed: boolean | null;
+    try {
+      allowed = parseConfig(loadMergedConfig(projectRoot, this.host, { strict: true })).indexing.allowForceRebuild;
+    } catch (error) {
+      this.logger.debug("Could not read the force rebuild policy of a checkout", { projectRoot, error: getErrorMessage(error) });
+      allowed = null;
+    }
+    // The stricter of what this process loaded and what is on disk applies to its own checkout.
+    if (projectRoot === this.projectRoot && !this.config.indexing.allowForceRebuild) allowed = false;
+    const command = (flags: string[]): string =>
+      ["ocbi", "index", ...flags, "--host", this.host, "--project", projectRoot].map(quoteShellWord).join(" ");
+    if (allowed === null) {
+      return `\`${command(["--force"])}\`, with \`${FORCE_REBUILD_OVERRIDE_FLAG}\` after \`--force\` if that checkout's config sets indexing.allowForceRebuild to false`;
+    }
+    return `\`${command(allowed ? ["--force"] : ["--force", FORCE_REBUILD_OVERRIDE_FLAG])}\``;
+  }
+
+  /**
    * How to replace the whole store when its vector index cannot be rebuilt from
    * what the database holds. A forced rebuild is refused on a secondary checkout,
    * builds a separate index from a worktree that inherits one, and on a global
    * store does not get past a broken vector index, so each gets its own words.
-   * The command carries the override where the config refuses forced rebuilds.
    */
   private getFullRebuildGuidance(): string {
-    const force = this.config.indexing.allowForceRebuild ? ["--force"] : ["--force", FORCE_REBUILD_OVERRIDE_FLAG];
-    const command = (projectRoot: string): string =>
-      ["ocbi", "index", ...force, "--host", this.host, "--project", projectRoot].map(quoteShellWord).join(" ");
     if (this.config.scope === "global") {
       return "This store is shared by every project in global scope, and a forced rebuild from one project does not replace its vector index. " +
         `Remove or restore the store ${this.indexPath} by hand while no host is using it, then index each project again.`;
     }
+    const elsewhere = `\`ocbi index --force\` (with \`${FORCE_REBUILD_OVERRIDE_FLAG}\` if indexing.allowForceRebuild is false there)`;
     const secondaryRoute = this.getRoutedSecondaryCheckout();
     if (secondaryRoute) {
       return secondaryRoute.primaryPath
-        ? `Rebuild the store, which re-embeds every file, from its primary checkout: \`${command(secondaryRoute.primaryPath)}\`.`
-        : `Rebuild the store, which re-embeds every file, with \`ocbi index ${force.join(" ")}\` from ${this.describeSharedStoreRepairCheckout(secondaryRoute)}.`;
+        ? `Rebuild the store, which re-embeds every file, from its primary checkout: ${this.getForceRebuildCommand(secondaryRoute.primaryPath)}.`
+        : `Rebuild the store, which re-embeds every file, with ${elsewhere} from ${this.describeSharedStoreRepairCheckout(secondaryRoute)}.`;
     }
     if (!this.isProjectOwnedIndexPath()) {
       return "This worktree reads an index that another checkout owns. " +
-        `Rebuild the store, which re-embeds every file, with \`ocbi index ${force.join(" ")}\` from the checkout that owns it.`;
+        `Rebuild the store, which re-embeds every file, with ${elsewhere} from the checkout that owns it.`;
     }
-    return `Rebuild the store, which re-embeds every file: \`${command(this.projectRoot)}\`.`;
+    return `Rebuild the store, which re-embeds every file: ${this.getForceRebuildCommand(this.projectRoot)}.`;
   }
 
   private createVectorIntegrityIssue(publication: VectorPublication, failure: VectorIntegrityFailure): IndexIntegrityIssue {
@@ -8504,7 +8525,11 @@ export class Indexer {
             "and a repair does not finish a clear. Nothing was changed. " +
             (refusal
               ? `An index run does not finish it either. ${refusal} \`${command("unlock")}\` shows the lock and the markers that block the next run.`
-              : `The next index run finishes it and indexes the project again: \`${command("index")}\`.`),
+              : result.broken && this.config.scope === "global"
+                // A global clear reads the other projects' vectors, so the writer loads them first.
+                ? "The vector index is broken as well, and on a global store an index run stops at it before it finishes the clear. " +
+                  this.getFullRebuildGuidance()
+                : `The next index run finishes it and indexes the project again: \`${command("index")}\`.`),
           );
         }
         // An interrupted writer's other leftovers are a writer's to recover, whatever the vectors say.

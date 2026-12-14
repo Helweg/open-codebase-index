@@ -5,12 +5,15 @@ import * as path from "path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 import type { HostMode } from "../src/config/host.js";
+import { handleIndexCommand } from "../src/adapters/mcp/cli.js";
 import { loadMergedConfig } from "../src/config/merger.js";
+import { resolveWritableProjectConfigPath } from "../src/config/paths.js";
 import { getRepositoryConfigPath, resetRepositoryRoutesForTests } from "../src/config/repository-route.js";
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
 import { inspectVectorPublication } from "../src/indexer/vector-publication.js";
 import { Database } from "../src/native/index.js";
+import { getIndexerForProject } from "../src/tools/operation-runtime.js";
 
 function git(directory: string, ...args: string[]): string {
   return execFileSync("git", args, { cwd: directory, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
@@ -233,6 +236,49 @@ describe("shared repository store guards on secondary checkouts", () => {
       const rebuilt = await createIndexer(mainRoot, "claude").forceIndex();
       expect(rebuilt.failedChunks).toBe(0);
       const status = await createIndexer(mainRoot, "claude").getStatus();
+      expect(status.indexed).toBe(true);
+      expect(status.readIssues ?? []).toEqual([]);
+    });
+
+    it.each([true, false])("names a rebuild that the primary's own policy accepts and that runs (allowForceRebuild %s there)", async (allowed) => {
+      writeRepoConfig();
+      // The policy of the checkout the command is for, not of the one the repair runs in.
+      if (!allowed) {
+        writeJson(resolveWritableProjectConfigPath(mainRoot, "codex"), { indexing: { allowForceRebuild: false } });
+      }
+      await indexFromPrimary();
+      fs.truncateSync(inspectVectorPublication(path.join(store, "vectors")).vectorsPath, 10);
+      for (const suffix of ["", "-shm", "-wal"]) fs.rmSync(path.join(store, `codebase.db${suffix}`), { force: true });
+      const primaryPath = fs.realpathSync(mainRoot);
+
+      const secondary = createIndexer(worktreeRoot);
+      const result = await secondary.repairVectorStore();
+      await secondary.close();
+      expect(result.outcome).toBe("unsupported");
+      const command = /`(ocbi index [^`]+)`/.exec(result.message ?? "")?.[1];
+      expect(command).toBe(`ocbi index --force${allowed ? "" : " --allow-shared-rebuild"} --host codex --project ${primaryPath}`);
+
+      const run = async (argv: string[]): Promise<{ exitCode: number; stderr: string }> => {
+        const stderr: string[] = [];
+        const exitCode = await handleIndexCommand(argv, worktreeRoot, {
+          printStdout: () => undefined,
+          printStderr: (text) => stderr.push(text),
+        });
+        return { exitCode, stderr: stderr.join("\n") };
+      };
+      try {
+        if (!allowed) {
+          const bare = await run(["--force", "--host", "codex", "--project", primaryPath]);
+          expect(bare.exitCode).toBe(1);
+          expect(bare.stderr).toContain("FORCE_REBUILD_DISABLED");
+        }
+        const named = await run((command ?? "").split(" ").slice(2));
+        expect(named.stderr).not.toContain("FORCE_REBUILD_DISABLED");
+        expect(named.exitCode).toBe(0);
+      } finally {
+        await getIndexerForProject(primaryPath, "codex").close();
+      }
+      const status = await createIndexer(mainRoot, "codex").getStatus();
       expect(status.indexed).toBe(true);
       expect(status.readIssues ?? []).toEqual([]);
     });

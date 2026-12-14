@@ -316,6 +316,28 @@ describe("vector index integrity", () => {
       expect(fetchSpy.mock.calls.length).toBe(embedCalls + 1);
     });
 
+    it("restores the vectors of every branch catalog, not only of the branch it runs on", async () => {
+      await closeAll();
+      const database = openDatabase();
+      const current = database.getAllBranches()[0];
+      expect(current).toBeTruthy();
+      // Another branch's catalog keeps a chunk that this branch no longer has.
+      database.copyBranchCatalog(current, "other-branch");
+      const onlyElsewhere = keys[0];
+      expect(database.deleteBranchChunksForBranch(current, [onlyElsewhere])).toBe(1);
+      expect(database.getBranchChunkIds(current)).not.toContain(onlyElsewhere);
+      database.close();
+      databases = [];
+
+      const result = await createIndexer().repairVectorStore();
+      expect(result.outcome).toBe("repaired");
+      expect(result.catalogChunks).toBe(keys.length);
+      expect(result.restoredChunks).toBe(keys.length);
+      expect(fetchSpy.mock.calls.length).toBe(embedCalls);
+      await closeAll();
+      expect(storedKeys()).toEqual(keys);
+    });
+
     it("restores the metadata an ordinary run would have written", async () => {
       await closeAll();
       const database = openDatabase();
@@ -691,13 +713,84 @@ describe("vector index integrity", () => {
       expect(refusing.message).toContain(`\`ocbi index --force --allow-shared-rebuild --host opencode --project ${tempDir}\``);
     });
 
-    it("does not send a global store to a forced rebuild, which stops at its broken vector index", async () => {
+    /** Runs with HOME in a scratch directory and one project indexed into the global store there. */
+    async function withGlobalStore(run: (globalIndex: string) => Promise<void>): Promise<void> {
       const tempHome = fs.realpathSync(fs.mkdtempSync(path.join(os.tmpdir(), "vector-integrity-home-")));
       vi.stubEnv("HOME", tempHome);
       try {
-        const globalIndex = path.join(tempHome, ".opencode", "global-index");
         expect((await createIndexer({ scope: "global" }).index()).failedChunks).toBe(0);
         await closeAll();
+        await run(path.join(tempHome, ".opencode", "global-index"));
+        await closeAll();
+      } finally {
+        vi.unstubAllEnvs();
+        fs.rmSync(tempHome, { recursive: true, force: true });
+      }
+    }
+
+    /** A clear this project started and an index run can replay, left by a process that died. */
+    function leaveInterruptedGlobalClear(globalIndex: string): () => string[] {
+      const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
+      fs.mkdirSync(path.join(globalIndex, "indexing.lock"));
+      fs.writeFileSync(path.join(globalIndex, "indexing.lock", "owner.json"), JSON.stringify({
+        pid: dead.pid,
+        hostname: os.hostname(),
+        startedAt: new Date().toISOString(),
+        operation: "clear",
+        token: "22222222-2222-4222-8222-222222222222",
+        recoveryProtocolVersion: 1,
+        projectRoot: tempDir,
+        scopedRoots: [tempDir],
+        clearRecovery: {
+          phase: "clearing",
+          embeddingProvider: "custom",
+          embeddingModel: "mock-8d",
+          embeddingDimensions: DIMENSIONS,
+          embeddingStrategyVersion: "2",
+          compatibilityDecision: "compatible",
+        },
+      }));
+      return () => fs.readdirSync(globalIndex).filter((name) => name.startsWith("indexing.lock.recovery."));
+    }
+
+    it("leaves an interrupted clear of a global store whose vectors load to the index run, which finishes it", async () => {
+      await withGlobalStore(async (globalIndex) => {
+        const markers = leaveInterruptedGlobalClear(globalIndex);
+        const result = await createIndexer({ scope: "global" }).repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain(`The next index run finishes it and indexes the project again: \`ocbi index --host opencode --project ${tempDir}\``);
+        await closeAll();
+        expect(markers()).toHaveLength(1);
+
+        expect((await createIndexer({ scope: "global" }).index()).failedChunks).toBe(0);
+        await closeAll();
+        expect(markers()).toEqual([]);
+        expect((await createIndexer({ scope: "global" }).getStatus()).indexed).toBe(true);
+      });
+    });
+
+    it("does not send a global store with an interrupted clear and a broken vector index to an index run", async () => {
+      await withGlobalStore(async (globalIndex) => {
+        const markers = leaveInterruptedGlobalClear(globalIndex);
+        fs.truncateSync(inspectVectorPublication(path.join(globalIndex, "vectors")).vectorsPath, 10);
+
+        const result = await createIndexer({ scope: "global" }).repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain("Nothing was changed");
+        expect(result.message).toContain("an index run stops at it before it finishes the clear");
+        expect(result.message).toContain(`Remove or restore the store ${globalIndex} by hand`);
+        expect(result.message).not.toContain("The next index run finishes it");
+        expect(result.message).not.toContain("ocbi index");
+        await closeAll();
+        // The index run it does not name stops at the vector index and leaves the clear pending.
+        await expect(createIndexer({ scope: "global" }).index()).rejects.toBeInstanceOf(IndexIntegrityError);
+        await closeAll();
+        expect(markers()).toHaveLength(1);
+      });
+    });
+
+    it("does not send a global store to a forced rebuild, which stops at its broken vector index", async () => {
+      await withGlobalStore(async (globalIndex) => {
         breakBeyondRepair(globalIndex);
 
         const result = await createIndexer({ scope: "global" }).repairVectorStore();
@@ -708,11 +801,7 @@ describe("vector index integrity", () => {
         await closeAll();
         // The forced rebuild it does not name is refused for the broken vector index.
         await expect(createIndexer({ scope: "global" }).forceIndex()).rejects.toBeInstanceOf(IndexIntegrityError);
-        await closeAll();
-      } finally {
-        vi.unstubAllEnvs();
-        fs.rmSync(tempHome, { recursive: true, force: true });
-      }
+      });
     });
   });
 
@@ -937,6 +1026,25 @@ describe("vector index integrity", () => {
 
         // The clear replaced the publication with an empty one, and kept what it cleared until the next save.
         expect(publications[0]).toEqual({ vectorCount: 0, previousGeneration: cleared, clearedOnDisk: true });
+        expect(recoveryMarkers()).toEqual([]);
+        expect(storedKeys()).toEqual(keys);
+        const status = await createIndexer().getStatus();
+        expect(status.indexed).toBe(true);
+        expect(status.readIssues ?? []).toEqual([]);
+      });
+
+      it("is finished by the next index run on a project store even when the vector index is broken as well", async () => {
+        fs.truncateSync(inspectVectorPublication(storePath).vectorsPath, 10);
+
+        const result = await createIndexer().repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain(`The next index run finishes it and indexes the project again: \`ocbi index --host opencode --project ${tempDir}\``);
+        await closeAll();
+        expect(recoveryMarkers()).toHaveLength(1);
+
+        // The run it names clears the project store before it loads the vector index.
+        expect((await createIndexer().index()).failedChunks).toBe(0);
+        await closeAll();
         expect(recoveryMarkers()).toEqual([]);
         expect(storedKeys()).toEqual(keys);
         const status = await createIndexer().getStatus();

@@ -15,7 +15,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- `ocbi repair [--allow-partial] [--json]` rebuilds a vector index that no longer loads from the embeddings stored in the database, without re-embedding. It leaves a readable store untouched, changes nothing when chunks have no stored embedding unless `--allow-partial` accepts that, and names the full rebuild when the embeddings belong to another model, in the form that can run from that checkout and scope. When the database cannot be read, or an earlier clear of the store stopped before it finished, it changes nothing either and exits 1.
+- `ocbi repair [--allow-partial] [--json]` rebuilds a vector index that no longer loads from the embeddings stored in the database, without re-embedding. It leaves a readable store untouched, changes nothing when chunks have no stored embedding unless `--allow-partial` accepts that, and names the full rebuild when the embeddings belong to another model, in the form that can run: for the primary checkout of a shared store, with `--allow-shared-rebuild` when that checkout's policy asks for it, and as a manual restore for a global-scope store. When the database cannot be read, or an earlier clear of the store stopped before it finished, it changes nothing either and exits 1, and names the index run that finishes the clear only when that run can.
 - The post-checkout hook's once-a-day pass also checks that the store's vector index and metadata load. With `--stale-notify` a broken store gets a "Repair needed" notice whose Repair action runs `ocbi repair`; the hook never repairs or rebuilds. `OCBI_INTEGRITY_CHECK=0` turns the check off.
 
 ### Changed
