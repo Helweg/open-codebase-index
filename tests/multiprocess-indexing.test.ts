@@ -13,6 +13,11 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
 import { acquireIndexLock, releaseIndexLock } from "../src/indexer/index-lock.js";
+import {
+  getVectorGenerationsPath,
+  getVectorPointerPath,
+  inspectVectorPublication,
+} from "../src/indexer/vector-publication.js";
 import { Database, InvertedIndex, VectorStore } from "../src/native/index.js";
 import { getBackgroundWorkerLeasePath } from "../src/utils/background-worker.js";
 
@@ -345,6 +350,24 @@ describe("multiprocess indexing", () => {
     return { client, transport, stderr };
   }
 
+  /** The two files of the store's current vector publication. */
+  function publishedVectorFiles(): { vectorPath: string; metadataPath: string } {
+    const publication = inspectVectorPublication(path.join(projectRoot, ".opencode", "index", "vectors"));
+    return { vectorPath: publication.vectorsPath, metadataPath: publication.metadataPath };
+  }
+
+  /** Rewrites the seeded store as a release before generations left it: two files, no pointer. */
+  function moveVectorsToLegacyLayout(): { vectorPath: string; metadataPath: string } {
+    const storePath = path.join(projectRoot, ".opencode", "index", "vectors");
+    const publication = inspectVectorPublication(storePath);
+    expect(publication.layout).toBe("generation");
+    fs.copyFileSync(publication.vectorsPath, storePath);
+    fs.copyFileSync(publication.metadataPath, `${storePath}.meta.json`);
+    fs.rmSync(getVectorPointerPath(storePath));
+    fs.rmSync(getVectorGenerationsPath(storePath), { recursive: true });
+    return { vectorPath: storePath, metadataPath: `${storePath}.meta.json` };
+  }
+
   async function seedIndex(): Promise<void> {
     const worker = await createWorker();
     worker.send({ type: "run", operation: "index" });
@@ -668,9 +691,7 @@ describe("multiprocess indexing", () => {
   it("reports an unreadable vector store without replacing it", async () => {
     await seedIndex();
     embeddingServer.reset();
-    const indexPath = path.join(projectRoot, ".opencode", "index");
-    const vectorPath = path.join(indexPath, "vectors");
-    const metadataPath = path.join(indexPath, "vectors.meta.json");
+    const { vectorPath, metadataPath } = publishedVectorFiles();
     const vectorBefore = fs.readFileSync(vectorPath);
     const metadataBefore = fs.readFileSync(metadataPath, "utf-8");
     const unreadableMetadata = "{partial";
@@ -680,10 +701,11 @@ describe("multiprocess indexing", () => {
     const status = await indexer.getStatus();
 
     expect(status.indexed).toBe(false);
-    expect(status.warning).toMatch(/vector.*remove this checkout's local index directory.*index_codebase/i);
+    expect(status.warning).toContain(`is broken: vector metadata file ${metadataPath} (`);
+    expect(status.warning).toMatch(/ocbi repair --host opencode --project /);
     expect(fs.readFileSync(vectorPath)).toEqual(vectorBefore);
     expect(fs.readFileSync(metadataPath, "utf-8")).toBe(unreadableMetadata);
-    await expect(indexer.search("alpha")).rejects.toThrow(/vector.*index_codebase/i);
+    await expect(indexer.search("alpha")).rejects.toThrow(/vector metadata file .*ocbi repair/i);
     expect(embeddingServer.requestCount).toBe(0);
 
     fs.writeFileSync(metadataPath, metadataBefore);
@@ -696,11 +718,10 @@ describe("multiprocess indexing", () => {
   it("rejects a valid vector metadata file from a different publication", async () => {
     await seedIndex();
     embeddingServer.reset();
-    const indexPath = path.join(projectRoot, ".opencode", "index");
-    const vectorPath = path.join(indexPath, "vectors");
-    const metadataPath = `${vectorPath}.meta.json`;
+    const storePath = path.join(projectRoot, ".opencode", "index", "vectors");
+    const { metadataPath } = publishedVectorFiles();
     const originalMetadata = fs.readFileSync(metadataPath);
-    const published = new VectorStore(vectorPath, 8);
+    const published = new VectorStore(storePath, 8);
     published.loadStrict();
     const foreignPath = path.join(tempDir, "foreign-vectors");
     const foreign = new VectorStore(foreignPath, 8);
@@ -712,13 +733,14 @@ describe("multiprocess indexing", () => {
       );
     });
     foreign.save();
-    fs.copyFileSync(`${foreignPath}.meta.json`, metadataPath);
+    fs.copyFileSync(inspectVectorPublication(foreignPath).metadataPath, metadataPath);
     const reader = createLocalIndexer();
 
     const mismatchedStatus = await reader.getStatus();
     expect(mismatchedStatus.indexed).toBe(false);
-    expect(mismatchedStatus.warning).toMatch(/vector.*fingerprint.*index_codebase/i);
-    await expect(reader.search("alpha")).rejects.toThrow(/vector.*fingerprint.*index_codebase/i);
+    expect(mismatchedStatus.warning).toContain(`is broken: vector metadata file ${metadataPath} (`);
+    expect(mismatchedStatus.readIssues?.[0]?.integrity?.reason).toMatch(/^(size|fingerprint)-mismatch$/);
+    await expect(reader.search("alpha")).rejects.toThrow(/vector metadata file .*ocbi repair/i);
     expect(embeddingServer.requestCount).toBe(0);
 
     fs.writeFileSync(metadataPath, originalMetadata);
@@ -731,8 +753,7 @@ describe("multiprocess indexing", () => {
   it("requires a writer to fingerprint a structurally valid legacy vector pair", async () => {
     await seedIndex();
     embeddingServer.reset();
-    const indexPath = path.join(projectRoot, ".opencode", "index");
-    const metadataPath = path.join(indexPath, "vectors.meta.json");
+    const { metadataPath } = moveVectorsToLegacyLayout();
     const legacyMetadata = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
     delete legacyMetadata.vector_fingerprint;
     fs.writeFileSync(metadataPath, JSON.stringify(legacyMetadata));
@@ -750,7 +771,10 @@ describe("multiprocess indexing", () => {
     expect((await writer.waitFor((message) => message.type === "result")).ok).toBe(true);
     await writer.waitForExit();
     expect(embeddingServer.requestCount).toBe(0);
-    expect((JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as Record<string, unknown>).vector_fingerprint).toBeTypeOf("string");
+    // The writer publishes the pair as a fingerprinted generation and leaves the old files as they were.
+    const published = publishedVectorFiles();
+    expect(published.metadataPath).not.toBe(metadataPath);
+    expect((JSON.parse(fs.readFileSync(published.metadataPath, "utf-8")) as Record<string, unknown>).vector_fingerprint).toBeTypeOf("string");
 
     const recoveredStatus = await reader.getStatus();
     expect(recoveredStatus.indexed).toBe(true);
@@ -765,8 +789,7 @@ describe("multiprocess indexing", () => {
     await createLocalIndexer().index();
     expect(embeddingServer.requestCount).toBe(0);
 
-    const indexPath = path.join(projectRoot, ".opencode", "index");
-    const metadataPath = path.join(indexPath, "vectors.meta.json");
+    const { metadataPath } = moveVectorsToLegacyLayout();
     const legacyMetadata = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
     delete legacyMetadata.vector_fingerprint;
     fs.writeFileSync(metadataPath, JSON.stringify(legacyMetadata));
@@ -778,7 +801,9 @@ describe("multiprocess indexing", () => {
     expect((await writer.waitFor((message) => message.type === "result")).ok).toBe(true);
     await writer.waitForExit();
 
-    expect((JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as Record<string, unknown>).vector_fingerprint).toBeTypeOf("string");
+    const published = publishedVectorFiles();
+    expect(published.metadataPath).not.toBe(metadataPath);
+    expect((JSON.parse(fs.readFileSync(published.metadataPath, "utf-8")) as Record<string, unknown>).vector_fingerprint).toBeTypeOf("string");
     expect(embeddingServer.requestCount).toBe(0);
   });
 
@@ -787,12 +812,9 @@ describe("multiprocess indexing", () => {
     async (missingName) => {
       await seedIndex();
       embeddingServer.reset();
-      const indexPath = path.join(projectRoot, ".opencode", "index");
-      const missingPath = path.join(indexPath, missingName);
-      const retainedPath = path.join(
-        indexPath,
-        missingName === "vectors" ? "vectors.meta.json" : "vectors",
-      );
+      const { vectorPath, metadataPath } = publishedVectorFiles();
+      const missingPath = missingName === "vectors" ? vectorPath : metadataPath;
+      const retainedPath = missingName === "vectors" ? metadataPath : vectorPath;
       const retainedBefore = fs.readFileSync(retainedPath);
       fs.rmSync(missingPath, { force: true });
       const indexer = createLocalIndexer();
@@ -801,10 +823,11 @@ describe("multiprocess indexing", () => {
 
       expect(status.indexed).toBe(false);
       expect(status.vectorCount).toBe(0);
-      expect(status.warning).toMatch(/vector.*remove this checkout's local index directory.*index_codebase/i);
+      expect(status.warning).toContain(`${missingPath} (missing)`);
+      expect(status.warning).toMatch(/ocbi repair --host opencode --project /);
       expect(fs.existsSync(missingPath)).toBe(false);
       expect(fs.readFileSync(retainedPath)).toEqual(retainedBefore);
-      await expect(indexer.search("alpha")).rejects.toThrow(/vector.*index_codebase/i);
+      await expect(indexer.search("alpha")).rejects.toThrow(/\(missing\).*ocbi repair/i);
       expect(embeddingServer.requestCount).toBe(0);
     },
   );
@@ -815,11 +838,9 @@ describe("multiprocess indexing", () => {
       await seedIndex();
       embeddingServer.reset();
       const indexPath = path.join(projectRoot, ".opencode", "index");
-      const missingPath = path.join(indexPath, missingName);
-      const retainedPath = path.join(
-        indexPath,
-        missingName === "vectors" ? "vectors.meta.json" : "vectors",
-      );
+      const { vectorPath, metadataPath } = publishedVectorFiles();
+      const missingPath = missingName === "vectors" ? vectorPath : metadataPath;
+      const retainedPath = missingName === "vectors" ? metadataPath : vectorPath;
       const retainedBefore = fs.readFileSync(retainedPath);
       const databasePath = path.join(indexPath, "codebase.db");
       const database = new Database(databasePath);
@@ -834,7 +855,7 @@ describe("multiprocess indexing", () => {
       await writer.waitForExit();
 
       expect(result.ok).toBe(false);
-      expect(result.message).toMatch(/incomplete vector publication/i);
+      expect(result.message).toMatch(/is broken: .* \(missing\).*ocbi repair/i);
       expect(embeddingServer.requestCount).toBe(0);
       expect(fs.existsSync(missingPath)).toBe(false);
       expect(fs.readFileSync(retainedPath)).toEqual(retainedBefore);
@@ -850,8 +871,7 @@ describe("multiprocess indexing", () => {
     embeddingServer.reset();
     const indexPath = path.join(projectRoot, ".opencode", "index");
     const dbPath = path.join(indexPath, "codebase.db");
-    const vectorPath = path.join(indexPath, "vectors");
-    const metadataPath = path.join(indexPath, "vectors.meta.json");
+    const { vectorPath, metadataPath } = publishedVectorFiles();
     const invertedIndexPath = path.join(indexPath, "inverted-index.json");
     const hashesPath = path.join(indexPath, "file-hashes.json");
     fs.rmSync(`${dbPath}-shm`, { force: true });
@@ -2057,7 +2077,9 @@ describe("multiprocess indexing", () => {
     embeddingServer.release();
     await embeddingServer.waitForIdle();
 
+    // An owner from a release before generations moved the pair aside while it rewrote it.
     const indexPath = path.join(projectRoot, ".opencode", "index");
+    moveVectorsToLegacyLayout();
     for (const fileName of ["vectors", "vectors.meta.json"]) {
       const targetPath = path.join(indexPath, fileName);
       fs.renameSync(targetPath, `${targetPath}.bak.${crashedOwner.pid}.${crashedOwner.token}`);

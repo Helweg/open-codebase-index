@@ -15,6 +15,32 @@ import {
   estimateTokens,
   type CodeChunk,
 } from "../src/native/index.js";
+import { VectorIntegrityError } from "../src/native/index.js";
+import {
+  getVectorGenerationsPath,
+  getVectorPointerPath,
+  inspectVectorPublication,
+} from "../src/indexer/vector-publication.js";
+
+/** Rewrites a saved store as a release before generations left it: two files, no pointer. */
+function moveToLegacyLayout(storePath: string): void {
+  const publication = inspectVectorPublication(storePath);
+  fs.copyFileSync(publication.vectorsPath, storePath);
+  fs.copyFileSync(publication.metadataPath, `${storePath}.meta.json`);
+  fs.rmSync(getVectorPointerPath(storePath));
+  fs.rmSync(getVectorGenerationsPath(storePath), { recursive: true });
+}
+
+/** The typed failure a load throws, or undefined when it loads or fails another way. */
+function loadFailure(load: () => void): VectorIntegrityError | undefined {
+  try {
+    load();
+  } catch (error: unknown) {
+    if (error instanceof VectorIntegrityError) return error;
+    throw error;
+  }
+  return undefined;
+}
 
 describe("native module", () => {
   describe("parseFile", () => {
@@ -1758,11 +1784,13 @@ const values = [1, 2].map(item => item * 2);
       });
       store.save();
 
-      const metadataPath = path.join(tempDir, "vectors.meta.json");
-      const persisted = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as {
+      const publication = inspectVectorPublication(path.join(tempDir, "vectors"));
+      expect(publication.layout).toBe("generation");
+      const persisted = JSON.parse(fs.readFileSync(publication.metadataPath, "utf-8")) as {
         vector_fingerprint?: string;
       };
       expect(persisted.vector_fingerprint).toBeTypeOf("string");
+      expect(publication.identity.startsWith(`generation:${publication.generation}:${persisted.vector_fingerprint}:`)).toBe(true);
       expect(store.hasFingerprint()).toBe(true);
 
       const strictStore = new VectorStore(path.join(tempDir, "vectors"), 3);
@@ -1793,13 +1821,27 @@ const values = [1, 2].map(item => item * 2);
       });
       first.save();
       second.save();
+
+      // In generations the pointer pins both files, so foreign metadata is caught by its size or digest.
+      const firstMetadataPath = inspectVectorPublication(firstPath).metadataPath;
+      const firstMetadata = fs.readFileSync(firstMetadataPath);
+      fs.copyFileSync(inspectVectorPublication(secondPath).metadataPath, firstMetadataPath);
+      const mixedGeneration = new VectorStore(firstPath, 3);
+      expect(loadFailure(() => mixedGeneration.loadStrict())).toMatchObject({ artifact: "metadata", artifactPath: firstMetadataPath });
+      expect(mixedGeneration.count()).toBe(0);
+      fs.writeFileSync(firstMetadataPath, firstMetadata);
+
+      // In the layout earlier releases saved, the fingerprint and the trailer bind the two files.
+      moveToLegacyLayout(firstPath);
+      moveToLegacyLayout(secondPath);
       fs.copyFileSync(`${secondPath}.meta.json`, `${firstPath}.meta.json`);
 
       const mixed = new VectorStore(firstPath, 3);
-      expect(() => mixed.loadStrict()).toThrow(/fingerprint.*mismatch/i);
+      expect(() => mixed.loadStrict()).toThrow(VectorIntegrityError);
       expect(mixed.count()).toBe(0);
-      expect(() => mixed.load()).toThrow(/fingerprint.*mismatch/i);
+      expect(() => mixed.load()).toThrow(VectorIntegrityError);
       expect(mixed.count()).toBe(0);
+      expect(loadFailure(() => mixed.load())?.reason).toMatch(/^(trailer|fingerprint)-mismatch$/);
     });
 
     it("should reject foreign metadata when vector artifacts are identical", () => {
@@ -1825,10 +1867,12 @@ const values = [1, 2].map(item => item * 2);
       });
       first.save();
       second.save();
+      moveToLegacyLayout(firstPath);
+      moveToLegacyLayout(secondPath);
       fs.copyFileSync(`${secondPath}.meta.json`, `${firstPath}.meta.json`);
 
       const mixed = new VectorStore(firstPath, 3);
-      expect(() => mixed.loadStrict()).toThrow(/fingerprint.*mismatch/i);
+      expect(loadFailure(() => mixed.loadStrict())?.reason).toMatch(/^(trailer|fingerprint)-mismatch$/);
       expect(mixed.count()).toBe(0);
     });
 
@@ -1842,6 +1886,7 @@ const values = [1, 2].map(item => item * 2);
         hash: "abc123",
       });
       store.save();
+      moveToLegacyLayout(path.join(tempDir, "vectors"));
 
       const metadataPath = path.join(tempDir, "vectors.meta.json");
       const legacyMetadata = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as Record<string, unknown>;
@@ -1867,6 +1912,7 @@ const values = [1, 2].map(item => item * 2);
         hash: "abc123",
       });
       store.save();
+      moveToLegacyLayout(path.join(tempDir, "vectors"));
 
       const metadataPath = path.join(tempDir, "vectors.meta.json");
       const inconsistent = JSON.parse(fs.readFileSync(metadataPath, "utf-8")) as {
@@ -1885,17 +1931,34 @@ const values = [1, 2].map(item => item * 2);
       const missingMetadataPath = path.join(tempDir, "missing-metadata");
       const missingMetadata = new VectorStore(missingMetadataPath, 3);
       missingMetadata.save();
+      moveToLegacyLayout(missingMetadataPath);
       fs.rmSync(`${missingMetadataPath}.meta.json`);
-      expect(() => new VectorStore(missingMetadataPath, 3).load()).toThrow(/incomplete vector publication/i);
+      expect(loadFailure(() => new VectorStore(missingMetadataPath, 3).load()))
+        .toMatchObject({ artifact: "metadata", reason: "missing", artifactPath: `${missingMetadataPath}.meta.json` });
 
       const missingVectorsPath = path.join(tempDir, "missing-vectors");
       const missingVectors = new VectorStore(missingVectorsPath, 3);
       missingVectors.save();
+      moveToLegacyLayout(missingVectorsPath);
       fs.rmSync(missingVectorsPath);
-      expect(() => new VectorStore(missingVectorsPath, 3).load()).toThrow(/incomplete vector publication/i);
+      expect(loadFailure(() => new VectorStore(missingVectorsPath, 3).load()))
+        .toMatchObject({ artifact: "vectors", reason: "missing", artifactPath: missingVectorsPath });
     });
 
-    it("should clear the in-memory fingerprint when metadata publication fails", () => {
+    it("should reject a generation whose pointer names a missing file", () => {
+      for (const artifact of ["vectors", "metadata"] as const) {
+        const storePath = path.join(tempDir, `missing-generation-${artifact}`);
+        const saved = new VectorStore(storePath, 3);
+        saved.save();
+        const publication = inspectVectorPublication(storePath);
+        const missingPath = artifact === "vectors" ? publication.vectorsPath : publication.metadataPath;
+        fs.rmSync(missingPath);
+        expect(loadFailure(() => new VectorStore(storePath, 3).load()))
+          .toMatchObject({ artifact, reason: "missing", artifactPath: missingPath });
+      }
+    });
+
+    it("should keep the publication when a save cannot replace the pointer", () => {
       store.add("chunk1", [1, 0, 0], {
         filePath: "test.ts",
         startLine: 1,
@@ -1906,13 +1969,23 @@ const values = [1, 2].map(item => item * 2);
       });
       store.save();
       expect(store.hasFingerprint()).toBe(true);
+      const storePath = path.join(tempDir, "vectors");
+      const published = inspectVectorPublication(storePath);
+      const generationsPath = path.dirname(path.dirname(published.vectorsPath));
 
-      const metadataPath = path.join(tempDir, "vectors.meta.json");
-      fs.rmSync(metadataPath);
-      fs.mkdirSync(metadataPath);
-
+      // The pointer cannot be replaced: the staged generation is removed and nothing is published.
+      const pointer = fs.readFileSync(published.pointerPath);
+      fs.rmSync(published.pointerPath);
+      fs.mkdirSync(path.join(published.pointerPath, "occupied"), { recursive: true });
       expect(() => store.save()).toThrow();
       expect(store.hasFingerprint()).toBe(false);
+      expect(fs.readdirSync(generationsPath)).toEqual([published.generation]);
+
+      fs.rmSync(published.pointerPath, { recursive: true });
+      fs.writeFileSync(published.pointerPath, pointer);
+      const reloaded = new VectorStore(storePath, 3);
+      reloaded.loadStrict();
+      expect(reloaded.count()).toBe(1);
     });
 
     it("should add vectors in batch and keep metadata searchable", () => {

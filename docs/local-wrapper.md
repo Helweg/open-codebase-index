@@ -229,6 +229,11 @@ in step 2. Restarting every agent session after step 2 gets there. Then:
   changing `embeddingProvider` or `embeddingModel`), or a release changed a store format (the
   embedding strategy, or legacy checkout-absolute path storage). The post-checkout hook checks it
   once a day.
+- A vector index that no longer loads needs `ocbi repair`, not a rebuild: it restores the index
+  from the embeddings the store already holds. `ocbi status` exits 2 for such a store and names
+  the broken file; the hook stops refreshing it, checks it once a day and offers the repair in a
+  "Repair needed" notice. With the bundle's install, run it as
+  `<node> $OCBI_HOME/pkg/node_modules/open-codebase-index/dist/cbi.js repair --host <host> --project <checkout>`.
 
 ## Scheduled check
 

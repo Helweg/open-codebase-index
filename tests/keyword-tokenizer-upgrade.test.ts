@@ -4,6 +4,7 @@ import * as path from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config/schema.js";
 import { Indexer } from "../src/indexer/index.js";
+import { inspectVectorPublication } from "../src/indexer/vector-publication.js";
 import { Database, InvertedIndex } from "../src/native/index.js";
 import { configureAutoIndex, runCoordinatedIndex, stopAutoIndex, waitForAutoIndexForRetrieval } from "../src/utils/auto-index.js";
 
@@ -51,7 +52,7 @@ describe("keyword tokenizer upgrades", () => {
         }));
         const legacyBytes = fs.readFileSync(keywordPath);
         const catalogBytes = fs.readFileSync(databasePath);
-        const vectorPath = path.join(initial.indexPath, "vectors");
+        const vectorPath = inspectVectorPublication(path.join(initial.indexPath, "vectors")).vectorsPath;
         const vectorBytes = mode === "hybrid" ? fs.readFileSync(vectorPath) : undefined;
         const database = Database.openReadOnly(databasePath);
         let embedding: Buffer | null = null;
@@ -132,9 +133,15 @@ describe("keyword tokenizer upgrades", () => {
         const keywordPath = path.join(initial.indexPath, "inverted-index.json");
         const snapshot = JSON.parse(fs.readFileSync(keywordPath, "utf8")) as Record<string, unknown>;
         fs.writeFileSync(keywordPath, JSON.stringify({ ...snapshot, tokenizer_version: 2 }));
+        const publication = inspectVectorPublication(path.join(initial.indexPath, "vectors"));
         const artifacts = new Map(
-          ["inverted-index.json", "codebase.db", "codebase.db-wal", "structural-generation", "vectors", "vectors.meta.json"]
-            .map((name) => path.join(initial.indexPath, name))
+          [
+            ...["inverted-index.json", "codebase.db", "codebase.db-wal", "structural-generation", "vectors", "vectors.meta.json"]
+              .map((name) => path.join(initial.indexPath, name)),
+            publication.pointerPath,
+            publication.vectorsPath,
+            publication.metadataPath,
+          ]
             .filter((file) => fs.existsSync(file))
             .map((file) => [file, fs.readFileSync(file)]),
         );

@@ -236,6 +236,8 @@ usearch advantages:
 - Simple C++ core, easy Rust bindings
 - Persistent on-disk index
 
+The index and its metadata are published together as an immutable generation behind one pointer file, so a save that is interrupted leaves the previous publication intact. The layout and its recovery are described in [Vector index files](docs/configuration.md#vector-index-files).
+
 ### Why SQLite for Storage?
 
 Alternatives considered:

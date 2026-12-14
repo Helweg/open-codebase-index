@@ -13,6 +13,7 @@ import {
   getVectorPointerPath,
   inspectVectorPublication,
   readVectorIntegrityRecord,
+  recordVectorIntegrityFailure,
   resetKnownVectorIntegrityFailuresForTests,
 } from "../src/indexer/vector-publication.js";
 import { Database, VectorStore } from "../src/native/index.js";
@@ -353,22 +354,45 @@ describe("vector index integrity", () => {
     });
   });
 
-  it("leaves a sound store alone and forgets a record that no longer holds", async () => {
+  it("judges a generation again once its file is restored", async () => {
     await indexProject();
     const publication = inspectVectorPublication(storePath);
     const sound = fs.readFileSync(publication.vectorsPath);
 
     fs.truncateSync(publication.vectorsPath, sound.length - 3);
+    const brokenIdentity = inspectVectorPublication(storePath).identity;
     const broken = await createIndexer().getStatus();
-    expect(broken.readIssues?.[0]?.integrity).toMatchObject({ artifact: "vectors", reason: "size-mismatch", artifactPath: publication.vectorsPath });
+    expect(broken.readIssues?.[0]?.integrity).toMatchObject({
+      artifact: "vectors",
+      reason: "size-mismatch",
+      artifactPath: publication.vectorsPath,
+      identity: brokenIdentity,
+    });
     await closeAll();
 
-    // The file comes back under the same publication: readers keep the recorded verdict,
-    // and the repair, which reads the publication itself, finds it sound and drops the record.
     fs.writeFileSync(publication.vectorsPath, sound);
+    expect(inspectVectorPublication(storePath).identity).not.toBe(brokenIdentity);
+    const restored = await createIndexer().getStatus();
+    expect(restored.indexed).toBe(true);
+    expect(restored.readIssues).toBeUndefined();
+    expect(fs.existsSync(getVectorIntegrityRecordPath(storePath))).toBe(false);
+  });
+
+  it("leaves a sound store alone and drops a record that does not hold", async () => {
+    await indexProject();
+    const publication = inspectVectorPublication(storePath);
+    // A record naming the current publication, as a wrong verdict would leave it.
+    recordVectorIntegrityFailure(storePath, publication, {
+      artifact: "vectors",
+      reason: "fingerprint-mismatch",
+      path: publication.vectorsPath,
+      detail: "recorded by mistake",
+    });
+    resetKnownVectorIntegrityFailuresForTests();
     expect((await createIndexer().getStatus()).indexed).toBe(false);
     await closeAll();
 
+    // The repair reads the publication itself.
     const result = await createIndexer().repairVectorStore();
     expect(result.outcome).toBe("healthy");
     expect(result.broken).toBeUndefined();

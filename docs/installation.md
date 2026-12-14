@@ -271,6 +271,15 @@ ocbi index --project /path/to/repo --host omp
 ocbi impact --working-tree --json --project /path/to/repo --host omp
 ```
 
+`ocbi status` exits 0 when it could read the store, indexed or not, and 2 when it printed the status of a store that cannot be read: a vector index or metadata file that does not load, or an unreadable database. The text and `--json` output are the same in both cases; `readIssues` in the JSON names the component, and for a broken vector index the store, the file, the reason and the repair command. Exit 1 remains a usage or runtime error with nothing on stdout.
+
+```bash
+# Rebuild a vector index that no longer loads from the embeddings stored in the database
+ocbi repair --project /path/to/repo --host jcode
+```
+
+`ocbi repair` is for a store whose vector index is broken on disk, for example after a save that was interrupted by an earlier release. It takes the index lock, checks the publication itself, and leaves a store that loads untouched (exit 0). For a broken one it rebuilds the vector index for every chunk the branch catalogs name from the embeddings the database already holds, and publishes it; nothing is embedded again and the database is only read. When some chunks have no stored embedding it changes nothing and exits 1, and says how many: `--allow-partial` publishes without them, and they return to search when their files are next indexed. When the stored embeddings belong to another provider or model it exits 1 and names the full rebuild, `ocbi index --force`, which on a project-scope store also works while the vector index is broken. Another index operation holding the store is reported as `INDEX_BUSY`. `--json` prints the structured result.
+
 A store shared by many worktrees keeps a catalog for every branch it has indexed. `ocbi prune` lists the catalogs whose key is neither the branch of a checked-out worktree of the project's repository nor the seven-character SHA of a detached worktree HEAD, with their rows per table. Nothing changes until you add `--apply`, which removes those catalogs under the index lock and then collects chunks, symbols, edges and embeddings no remaining catalog references. Name catalog keys to prune only those; if one of them is the catalog of a checked-out worktree, the command removes nothing and exits 1. Git offers no lock to hold, so a branch checked out in the milliseconds between prune's final worktree check and its commit can still lose its catalog; that catalog is rebuilt on the branch's next index.
 
 ```bash

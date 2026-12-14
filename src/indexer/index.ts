@@ -678,7 +678,7 @@ export interface IndexFreshnessResult {
   reason: IndexFreshnessReason;
   /** Set when the store is unreadable because its vector publication is broken on disk. */
   integrity?: IndexIntegrityIssue;
-  /** The read issues behind an `unreadable` store, as index_status words them. */
+  /** With `integrity`: the read issues behind the unreadable store, as index_status words them. */
   message?: string;
 }
 
@@ -8010,8 +8010,8 @@ export class Indexer {
         readable: false,
         current: false,
         reason: "unreadable",
-        message: blockingReadIssues.map((issue) => issue.message).join(" "),
-        ...(integrity ? { integrity } : {}),
+        // Only a broken publication adds to the result: other unreadable states keep the three facts.
+        ...(integrity ? { integrity, message: blockingReadIssues.map((issue) => issue.message).join(" ") } : {}),
       };
     }
     const indexedCount = this.config.indexing.mode === "structural"

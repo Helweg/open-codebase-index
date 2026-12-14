@@ -103,17 +103,37 @@ The hook, `ocbi hook post-checkout <prev> <new> <flag>`, returns at once and ref
 - It runs after a branch checkout (flag `1`), which includes `git worktree add` and `git clone`. File checkouts, rebases and `OCBI_PREWARM=0` are skipped.
 - It runs only in a repository with a repository config, and only when the checkout's project-scope store is the repository's store; a `global` scope from any layer makes it do nothing. It never forces a rebuild.
 - One refresh runs per checkout. A checkout during a refresh queues one more pass; further checkouts while one is queued add nothing. `INDEX_BUSY` (another process indexing the store) is logged and not retried; retrieval refreshes on demand.
+- A refresh cannot write over a vector index that no longer loads. The run that finds one records it next to the store (`vectors.integrity.json`, see [Vector index files](#vector-index-files)), and while that record names the store's current publication the hook logs `== skipped` with the broken file and the repair command instead of refreshing. It refreshes again once `ocbi repair` or a rebuild has replaced the publication.
 - The refresh runs without the `GIT_DIR`, `GIT_WORK_TREE`, `GIT_INDEX_FILE` and other repository-pinning variables git exports to hooks.
 - Logs and locks live in `<git common dir>/codebase-index/logs/post-checkout/`, named after the checkout directory plus a hash of its real path.
-- After a refresh, at most once a day per repository, it runs two checks and logs their results. They only log and notify; the hook never rebuilds or prunes.
+- After a refresh, or a refresh skipped for a broken vector index, at most once a day per repository, it runs three checks and logs their results. They only log and notify; the hook never rebuilds, repairs or prunes.
   - **Compatibility**: the verdict `ocbi status --json` reports as `compatibility`. The store is incompatible when its embeddings come from another provider, model or dimension count than the config names, or when a release changed a store format (the embedding strategy, or legacy checkout-absolute path storage). That follows a config change or an upgrade, and it is the only case that needs a full rebuild. With `install --stale-notify <command>`, an incompatible store gets a "Rebuild needed" notification with a Rebuild action that runs `ocbi-rebuild <checkout>` when `ocbi-rebuild` (the [local wrapper](local-wrapper.md)'s rebuild) is on the hook's `PATH`; otherwise the message ends with the manual `ocbi index --force` command. A store that needs a rebuild skips the stale count. `OCBI_COMPAT_CHECK=0` turns this check off.
+  - **Integrity**: whether the store's vector index and its metadata load, as `ocbi status` finds. With `--stale-notify`, a store whose vector index is broken gets a "Repair needed" notification naming the store and the broken file, with a Repair action that runs `ocbi repair` for the checkout. The repair rebuilds the vector index from the embeddings in the store's database without re-embedding, and says so when the store needs a full rebuild instead. The check is skipped for a store that needs a rebuild, which replaces the vector index anyway. `OCBI_INTEGRITY_CHECK=0` turns this check off.
   - **Stale catalogs**: how many catalogs of deleted branches and worktrees `ocbi prune` would remove. From `OCBI_STALE_THRESHOLD` (15) on, with `--stale-notify`, a "Worth a cleanup" notification with a Prune action that runs `ocbi prune --apply`. Stale catalogs never need a rebuild. `OCBI_STALE_CHECK=0` turns this check off.
 
-  These checks need no timer. The [local wrapper](local-wrapper.md#scheduled-check)'s scheduled check (`ocbi-schedule`) runs the same two on a clock and is optional.
+  These checks need no timer. The [local wrapper](local-wrapper.md#scheduled-check)'s scheduled check (`ocbi-schedule`) runs the compatibility and stale-catalog checks on a clock and is optional; it does not check integrity.
 
   The notifier runs as `<command> <title> <body> [<action label> <action command>]`, the contract of the local wrapper's `ocbi-notify.sh`, which shows the action as a button. A notifier that accepts only a title and a body, such as bare `notify-send`, needs a wrapper script. Each check runs at most once a day per repository, by one worker at a time when the git directory is used from one machine; workers on several machines sharing a git directory can send duplicate notices. While the day's compatibility verdict is incompatible, later checkouts that day skip the stale count too. A check that could not run (an unreadable store, say), or a pass skipped because the refresh found the store busy, is retried after the next checkout without repeating a check that already ran that day.
 
 Windows is not supported: `ocbi hooks` exits with an error and the hook does nothing.
+
+### Vector index files
+
+A hybrid index keeps its vectors next to the database, under the index directory:
+
+| Path | Content |
+|---|---|
+| `vectors.pointer.json` | Names the current generation, with the size and fingerprint of its two files. Replaced by one rename. |
+| `vectors.generations/<id>/vectors` | The usearch index of one generation, ending in a trailer that binds it to its metadata. |
+| `vectors.generations/<id>/vectors.meta.json` | The chunk keys and metadata of that generation. |
+| `vectors.integrity.json` | Present only after a load found the current publication broken: which file, why, and when. |
+| `vectors`, `vectors.meta.json` | The layout before 0.38.2-gd.12, written in place. Read when there is no pointer. |
+
+A save writes a complete new generation, checks it, syncs it to disk, and then publishes it by renaming the pointer. A save that stops at any point before the rename leaves the previous publication current; one that stops after it leaves the new one. The generation before the current one stays on disk until the next save, and anything older, with files a stopped save left behind, is removed then.
+
+A store saved by an earlier release needs no rebuild: it loads as it is, and the next ordinary index run that writes the vector index publishes it as a generation. The first such run keeps the old `vectors` and `vectors.meta.json` as the previous publication, and the one after it removes them. A pointer always wins over those two files, so a process still running an earlier release does not see what newer ones publish; restart hosts after upgrading. To go back to an earlier release, copy the current generation's two files to `vectors` and `vectors.meta.json` and remove `vectors.pointer.json`.
+
+When a publication does not load, the first load to notice records it in `vectors.integrity.json`. Every later `index_status`, retrieval call, `ocbi status` and hook pass answers from that record without reading the index again, until the publication changes. `ocbi repair` ([Human CLI](installation.md#human-cli)) reads the publication itself, so it also clears a record that no longer holds.
 
 ### Sharing a store with older servers
 

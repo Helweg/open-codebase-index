@@ -29,7 +29,7 @@ export interface VectorPublication {
   layout: VectorPublicationLayout;
   /**
    * Names one publication: it changes whenever the store's vectors or metadata
-   * are replaced, and stays the same while they are not.
+   * are replaced, by a save or by hand, and stays the same while they are not.
    */
   identity: string;
   /** The generation the pointer names; absent for the other layouts and for a pointer that does not parse. */
@@ -142,13 +142,17 @@ export function inspectVectorPublication(storePath: string): VectorPublication {
       };
     }
     const directory = path.join(getVectorGenerationsPath(storePath), generation);
+    const vectorsPath = path.join(directory, GENERATION_VECTOR_FILE);
+    const metadataPath = path.join(directory, GENERATION_METADATA_FILE);
     return {
       layout: "generation",
-      identity: `generation:${generation}:${fingerprint ?? "-"}`,
+      // A generation's files are never rewritten by a save, but one restored by hand
+      // is a publication to judge again, so their sizes and times are part of the name.
+      identity: `generation:${generation}:${fingerprint ?? "-"}:${statIdentity(vectorsPath)}:${statIdentity(metadataPath)}`,
       generation,
       pointerPath,
-      vectorsPath: path.join(directory, GENERATION_VECTOR_FILE),
-      metadataPath: path.join(directory, GENERATION_METADATA_FILE),
+      vectorsPath,
+      metadataPath,
       vectorCount,
     };
   }

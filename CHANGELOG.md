@@ -7,6 +7,27 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **An interrupted save can no longer leave a store unreadable.** The vector index and its metadata were written in place, one after the other, so a save that stopped in between left a vectors file without its trailer next to metadata from the publication before it, and every later load failed. A save now writes both as a new immutable generation under `vectors.generations/`, checks and syncs it, and publishes it by renaming one pointer file, `vectors.pointer.json`. The previous generation stays until the next save. The rebuild that drops removed chunks and the clear publish the same way. A store saved by an earlier release loads unchanged and moves to generations on its next ordinary index run; no rebuild is needed after upgrading. See [Vector index files](docs/configuration.md#vector-index-files).
+- A forced rebuild of a project-scope store now starts when the store's vector index is broken, instead of failing on the index it was asked to replace.
+
+### Added
+
+- `ocbi repair [--allow-partial] [--json]` rebuilds a vector index that no longer loads from the embeddings stored in the database, without re-embedding. It leaves a readable store untouched, changes nothing when chunks have no stored embedding unless `--allow-partial` accepts that, and names the full rebuild when the embeddings belong to another model.
+- The post-checkout hook's once-a-day pass also checks that the store's vector index and metadata load. With `--stale-notify` a broken store gets a "Repair needed" notice whose Repair action runs `ocbi repair`; the hook never repairs or rebuilds. `OCBI_INTEGRITY_CHECK=0` turns the check off.
+
+### Changed
+
+- A broken vector index is reported at once and by name. A load checks sizes, the trailer and the metadata digest before it hashes the vectors file, and the verdict is recorded once per publication in `vectors.integrity.json`, so later calls and other processes answer from the record instead of reading the index again. `index_status` and the retrieval tools name the store, the broken file, the reason and the `ocbi repair` command instead of the generic "run index_codebase, then retry"; the MCP error keeps the code `INDEX_UNAVAILABLE` and is no longer marked retryable in this case. A retrieval call from any checkout returns the failure immediately instead of waiting up to `indexing.autoIndexWaitMs` for a publication that cannot come.
+- `ocbi status` exits 2 when the store it reports on cannot be read (a broken vector index or metadata file, or an unreadable database). The text and JSON on stdout are unchanged, and a readable store still exits 0 whether or not it is indexed. Scripts that only parse the output are unaffected; scripts that test the exit code now see the failure.
+- An ordinary index run stops with the same message when the vector index is broken, instead of failing later or writing over it.
+- The post-checkout hook does not refresh a store while its current vector publication is recorded as broken: it logs one `== skipped` line per checkout with the repair command, and refreshes again once the publication changes. Busy stores are handled as before.
+
+### Upgrade notes
+
+- Processes still running an earlier release read only the old `vectors` and `vectors.meta.json`, which newer processes stop updating, so restart hosts after upgrading. To return to an earlier release, copy the current generation's two files to those names and remove `vectors.pointer.json`.
+
 ## [0.38.2-gd.11] - 2026-11-24
 
 Fork release on top of 0.38.2-gd.10. Not published to npm; the GitHub release ships native binaries for linux-x64-gnu (glibc 2.35 or newer) and darwin-arm64, built by GitHub Actions.

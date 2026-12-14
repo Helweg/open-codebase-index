@@ -90,7 +90,8 @@ describe("vector publication", () => {
       const publication = inspectVectorPublication(storePath);
       expect(publication.layout).toBe("generation");
       expect(publication.generation).toBe("g-1");
-      expect(publication.identity).toBe("generation:g-1:00ff");
+      // Neither file of the generation exists here.
+      expect(publication.identity).toBe("generation:g-1:00ff:-:-");
       expect(publication.vectorCount).toBe(7);
       expect(publication.vectorsPath).toBe(path.join(getVectorGenerationsPath(storePath), "g-1", "vectors"));
       expect(publication.metadataPath).toBe(path.join(getVectorGenerationsPath(storePath), "g-1", "vectors.meta.json"));

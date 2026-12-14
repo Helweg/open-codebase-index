@@ -8,6 +8,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parseConfig } from "../src/config/schema.js";
 import { readFailedBatchRecords } from "../src/indexer/failed-state-persistence.js";
 import { Indexer } from "../src/indexer/index.js";
+import { inspectVectorPublication } from "../src/indexer/vector-publication.js";
 import { Database, hashContent } from "../src/native/index.js";
 
 function writeSourceFile(filePath: string, functionNames: string[]): void {
@@ -219,7 +220,7 @@ describe("indexer checkpoint resume", () => {
       after.close();
     }
 
-    expect(fs.existsSync(path.join(indexDir, "vectors"))).toBe(true);
+    expect(inspectVectorPublication(path.join(indexDir, "vectors")).layout).toBe("generation");
 
     const callsAfterRun1 = fetchSpy.mock.calls.length;
     const run1EmbeddedTexts = countEmbeddedTexts(fetchSpy, 0);
@@ -467,7 +468,7 @@ describe("indexer checkpoint resume", () => {
     // A crashed clear wipes the store and inverted index before the hash cache
     // (clearIndexUnlocked order): simulate that partial state so the next run
     // would otherwise skip every file against an empty store.
-    for (const artifact of ["vectors", "vectors.usearch", "vectors.meta.json", "inverted-index.json"]) {
+    for (const artifact of ["vectors", "vectors.usearch", "vectors.meta.json", "vectors.pointer.json", "vectors.generations", "inverted-index.json"]) {
       fs.rmSync(path.join(indexDir, artifact), { recursive: true, force: true });
     }
 
