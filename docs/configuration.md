@@ -133,7 +133,7 @@ A save writes a complete new generation, checks it, syncs it to disk, and then p
 
 A store saved by an earlier release needs no rebuild: it loads as it is, and the next ordinary index run that writes the vector index publishes it as a generation. The first such run keeps the old `vectors` and `vectors.meta.json` as the previous publication, and the one after it removes them. A pointer always wins over those two files, so a process still running an earlier release does not see what newer ones publish; restart hosts after upgrading. To go back to an earlier release, copy the current generation's two files to `vectors` and `vectors.meta.json` and remove `vectors.pointer.json`.
 
-When a publication does not load, the first load to notice records it in `vectors.integrity.json`. Every later `index_status`, retrieval call, `ocbi status` and hook pass answers from that record without reading the index again, until the publication changes. `ocbi repair` ([Human CLI](installation.md#human-cli)) reads the publication itself, so it also clears a record that no longer holds.
+When a publication does not load, the first load to notice records it in `vectors.integrity.json`. Every later `index_status`, retrieval call, `ocbi status` and hook pass answers from that record without reading the index again, until the publication changes. `ocbi repair` ([Human CLI](installation.md#human-cli)) reads the publication itself, so it also clears a record that no longer holds. A pointer whose `version` this release does not read was written by another release: it is reported as unreadable, not as broken, and neither an index run nor the repair writes over it.
 
 ### Sharing a store with older servers
 

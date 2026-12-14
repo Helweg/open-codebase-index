@@ -272,8 +272,9 @@ impl VectorStoreInner {
 
     /// Whether the file ends with a well-formed trailer, whatever binding it carries.
     fn has_binding_trailer(index_path: &Path) -> io::Result<bool> {
-        let length =
-            METADATA_BINDING_PREFIX.len() + METADATA_BINDING_HEX_LEN + METADATA_BINDING_SUFFIX.len();
+        let length = METADATA_BINDING_PREFIX.len()
+            + METADATA_BINDING_HEX_LEN
+            + METADATA_BINDING_SUFFIX.len();
         let Some(tail) = read_tail(index_path, length)? else {
             return Ok(false);
         };
@@ -671,7 +672,8 @@ impl VectorStoreInner {
             .ok()
             .flatten()
             .and_then(|bytes| serde_json::from_slice::<PublicationManifest>(&bytes).ok());
-        let Some(published) = published.filter(|manifest| manifest.generation == current.generation)
+        let Some(published) =
+            published.filter(|manifest| manifest.generation == current.generation)
         else {
             return;
         };
@@ -804,22 +806,39 @@ impl VectorStoreInner {
     }
 
     fn parse_pointer(pointer_path: &Path, bytes: &[u8]) -> LoadResult<PublicationManifest> {
-        let manifest: PublicationManifest = serde_json::from_slice(bytes).map_err(|error| {
+        let unparseable = |error: serde_json::Error| {
             integrity(
                 "pointer",
                 "unparseable",
                 pointer_path,
                 format!("Vector publication pointer is not valid: {error}"),
             )
-        })?;
-        if manifest.format != PUBLICATION_FORMAT || manifest.version != PUBLICATION_VERSION {
+        };
+        let value: serde_json::Value = serde_json::from_slice(bytes).map_err(unparseable)?;
+
+        // A pointer of this format in another version was written by another
+        // release. It is not broken, and a repair by this release must not
+        // replace it, so it is no integrity failure.
+        let format = value.get("format").and_then(serde_json::Value::as_str);
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        if format == Some(PUBLICATION_FORMAT) && version != Some(u64::from(PUBLICATION_VERSION)) {
+            return Err(LoadError::Other(anyhow!(
+                "Vector publication pointer {} has version {}; this release reads version {}. Use the release that wrote it",
+                pointer_path.display(),
+                version.map_or_else(|| "unknown".to_string(), |version| version.to_string()),
+                PUBLICATION_VERSION
+            )));
+        }
+
+        let manifest: PublicationManifest = serde_json::from_value(value).map_err(unparseable)?;
+        if manifest.format != PUBLICATION_FORMAT {
             return Err(integrity(
                 "pointer",
-                "unsupported-version",
+                "unparseable",
                 pointer_path,
                 format!(
-                    "Vector publication pointer has format {} version {}; this release reads {} version {}",
-                    manifest.format, manifest.version, PUBLICATION_FORMAT, PUBLICATION_VERSION
+                    "Vector publication pointer has format {}; this release reads {}",
+                    manifest.format, PUBLICATION_FORMAT
                 ),
             ));
         }
@@ -925,8 +944,8 @@ impl VectorStoreInner {
         let vector_path_str = vector_path
             .to_str()
             .ok_or_else(|| anyhow!("Index path contains invalid UTF-8: {:?}", vector_path))?;
-        let vector_fingerprint = xxhash_file(vector_path_str).map_err(|error| {
-            match error.downcast::<io::Error>() {
+        let vector_fingerprint =
+            xxhash_file(vector_path_str).map_err(|error| match error.downcast::<io::Error>() {
                 Ok(error) => io_load_error(
                     "vectors",
                     &vector_path,
@@ -934,8 +953,7 @@ impl VectorStoreInner {
                     "Vector publication is incomplete: the current generation has no vectors file",
                 ),
                 Err(error) => LoadError::Other(error),
-            }
-        })?;
+            })?;
         if vector_fingerprint != manifest.vector_fingerprint {
             return Err(integrity(
                 "vectors",
@@ -947,7 +965,11 @@ impl VectorStoreInner {
         Ok(metadata_json)
     }
 
-    fn load_generation(&self, pointer_path: &Path, pointer: &[u8]) -> LoadResult<LoadedPublication> {
+    fn load_generation(
+        &self,
+        pointer_path: &Path,
+        pointer: &[u8],
+    ) -> LoadResult<LoadedPublication> {
         let manifest = Self::parse_pointer(pointer_path, pointer)?;
         let directory = self.generations_path().join(&manifest.generation);
         let metadata_json = Self::verify_generation_files(&directory, &manifest)?;
@@ -1361,7 +1383,10 @@ mod tests {
         assert_eq!(manifest.format, PUBLICATION_FORMAT);
         assert_eq!(manifest.vector_count, 1);
         assert_eq!(manifest.previous_generation, None);
-        assert_eq!(generation_dirs(dir.path()), vec![manifest.generation.clone()]);
+        assert_eq!(
+            generation_dirs(dir.path()),
+            vec![manifest.generation.clone()]
+        );
 
         let mut reader = store_at(dir.path());
         reader.load_strict().unwrap();
@@ -1406,14 +1431,20 @@ mod tests {
         reader.load_strict().unwrap();
         assert_eq!(reader.count(), 1);
         assert!(!dir.path().join("vectors.pointer.json").exists());
-        assert_eq!(fs::read(dir.path().join("vectors")).unwrap(), legacy_vectors);
+        assert_eq!(
+            fs::read(dir.path().join("vectors")).unwrap(),
+            legacy_vectors
+        );
 
         let mut writer = store_at(dir.path());
         writer.load().unwrap();
         writer.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
         writer.save().unwrap();
         // The legacy pair is the first generation's previous publication.
-        assert_eq!(fs::read(dir.path().join("vectors")).unwrap(), legacy_vectors);
+        assert_eq!(
+            fs::read(dir.path().join("vectors")).unwrap(),
+            legacy_vectors
+        );
         assert_eq!(pointer_of(dir.path()).previous_generation, None);
         let mut reader = store_at(dir.path());
         reader.load_strict().unwrap();
@@ -1522,7 +1553,10 @@ mod tests {
         let mut reader = store_at(dir.path());
         reader.load_strict().unwrap();
         assert_eq!(reader.count(), 3);
-        assert_eq!(pointer_of(dir.path()).previous_generation, Some(second.clone()));
+        assert_eq!(
+            pointer_of(dir.path()).previous_generation,
+            Some(second.clone())
+        );
 
         let mut writer = store_at(dir.path());
         writer.load().unwrap();
@@ -1553,7 +1587,10 @@ mod tests {
         fs::remove_dir_all(&pointer).unwrap();
         fs::write(&pointer, pointer_bytes).unwrap();
 
-        assert_eq!(generation_dirs(dir.path()), vec![published.generation.clone()]);
+        assert_eq!(
+            generation_dirs(dir.path()),
+            vec![published.generation.clone()]
+        );
         let mut reader = store_at(dir.path());
         reader.load_strict().unwrap();
         assert_eq!(reader.get_all_keys(), vec!["a".to_string()]);
@@ -1578,7 +1615,11 @@ mod tests {
                     let path = current_generation_file(dir, GENERATION_VECTOR_FILE);
                     let mut bytes = fs::read(&path).unwrap();
                     let length = bytes.len();
-                    bytes[length - 2] = if bytes[length - 2] == b'0' { b'1' } else { b'0' };
+                    bytes[length - 2] = if bytes[length - 2] == b'0' {
+                        b'1'
+                    } else {
+                        b'0'
+                    };
                     fs::write(&path, bytes).unwrap();
                 }),
             ),
@@ -1631,19 +1672,6 @@ mod tests {
                 "unparseable",
                 Box::new(|dir: &Path| {
                     fs::write(dir.join("vectors.pointer.json"), b"{").unwrap();
-                }),
-            ),
-            (
-                "pointer",
-                "unsupported-version",
-                Box::new(|dir: &Path| {
-                    let mut manifest = pointer_of(dir);
-                    manifest.version = PUBLICATION_VERSION + 1;
-                    fs::write(
-                        dir.join("vectors.pointer.json"),
-                        serde_json::to_vec(&manifest).unwrap(),
-                    )
-                    .unwrap();
                 }),
             ),
             (
@@ -1760,6 +1788,30 @@ mod tests {
     }
 
     #[test]
+    fn a_pointer_of_another_version_is_unreadable_but_not_broken() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+
+        // A later release may add fields this one cannot name, so the pointer
+        // is rewritten as loose JSON rather than through the manifest type.
+        let pointer_path = dir.path().join("vectors.pointer.json");
+        let mut pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(&pointer_path).unwrap()).unwrap();
+        pointer["version"] = serde_json::json!(PUBLICATION_VERSION + 1);
+        pointer.as_object_mut().unwrap().remove("vectorBytes");
+        fs::write(&pointer_path, serde_json::to_vec(&pointer).unwrap()).unwrap();
+
+        let mut reader = store_at(dir.path());
+        let error = reader.load_strict().unwrap_err().to_string();
+        assert!(error.contains("this release reads version 1"), "{error}");
+        assert_eq!(reader.integrity_failure(), None);
+        assert!(reader.load().is_err());
+        assert_eq!(reader.integrity_failure(), None);
+    }
+
+    #[test]
     fn a_successful_load_forgets_the_last_failure() {
         let dir = tempdir().unwrap();
         let mut store = store_at(dir.path());
@@ -1822,10 +1874,14 @@ mod tests {
 
         // The reader read the first pointer, then two publications removed its generation.
         let reader = store_at(dir.path());
-        let stale = reader.load_generation(&dir.path().join("vectors.pointer.json"), &first_pointer);
+        let stale =
+            reader.load_generation(&dir.path().join("vectors.pointer.json"), &first_pointer);
         assert!(matches!(
             stale,
-            Err(LoadError::Integrity(IntegrityFailure { reason: "missing", .. }))
+            Err(LoadError::Integrity(IntegrityFailure {
+                reason: "missing",
+                ..
+            }))
         ));
         assert!(!dir
             .path()

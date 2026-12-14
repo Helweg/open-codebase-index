@@ -17,6 +17,11 @@ import {
   resetKnownVectorIntegrityFailuresForTests,
 } from "../src/indexer/vector-publication.js";
 import { Database, VectorStore } from "../src/native/index.js";
+import {
+  configureAutoIndex,
+  resetAutoIndexCoordinatorsForTests,
+  waitForAutoIndexForRetrieval,
+} from "../src/utils/auto-index.js";
 
 const DIMENSIONS = 8;
 
@@ -63,6 +68,7 @@ describe("vector index integrity", () => {
   });
 
   afterEach(async () => {
+    await resetAutoIndexCoordinatorsForTests();
     await Promise.all(indexers.map((indexer) => indexer.close()));
     databases.forEach((database) => database.close());
     indexers = [];
@@ -213,6 +219,37 @@ describe("vector index integrity", () => {
       expect(freshness.reason).toBe("unreadable");
       expect(freshness.integrity?.reason).toBe("trailer-missing");
       expect(freshness.message).toContain("ocbi repair");
+    });
+
+    it("fails an automatic-index retrieval at once, however long it may wait for a writer", async () => {
+      const config = parseConfig({
+        embeddingProvider: "custom",
+        customProvider: { baseUrl: "http://localhost:11434/v1", model: "mock-8d", dimensions: DIMENSIONS },
+        scope: "project",
+        indexing: {
+          watchFiles: false,
+          autoIndex: true,
+          autoIndexWaitMs: 360_000,
+          requireProjectMarker: false,
+          retries: 0,
+          retryDelayMs: 1,
+        },
+      });
+      const indexer = new Indexer(tempDir, config, "opencode");
+      indexers.push(indexer);
+      configureAutoIndex(tempDir, "opencode", config, () => indexer);
+
+      const startedAt = Date.now();
+      const result = await waitForAutoIndexForRetrieval(tempDir, "opencode");
+      expect(Date.now() - startedAt).toBeLessThan(20_000);
+      expect(result).toMatchObject({ ready: false });
+      expect(result.integrity?.reason, result.text).toBe("trailer-missing");
+      expect(result.text).toContain(`vectors file ${storePath} (trailer-missing)`);
+      expect(result.text).toContain("ocbi repair");
+
+      // Nothing was indexed or embedded on the way.
+      expect(fetchSpy.mock.calls.length).toBe(embedCalls);
+      expect(inspectVectorPublication(storePath).layout).toBe("legacy");
     });
 
     it("records the verdict once and answers later readers from the record", async () => {
@@ -402,6 +439,31 @@ describe("vector index integrity", () => {
     expect((await createIndexer().getStatus()).indexed).toBe(true);
   });
 
+  it("repairs a generation whose vectors file was damaged", async () => {
+    const { keys, embedCalls } = await indexProject();
+    const publication = inspectVectorPublication(storePath);
+    const content = fs.readFileSync(publication.vectorsPath);
+    content[Math.floor(content.length / 2)] ^= 0xff;
+    fs.writeFileSync(publication.vectorsPath, content);
+
+    const status = await createIndexer().getStatus();
+    expect(status.readIssues?.[0]?.integrity).toMatchObject({
+      artifact: "vectors",
+      reason: "fingerprint-mismatch",
+      artifactPath: publication.vectorsPath,
+    });
+    await closeAll();
+
+    const result = await createIndexer().repairVectorStore();
+    expect(result.outcome).toBe("repaired");
+    expect(result.restoredChunks).toBe(keys.length);
+    expect(fetchSpy.mock.calls.length).toBe(embedCalls);
+    await closeAll();
+    expect(inspectVectorPublication(storePath).generation).not.toBe(publication.generation);
+    expect(storedKeys()).toEqual(keys);
+    expect((await createIndexer().getStatus()).indexed).toBe(true);
+  });
+
   it("names a pointer that does not parse", async () => {
     await indexProject();
     fs.writeFileSync(getVectorPointerPath(storePath), "{ half a poin");
@@ -414,6 +476,28 @@ describe("vector index integrity", () => {
     expect(result.outcome).toBe("repaired");
     await closeAll();
     expect((await createIndexer().getStatus()).indexed).toBe(true);
+  });
+
+  it("does not call a pointer written by a later release broken, and does not repair over it", async () => {
+    await indexProject();
+    const pointerPath = getVectorPointerPath(storePath);
+    const pointer = JSON.parse(fs.readFileSync(pointerPath, "utf-8")) as Record<string, unknown>;
+    const later = JSON.stringify({ ...pointer, version: 2, layout: "something newer" });
+    fs.writeFileSync(pointerPath, later);
+
+    const status = await createIndexer().getStatus();
+    expect(status.indexed).toBe(false);
+    const issue = status.readIssues?.find((entry) => entry.component === "vectors");
+    expect(issue?.blocking).toBe(true);
+    expect(issue?.integrity).toBeUndefined();
+    expect(status.warning).toContain("this release reads version 1");
+    expect(readVectorIntegrityRecord(storePath)).toBeNull();
+    await closeAll();
+
+    await expect(createIndexer().repairVectorStore()).rejects.toThrow(/this release reads version 1/);
+    await closeAll();
+    await expect(createIndexer().index()).rejects.toThrow(/this release reads version 1/);
+    expect(fs.readFileSync(pointerPath, "utf-8")).toBe(later);
   });
 
   it("has nothing to repair in a structural index", async () => {
