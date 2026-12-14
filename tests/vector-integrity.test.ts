@@ -535,6 +535,31 @@ describe("vector index integrity", () => {
     expect(repaired.readIssues ?? []).toEqual([]);
   });
 
+  it.skipIf(process.getuid?.() === 0)("reports a store whose generations cannot be read as unreadable, not as empty or broken", async () => {
+    await indexProject();
+    fs.rmSync(getVectorPointerPath(storePath));
+    const generations = getVectorGenerationsPath(storePath);
+    fs.chmodSync(generations, 0o311);
+    try {
+      const status = await createIndexer().getStatus();
+      expect(status.indexed).toBe(false);
+      const issue = status.readIssues?.find((entry) => entry.component === "vectors");
+      expect(issue?.blocking).toBe(true);
+      // Nothing is known to be broken, so nothing is recorded as broken.
+      expect(issue?.integrity).toBeUndefined();
+      expect(readVectorIntegrityRecord(storePath)).toBeNull();
+      await closeAll();
+      await expect(createIndexer().index()).rejects.toThrow();
+      await closeAll();
+    } finally {
+      fs.chmodSync(generations, 0o755);
+    }
+    expect(fs.existsSync(getVectorPointerPath(storePath))).toBe(false);
+
+    const status = await createIndexer().getStatus();
+    expect(status.readIssues?.[0]?.integrity).toMatchObject({ artifact: "pointer", reason: "missing" });
+  });
+
   it("notices an edited pointer in a reader that already loaded the index, and a restored one everywhere", async () => {
     await indexProject();
     const pointerPath = getVectorPointerPath(storePath);
@@ -810,6 +835,34 @@ describe("vector index integrity", () => {
         // The clear is still there for the index run that finishes it.
         expect(recoveryMarkers()).toHaveLength(1);
         expect((await createIndexer().repairVectorStore()).outcome).toBe("unsupported");
+        expect(recoveryMarkers()).toHaveLength(1);
+      });
+
+      it("names the marker to inspect when no index run finishes the clear either", async () => {
+        // A forced rebuild of a release before clears recorded their state, stopped in its clearing phase.
+        const ownerPath = path.join(indexPath, "indexing.lock", "owner.json");
+        const owner = JSON.parse(fs.readFileSync(ownerPath, "utf-8")) as Record<string, unknown>;
+        delete owner.clearRecovery;
+        delete owner.recoveryProtocolVersion;
+        fs.writeFileSync(ownerPath, JSON.stringify({ ...owner, operation: "force-index" }));
+        fs.writeFileSync(path.join(indexPath, "force-index-phase"), "clearing");
+
+        const result = await createIndexer().repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain("Nothing was changed");
+        expect(result.message).toContain("An index run does not finish it either");
+        expect(result.message).toContain("retained for manual inspection");
+        expect(result.message).toContain(`ocbi unlock --host opencode --project ${tempDir}`);
+        expect(result.message).not.toContain("ocbi index");
+        await closeAll();
+
+        // The index run it does not send the user to refuses for the same reason.
+        const refused = await createIndexer().index().then(() => null, (error: unknown) => error);
+        expect(refused).toBeInstanceOf(Error);
+        expect(result.message).toContain((refused as Error).message);
+        await closeAll();
+        expect(fs.readFileSync(getVectorPointerPath(storePath), "utf-8")).toBe(pointer);
+        expect(storedKeys()).toEqual(keys);
         expect(recoveryMarkers()).toHaveLength(1);
       });
 

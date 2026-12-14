@@ -886,6 +886,9 @@ const INDEX_METADATA_VERSION = "1";
 const PROJECT_PATH_STORAGE_VERSION = "2";
 const GLOBAL_PATH_STORAGE_VERSION = "1";
 const EMBEDDING_STRATEGY_VERSION = "2";
+const INHERITED_INDEX_RECOVERY_REFUSAL =
+  "Interrupted indexing recovery is unsafe while using an inherited worktree index. " +
+  "Run index_codebase with force=true to create a local project index boundary.";
 const JAVASCRIPT_PARSER_VERSION = "3";
 const SWIFT_PARSER_VERSION = "2";
 const METAL_PARSER_VERSION = "1";
@@ -3043,8 +3046,10 @@ export class Indexer {
     setIndexLockClearRecoveryState(this.requireActiveLease(), null);
   }
 
-  private matchesCurrentClearRecoveryConfiguration(recovery: IndexLockClearRecoveryState): boolean {
-    const configuredProviderInfo = this.configuredProviderInfo;
+  private matchesClearRecoveryConfiguration(
+    recovery: IndexLockClearRecoveryState,
+    configuredProviderInfo: ConfiguredProviderInfo | null,
+  ): boolean {
     return configuredProviderInfo !== null
       && recovery.embeddingProvider === configuredProviderInfo.provider
       && recovery.embeddingModel === configuredProviderInfo.modelInfo.model
@@ -3065,6 +3070,38 @@ export class Indexer {
       || (owner.operation === "clear" && owner.recoveryProtocolVersion !== 1);
   }
 
+  /**
+   * Why no index run recovers this interrupted owner by itself, or null when
+   * the next one does. The writer stops with it; the repair repeats it.
+   */
+  private getInterruptedRecoveryRefusal(
+    owner: IndexLockOwner,
+    providerInfo: ConfiguredProviderInfo | null = this.configuredProviderInfo,
+  ): string | null {
+    if (this.hasUnknownLegacyForceIndexClear(owner)) {
+      return `Cannot automatically recover interrupted force-index ${owner.token}: ` +
+        "the legacy clearing phase ownership is unknown. The recovery marker was retained for manual inspection.";
+    }
+    if (this.config.scope !== "global") {
+      return this.canRecoverInterruptedProjectIndex() ? null : INHERITED_INDEX_RECOVERY_REFUSAL;
+    }
+    if (owner.operation === "clear" && owner.clearRecovery === undefined && owner.recoveryProtocolVersion !== 1) {
+      return `Cannot automatically recover interrupted global clear ${owner.token}: ` +
+        "the originating recovery state is unknown. The recovery marker was retained for manual inspection.";
+    }
+    if (owner.clearRecovery === undefined) return null;
+    if (!owner.projectRoot || !owner.scopedRoots || owner.scopedRoots.length === 0) {
+      return `Cannot automatically recover interrupted global clear ${owner.token}: ` +
+        "the originating project scope is unknown. The recovery marker was retained for manual inspection.";
+    }
+    if (!this.matchesClearRecoveryConfiguration(owner.clearRecovery, providerInfo)) {
+      return `Cannot automatically recover interrupted global clear ${owner.token}: ` +
+        "the current embedding configuration does not match the originating lease. " +
+        "The recovery marker was retained; retry from the originating project with matching settings.";
+    }
+    return null;
+  }
+
   private async recoverFromInterruptedIndexingUnlocked(owners: readonly IndexLockOwner[]): Promise<void> {
     for (const owner of owners) {
       this.logger.warn("Detected interrupted indexing session, recovering...", {
@@ -3083,36 +3120,9 @@ export class Indexer {
         compatibilityDecision: IndexLockClearRecoveryState["compatibilityDecision"];
       }> = [];
       for (const owner of owners) {
-        if (this.hasUnknownLegacyForceIndexClear(owner)) {
-          throw new Error(
-            `Cannot automatically recover interrupted force-index ${owner.token}: ` +
-            "the legacy clearing phase ownership is unknown. The recovery marker was retained for manual inspection."
-          );
-        }
-        if (
-          owner.operation === "clear"
-          && owner.clearRecovery === undefined
-          && owner.recoveryProtocolVersion !== 1
-        ) {
-          throw new Error(
-            `Cannot automatically recover interrupted global clear ${owner.token}: ` +
-            "the originating recovery state is unknown. The recovery marker was retained for manual inspection."
-          );
-        }
-        if (owner.clearRecovery === undefined) continue;
-        if (!owner.projectRoot || !owner.scopedRoots || owner.scopedRoots.length === 0) {
-          throw new Error(
-            `Cannot automatically recover interrupted global clear ${owner.token}: ` +
-            "the originating project scope is unknown. The recovery marker was retained for manual inspection."
-          );
-        }
-        if (!this.matchesCurrentClearRecoveryConfiguration(owner.clearRecovery)) {
-          throw new Error(
-            `Cannot automatically recover interrupted global clear ${owner.token}: ` +
-            "the current embedding configuration does not match the originating lease. " +
-            "The recovery marker was retained; retry from the originating project with matching settings."
-          );
-        }
+        const refusal = this.getInterruptedRecoveryRefusal(owner);
+        if (refusal) throw new Error(refusal);
+        if (owner.clearRecovery === undefined || !owner.projectRoot || !owner.scopedRoots) continue;
         clearScopes.push({
           projectRoot: owner.projectRoot,
           scopedRoots: owner.scopedRoots,
@@ -4623,10 +4633,7 @@ export class Indexer {
 
       // Interrupted recovery remains entirely under the writer lease.
       if (recoveredOwners.length > 0 && this.config.scope === "project" && !this.canRecoverInterruptedProjectIndex()) {
-        throw new Error(
-          "Interrupted indexing recovery is unsafe while using an inherited worktree index. " +
-          "Run index_codebase with force=true to create a local project index boundary."
-        );
+        throw new Error(INHERITED_INDEX_RECOVERY_REFUSAL);
       }
       for (const recoveredOwner of recoveredOwners) {
         recoverLeaseArtifacts(this.indexPath, recoveredOwner, [
@@ -4635,14 +4642,9 @@ export class Indexer {
         ]);
       }
       if (recoveredOwners.length > 0 && this.config.scope === "project") {
-        const unknownLegacyForceIndex = recoveredOwners.find(
-          (owner) => this.hasUnknownLegacyForceIndexClear(owner),
-        );
-        if (unknownLegacyForceIndex) {
-          throw new Error(
-            `Cannot automatically recover interrupted force-index ${unknownLegacyForceIndex.token}: ` +
-            "the legacy clearing phase ownership is unknown. The recovery marker was retained for manual inspection."
-          );
+        for (const recoveredOwner of recoveredOwners) {
+          const refusal = this.getInterruptedRecoveryRefusal(recoveredOwner);
+          if (refusal) throw new Error(refusal);
         }
         if (recoveredOwners.some((owner) => this.recoveryFinishesClear(owner))) {
           await this.resetLocalIndexArtifacts();
@@ -8455,19 +8457,25 @@ export class Indexer {
         // A writer resets a project store whose database is corrupt. The repair reads the store
         // itself first: a vector index that loads is left as it is without a writer ever
         // initializing, and an unreadable database stops the repair before anything changes.
-        await this.probeStoreForVectorRepair(result);
+        const providerInfo = await this.probeStoreForVectorRepair(result);
         // Finishing an interrupted clear removes what is indexed. That is an index run's to do:
         // the repair stops, and its failure leaves the interrupted owner's marker for that run.
-        const interruptedClear = recoveredOwners.find(
+        const interruptedClears = recoveredOwners.filter(
           (owner) => this.recoveryFinishesClear(owner) || this.hasUnknownLegacyForceIndexClear(owner),
         );
-        if (interruptedClear) {
-          const indexCommand = ["ocbi", "index", "--host", this.host, "--project", this.projectRoot]
+        if (interruptedClears.length > 0) {
+          const refused = interruptedClears
+            .map((owner) => ({ owner, refusal: this.getInterruptedRecoveryRefusal(owner, providerInfo) }))
+            .find(({ refusal }) => refusal !== null);
+          const { owner, refusal } = refused ?? { owner: interruptedClears[0], refusal: null };
+          const command = (name: string): string => ["ocbi", name, "--host", this.host, "--project", this.projectRoot]
             .map(quoteShellWord).join(" ");
           throw new VectorRepairBlockedError(
-            `An earlier ${interruptedClear.operation} of this store (pid ${interruptedClear.pid}) stopped while it was clearing the index, ` +
+            `An earlier ${owner.operation} of this store (pid ${owner.pid}) stopped while it was clearing the index, ` +
             "and a repair does not finish a clear. Nothing was changed. " +
-            `The next index run finishes it and indexes the project again: \`${indexCommand}\`.`,
+            (refusal
+              ? `An index run does not finish it either. ${refusal} \`${command("unlock")}\` shows the lock and the markers that block the next run.`
+              : `The next index run finishes it and indexes the project again: \`${command("index")}\`.`),
           );
         }
         // An interrupted writer's other leftovers are a writer's to recover, whatever the vectors say.
@@ -8509,7 +8517,7 @@ export class Indexer {
    * nothing but the integrity record. Notes a broken publication in `result`,
    * and throws when the database gives the repair nothing to work with.
    */
-  private async probeStoreForVectorRepair(result: VectorRepairResult): Promise<void> {
+  private async probeStoreForVectorRepair(result: VectorRepairResult): Promise<ConfiguredProviderInfo> {
     const providerInfo = await resolveConfiguredEmbeddingProvider(this.config);
     if (!providerInfo) {
       throw new Error(
@@ -8535,7 +8543,7 @@ export class Indexer {
     const rebuildCommand = ["ocbi", "index", "--force", "--host", this.host, "--project", this.projectRoot]
       .map(quoteShellWord).join(" ");
     if (!existsSync(dbPath)) {
-      if (!broken) return;
+      if (!broken) return providerInfo;
       throw new VectorRepairBlockedError(
         `The store has no index database (${dbPath}), so there are no stored embeddings to rebuild the vector index from. ` +
         `Nothing was changed. Rebuild the store, which re-embeds every file: \`${rebuildCommand}\`.`,
@@ -8555,6 +8563,7 @@ export class Indexer {
       );
     }
     database.close();
+    return providerInfo;
   }
 
   private async rebuildBrokenVectorStore(

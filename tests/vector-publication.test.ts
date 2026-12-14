@@ -158,6 +158,32 @@ describe("vector publication", () => {
       expect(inspectVectorPublication(storePath).identity.startsWith("generation:g-1:")).toBe(true);
     });
 
+    it.skipIf(process.getuid?.() === 0)("does not take generations it cannot read for a store without a publication", () => {
+      const generations = getVectorGenerationsPath(storePath);
+      fs.mkdirSync(path.join(generations, "g-1"), { recursive: true });
+      expect(inspectVectorPublication(storePath).identity.startsWith("pointer-missing:")).toBe(true);
+
+      // Not listable: whether a generation was published is not known, and that is not "absent".
+      fs.chmodSync(generations, 0o311);
+      try {
+        const unreadable = inspectVectorPublication(storePath);
+        expect(unreadable.layout).toBe("generation");
+        expect(unreadable.identity.startsWith("generations-unreadable:")).toBe(true);
+        expect(unreadable.generation).toBeUndefined();
+      } finally {
+        fs.chmodSync(generations, 0o755);
+      }
+
+      // Listable, but a generation that does not say whether it still holds its pointer.
+      fs.chmodSync(path.join(generations, "g-1"), 0o000);
+      try {
+        expect(inspectVectorPublication(storePath).identity.startsWith("generations-unreadable:")).toBe(true);
+      } finally {
+        fs.chmodSync(path.join(generations, "g-1"), 0o755);
+      }
+      expect(inspectVectorPublication(storePath).identity.startsWith("pointer-missing:")).toBe(true);
+    });
+
     it("names a pointer that does not parse, or names a generation outside its directory, by the pointer file", () => {
       for (const content of ["{ not json", "[]", JSON.stringify({ generation: "../escape" }), JSON.stringify({ generation: 3 })]) {
         fs.writeFileSync(getVectorPointerPath(storePath), content);

@@ -110,17 +110,27 @@ export function getVectorStoreArtifactPaths(storePath: string): string[] {
   ];
 }
 
-/** Whether a generation of this store has been published: the rename that publishes one takes its pointer out of it. */
-function hasPublishedGeneration(generationsPath: string): boolean {
+/**
+ * Whether a generation of this store has been published: the rename that
+ * publishes one takes its pointer out of it. Only a directory or file that is
+ * not there counts as absent; one that cannot be read leaves the answer open.
+ */
+function inspectGenerations(generationsPath: string): "published" | "unpublished" | "unreadable" {
   let entries: fs.Dirent[];
   try {
     entries = fs.readdirSync(generationsPath, { withFileTypes: true });
-  } catch {
-    return false;
+  } catch (error: unknown) {
+    return getErrorCode(error) === "ENOENT" ? "unpublished" : "unreadable";
   }
-  return entries.some((entry) => entry.isDirectory()
-    && GENERATION_ID_PATTERN.test(entry.name)
-    && !fs.existsSync(path.join(generationsPath, entry.name, PENDING_POINTER_FILE)));
+  for (const entry of entries) {
+    if (!entry.isDirectory() || !GENERATION_ID_PATTERN.test(entry.name)) continue;
+    try {
+      fs.statSync(path.join(generationsPath, entry.name, PENDING_POINTER_FILE));
+    } catch (error: unknown) {
+      return getErrorCode(error) === "ENOENT" ? "published" : "unreadable";
+    }
+  }
+  return "unpublished";
 }
 
 /**
@@ -195,11 +205,13 @@ function inspectVectorPublicationOnce(storePath: string, settled = false): Vecto
   }
 
   const generationsPath = getVectorGenerationsPath(storePath);
-  if (hasPublishedGeneration(generationsPath)) {
+  const generations = inspectGenerations(generationsPath);
+  if (generations !== "unpublished") {
     if (!settled && fs.existsSync(pointerPath)) return null;
     return {
       layout: "generation",
-      identity: `pointer-missing:${statIdentity(generationsPath)}`,
+      // Generations that cannot be read are not known to be empty: the load says what is wrong.
+      identity: `${generations === "published" ? "pointer-missing" : "generations-unreadable"}:${statIdentity(generationsPath)}`,
       pointerPath,
       vectorsPath: pointerPath,
       metadataPath: pointerPath,

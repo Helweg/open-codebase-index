@@ -24,6 +24,7 @@ const METADATA_BINDING_HEX_LEN: usize = 16;
 //   <store>.generations/<id>/vectors.meta.json    keys and chunk metadata
 //   <store>.generations/<id>/pointer.pending      its pointer, until it is published
 //   <store>.generations/.staging-<id>/            a generation being written
+//   <store>.generations/.removed-<id>/            a generation `clear` is removing
 // Publishing renames a generation's `pointer.pending` to the pointer, so the
 // one rename that makes it current also leaves its directory without one: a
 // generation directory without `pointer.pending` has been published.
@@ -34,6 +35,7 @@ const POINTER_SUFFIX: &str = ".pointer.json";
 const GENERATIONS_SUFFIX: &str = ".generations";
 const STAGING_PREFIX: &str = ".staging-";
 const PENDING_POINTER_FILE: &str = "pointer.pending";
+const REMOVED_PREFIX: &str = ".removed-";
 const GENERATION_VECTOR_FILE: &str = "vectors";
 const GENERATION_METADATA_FILE: &str = "vectors.meta.json";
 const PUBLICATION_FORMAT: &str = "ocbi-vector-publication";
@@ -1247,10 +1249,45 @@ impl VectorStoreInner {
         Ok(())
     }
 
-    /// Empties the store and removes its publication. Stopped anywhere, it
-    /// leaves the publication whole or the store without one.
+    /// Empties the store and removes its publication. Stopped or failed
+    /// anywhere, it leaves the publication whole or the store without one.
     pub fn clear(&mut self) -> Result<()> {
         self.reset()?;
+
+        // A published generation without a pointer reads as a store that lost
+        // its pointer, so each generation is marked unpublished before the
+        // pointer goes: the pointer still reads until then, and nothing after.
+        // Whatever cannot be listed or marked stops the clear before it removes
+        // anything.
+        let generations_path = self.generations_path();
+        let mut generations: Vec<(PathBuf, PathBuf)> = Vec::new();
+        match fs::read_dir(&generations_path) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry?;
+                    let name = entry.file_name();
+                    let Some(name) = name.to_str().filter(|name| is_generation_id(name)) else {
+                        continue;
+                    };
+                    if entry.file_type()?.is_dir() {
+                        generations.push((
+                            entry.path(),
+                            generations_path.join(format!("{REMOVED_PREFIX}{name}")),
+                        ));
+                    }
+                }
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+        for (generation, _) in &generations {
+            fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(generation.join(PENDING_POINTER_FILE))?
+                .sync_all()?;
+        }
 
         // A pointer outranks the legacy pair, so the pair goes first: removing
         // the pointer first would bring a stale pair back if this stopped here.
@@ -1260,30 +1297,26 @@ impl VectorStoreInner {
         if self.metadata_path.exists() {
             fs::remove_file(&self.metadata_path)?;
         }
-        // A published generation without a pointer reads as a store that lost
-        // its pointer, so each generation is marked unpublished before the
-        // pointer goes: the pointer still reads until then, and nothing after.
-        let generations_path = self.generations_path();
-        if let Ok(entries) = fs::read_dir(&generations_path) {
-            for entry in entries.flatten() {
-                if entry.file_name().to_str().is_some_and(is_generation_id)
-                    && entry.file_type().is_ok_and(|file_type| file_type.is_dir())
-                {
-                    fs::OpenOptions::new()
-                        .write(true)
-                        .create(true)
-                        .truncate(false)
-                        .open(entry.path().join(PENDING_POINTER_FILE))?
-                        .sync_all()?;
-                }
+        match fs::remove_file(self.pointer_path()) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+
+        // Each generation leaves under a name no reader takes for one, so a
+        // removal that stops part-way never leaves one that reads as published.
+        for (generation, removed) in &generations {
+            match fs::remove_dir_all(removed) {
+                Ok(()) => {}
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.into()),
             }
+            fs::rename(generation, removed)?;
         }
-        let pointer_path = self.pointer_path();
-        if pointer_path.exists() {
-            fs::remove_file(&pointer_path)?;
-        }
-        if generations_path.exists() {
-            fs::remove_dir_all(&generations_path)?;
+        match fs::remove_dir_all(&generations_path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
         }
 
         Ok(())
@@ -2012,6 +2045,88 @@ mod tests {
         // A clear run again finishes the removal.
         reader.clear().unwrap();
         assert!(!dir.path().join("vectors.generations").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_clear_that_fails_leaves_the_publication_or_none() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let pointer_path = dir.path().join("vectors.pointer.json");
+        let pointer = fs::read(&pointer_path).unwrap();
+        let generations = dir.path().join("vectors.generations");
+        let restrict = |mode: u32| {
+            fs::set_permissions(&generations, fs::Permissions::from_mode(mode)).unwrap();
+        };
+
+        // Traversable, so the pointer still reads, but not listable: the clear
+        // cannot see what it would remove, and removes nothing.
+        restrict(0o311);
+        if fs::read_dir(&generations).is_ok() {
+            // Permissions do not bind this user: nothing to observe.
+            restrict(0o755);
+            return;
+        }
+        let cleared = store_at(dir.path()).clear();
+        restrict(0o755);
+        assert!(cleared.is_err());
+        assert_eq!(fs::read(&pointer_path).unwrap(), pointer);
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["a".to_string()]);
+
+        // Listable but not writable: the clear fails while it removes the
+        // generations, after the pointer went. What is left is no publication.
+        restrict(0o555);
+        let cleared = store_at(dir.path()).clear();
+        restrict(0o755);
+        assert!(cleared.is_err());
+        assert!(!pointer_path.exists());
+        let mut reader = store_at(dir.path());
+        assert!(reader.load_strict().is_err());
+        assert_eq!(reader.integrity_failure(), None);
+        reader.load().unwrap();
+        assert_eq!(reader.count(), 0);
+
+        store_at(dir.path()).clear().unwrap();
+        assert!(!generations.exists());
+    }
+
+    #[test]
+    fn a_clear_that_stops_while_it_removes_generations_leaves_no_publication() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let generation = pointer_of(dir.path()).generation;
+        let generations = dir.path().join("vectors.generations");
+
+        // What a clear leaves when it stops after moving a generation aside: under
+        // that name even a directory without its pending pointer is no publication.
+        fs::remove_file(dir.path().join("vectors.pointer.json")).unwrap();
+        fs::rename(
+            generations.join(&generation),
+            generations.join(format!("{REMOVED_PREFIX}{generation}")),
+        )
+        .unwrap();
+        let mut reader = store_at(dir.path());
+        assert!(reader.load_strict().is_err());
+        assert_eq!(reader.integrity_failure(), None);
+        reader.load().unwrap();
+        assert_eq!(reader.count(), 0);
+
+        // A clear run again finishes, and a save after it publishes as on a new store.
+        reader.clear().unwrap();
+        assert!(!generations.exists());
+        reader.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        reader.save().unwrap();
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["b".to_string()]);
     }
 
     #[test]
