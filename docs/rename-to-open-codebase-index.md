@@ -1,5 +1,7 @@
 # Migration plan: `open-codebase-index`
 
+> **Historical plan.** Phase 3's schedule for publishing the legacy npm package, including security and critical compatibility fixes, is superseded. See the [current npm migration guide](installation.md#migrate-from-the-legacy-npm-package) for the cutoff. This change applies only to the legacy npm package; the historical record and unrelated compatibility commitments and approval gates are unchanged.
+
 This document describes the compatibility plan used to evolve the project from `opencode-codebase-index` to the host-neutral name `open-codebase-index` without breaking existing installations or losing indexes.
 
 The GitHub repository and preferred npm package now use `open-codebase-index`. Legacy package, binary, configuration, storage, and tool contracts remain supported as documented below.

@@ -45,6 +45,8 @@ OpenCode uses:
 
 ## Migrate from the legacy npm package
 
+The final dual-release notice supersedes the earlier plan for `opencode-codebase-index`: the final dual release is the last to ship under the old name, and all later releases, including fixes, ship only as `open-codebase-index`.
+
 The switch from `opencode-codebase-index` to `open-codebase-index` is manual. Already published legacy versions will not be unpublished and remain installable by exact version. npm will not automatically redirect or upgrade installs across names, and there is no forwarding package.
 
 1. **OpenCode plugin:** In `opencode.json`, replace the `opencode-codebase-index` entry with `open-codebase-index` in `plugins` (OpenCode v2) or `plugin` (OpenCode v1). Do not add a second entry or change the config key. Keep your existing embedding provider, configuration, and index directories; the package rename does not require rebuilding the index.
