@@ -211,10 +211,8 @@ function prepareCodexManifest(manifestPath) {
     manifest.interface.websiteURL = appliedRepositoryUrl;
   }
   if (manifest.interface?.privacyPolicyURL) {
-    manifest.interface.privacyPolicyURL = `${appliedRepositoryUrl}/blob/main/SECURITY.md`;
-  }
-  if (manifest.interface?.termsOfServiceURL) {
-    manifest.interface.termsOfServiceURL = `${appliedRepositoryUrl}/blob/main/LICENSE`;
+    const { hash } = new URL(manifest.interface.privacyPolicyURL, appliedRepositoryUrl);
+    manifest.interface.privacyPolicyURL = `${appliedRepositoryUrl}/blob/main/SECURITY.md${hash}`;
   }
 
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
