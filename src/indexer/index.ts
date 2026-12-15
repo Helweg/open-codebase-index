@@ -4727,7 +4727,7 @@ export class Indexer {
         if (this.vectorRepair?.keepArtifacts && isSqliteCorruptionError(error)) {
           throw new VectorRepairBlockedError(
             `The index database ${dbPath} is corrupt (${getErrorMessage(error)}), so the repair stopped before the store was reset. ` +
-            this.getDatabaseReadIssueMessage(),
+            (this.vectorRepair.broken ? this.getFullRebuildGuidance() : this.getDatabaseReadIssueMessage()),
             { cause: error },
           );
         }
@@ -8520,16 +8520,24 @@ export class Indexer {
           const { owner, refusal } = refused ?? { owner: interruptedClears[0], refusal: null };
           const command = (name: string): string => ["ocbi", name, "--host", this.host, "--project", this.projectRoot]
             .map(quoteShellWord).join(" ");
+          const unlock = `\`${command("unlock")}\` shows the lock and the markers that block the next run.`;
+          let recovery: string;
+          if (result.broken && this.config.scope === "global") {
+            // A global clear reads the other projects' vectors, so the writer loads them before
+            // it reaches the clear: whatever the lease says, the vector index comes first.
+            recovery = "The vector index is broken as well, and on a global store an index run stops at it before it reaches the clear. " +
+              `${this.getFullRebuildGuidance()} ` +
+              (refusal
+                ? `Restoring the vector index alone leaves the clear pending, and an index run does not finish it then either. ${refusal} ${unlock}`
+                : "Restoring the vector index alone leaves the clear pending for the next index run, which finishes it.");
+          } else if (refusal) {
+            recovery = `An index run does not finish it either. ${refusal} ${unlock}`;
+          } else {
+            recovery = `The next index run finishes it and indexes the project again: \`${command("index")}\`.`;
+          }
           throw new VectorRepairBlockedError(
             `An earlier ${owner.operation} of this store (pid ${owner.pid}) stopped while it was clearing the index, ` +
-            "and a repair does not finish a clear. Nothing was changed. " +
-            (refusal
-              ? `An index run does not finish it either. ${refusal} \`${command("unlock")}\` shows the lock and the markers that block the next run.`
-              : result.broken && this.config.scope === "global"
-                // A global clear reads the other projects' vectors, so the writer loads them first.
-                ? "The vector index is broken as well, and on a global store an index run stops at it before it finishes the clear. " +
-                  this.getFullRebuildGuidance()
-                : `The next index run finishes it and indexes the project again: \`${command("index")}\`.`),
+            `and a repair does not finish a clear. Nothing was changed. ${recovery}`,
           );
         }
         // An interrupted writer's other leftovers are a writer's to recover, whatever the vectors say.
@@ -8606,12 +8614,13 @@ export class Indexer {
     try {
       database = Database.openReadOnly(dbPath);
     } catch (error) {
+      // An ordinary index run stops at a broken vector index before it reaches the database,
+      // so with both unreadable only the full rebuild is left.
       throw new VectorRepairBlockedError(
         `The index database ${dbPath} could not be read (${getErrorMessage(error)}), so ` +
         (broken
-          ? "the stored embeddings cannot rebuild the vector index. "
-          : "the store cannot be checked against it; the vector index itself loads. ") +
-        `Nothing was changed. ${this.getDatabaseReadIssueMessage()}`,
+          ? `the stored embeddings cannot rebuild the vector index. Nothing was changed. ${rebuild}`
+          : `the store cannot be checked against it; the vector index itself loads. Nothing was changed. ${this.getDatabaseReadIssueMessage()}`),
         { cause: error },
       );
     }

@@ -647,6 +647,9 @@ describe("vector index integrity", () => {
       expect(result.broken).toBeUndefined();
       expect(result.message).toContain(path.join(indexPath, "codebase.db"));
       expect(result.message).toContain("Nothing was changed");
+      // The database is the only thing in the way, so its own recovery is named.
+      expect(result.message).toContain("Run index_codebase normally");
+      expect(result.message).not.toContain("--force");
       await closeAll();
 
       expect(vectorFiles()).toEqual(before);
@@ -667,10 +670,23 @@ describe("vector index integrity", () => {
       expect(result.outcome).toBe("unsupported");
       expect(result.broken).toMatchObject({ artifact: "vectors", reason: "fingerprint-mismatch" });
       expect(result.message).toContain("Nothing was changed");
+      // An ordinary run stops at the vector index before it reaches the database, so it is not named.
+      expect(result.message).toContain(`Rebuild the store, which re-embeds every file: \`ocbi index --force --host opencode --project ${tempDir}\``);
+      expect(result.message).not.toContain("Run index_codebase normally");
       await closeAll();
 
       expect(vectorFiles()).toEqual(before);
       expect(fs.readFileSync(path.join(indexPath, "codebase.db")).equals(garbage)).toBe(true);
+
+      await expect(createIndexer().index()).rejects.toBeInstanceOf(IndexIntegrityError);
+      await closeAll();
+      expect(vectorFiles()).toEqual(before);
+      // The rebuild it names replaces both.
+      expect((await createIndexer().forceIndex()).failedChunks).toBe(0);
+      await closeAll();
+      const status = await createIndexer().getStatus();
+      expect(status.indexed).toBe(true);
+      expect(status.readIssues ?? []).toEqual([]);
     });
 
     it("says so when a broken vector index has no database to rebuild from", async () => {
@@ -729,7 +745,7 @@ describe("vector index integrity", () => {
     }
 
     /** A clear this project started and an index run can replay, left by a process that died. */
-    function leaveInterruptedGlobalClear(globalIndex: string): () => string[] {
+    function leaveInterruptedGlobalClear(globalIndex: string, embeddingModel = "mock-8d"): () => string[] {
       const dead = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
       fs.mkdirSync(path.join(globalIndex, "indexing.lock"));
       fs.writeFileSync(path.join(globalIndex, "indexing.lock", "owner.json"), JSON.stringify({
@@ -744,7 +760,7 @@ describe("vector index integrity", () => {
         clearRecovery: {
           phase: "clearing",
           embeddingProvider: "custom",
-          embeddingModel: "mock-8d",
+          embeddingModel,
           embeddingDimensions: DIMENSIONS,
           embeddingStrategyVersion: "2",
           compatibilityDecision: "compatible",
@@ -777,13 +793,40 @@ describe("vector index integrity", () => {
         const result = await createIndexer({ scope: "global" }).repairVectorStore();
         expect(result.outcome).toBe("unsupported");
         expect(result.message).toContain("Nothing was changed");
-        expect(result.message).toContain("an index run stops at it before it finishes the clear");
+        expect(result.message).toContain("an index run stops at it before it reaches the clear");
         expect(result.message).toContain(`Remove or restore the store ${globalIndex} by hand`);
-        expect(result.message).not.toContain("The next index run finishes it");
+        expect(result.message).toContain("Restoring the vector index alone leaves the clear pending for the next index run");
         expect(result.message).not.toContain("ocbi index");
         await closeAll();
         // The index run it does not name stops at the vector index and leaves the clear pending.
         await expect(createIndexer({ scope: "global" }).index()).rejects.toBeInstanceOf(IndexIntegrityError);
+        await closeAll();
+        expect(markers()).toHaveLength(1);
+      });
+    });
+
+    it("names the broken vector index of a global store before a clear that another configuration started", async () => {
+      await withGlobalStore(async (globalIndex) => {
+        const markers = leaveInterruptedGlobalClear(globalIndex, "another-model");
+        fs.truncateSync(inspectVectorPublication(path.join(globalIndex, "vectors")).vectorsPath, 10);
+
+        const result = await createIndexer({ scope: "global" }).repairVectorStore();
+        expect(result.outcome).toBe("unsupported");
+        expect(result.message).toContain("Nothing was changed");
+        const restore = result.message?.indexOf(`Remove or restore the store ${globalIndex} by hand`) ?? -1;
+        const lease = result.message?.indexOf("does not match the originating lease") ?? -1;
+        expect(restore).toBeGreaterThan(-1);
+        expect(lease).toBeGreaterThan(restore);
+        expect(result.message).toContain("Restoring the vector index alone leaves the clear pending, and an index run does not finish it then either");
+        expect(result.message).toContain(`ocbi unlock --host opencode --project ${tempDir}`);
+        expect(result.message).not.toContain("ocbi index");
+        await closeAll();
+
+        // Neither configuration gets an index run past the vector index.
+        await expect(createIndexer({ scope: "global" }).index()).rejects.toBeInstanceOf(IndexIntegrityError);
+        await closeAll();
+        const originating = createIndexer({ scope: "global", customProvider: { baseUrl: "http://localhost:11434/v1", model: "another-model", dimensions: DIMENSIONS } });
+        await expect(originating.index()).rejects.toBeInstanceOf(IndexIntegrityError);
         await closeAll();
         expect(markers()).toHaveLength(1);
       });
@@ -824,7 +867,12 @@ describe("vector index integrity", () => {
     await expect(createIndexer().repairVectorStore()).rejects.toThrow(/this release reads version 1/);
     await closeAll();
     await expect(createIndexer().index()).rejects.toThrow(/this release reads version 1/);
+    await closeAll();
+    await expect(createIndexer().forceIndex()).rejects.toThrow(/this release reads version 1/);
+    await closeAll();
+    await expect(createIndexer().clearIndex()).rejects.toThrow(/this release reads version 1/);
     expect(fs.readFileSync(pointerPath, "utf-8")).toBe(later);
+    expect(fs.existsSync(path.join(getVectorGenerationsPath(storePath), String(pointer.generation), "vectors"))).toBe(true);
   });
 
   it("has nothing to repair in a structural index", async () => {
@@ -1050,6 +1098,29 @@ describe("vector index integrity", () => {
         const status = await createIndexer().getStatus();
         expect(status.indexed).toBe(true);
         expect(status.readIssues ?? []).toEqual([]);
+      });
+
+      it("is not finished over a publication that a later release wrote", async () => {
+        const pointerPath = getVectorPointerPath(storePath);
+        const later = JSON.stringify({ ...JSON.parse(pointer) as Record<string, unknown>, version: 2, layout: "something newer" });
+        fs.writeFileSync(pointerPath, later);
+        const generation = path.join(getVectorGenerationsPath(storePath), (JSON.parse(pointer) as { generation: string }).generation);
+        const files = (): string[] => fs.readdirSync(generation).sort();
+        const before = files();
+
+        await expect(createIndexer().index()).rejects.toThrow(/this release reads version 1\. Use the release that wrote it/);
+        await closeAll();
+        await expect(createIndexer().forceIndex()).rejects.toThrow(/Use the release that wrote it/);
+        await closeAll();
+
+        expect(fs.readFileSync(pointerPath, "utf-8")).toBe(later);
+        expect(fs.readdirSync(getVectorGenerationsPath(storePath))).toEqual([path.basename(generation)]);
+        expect(files()).toEqual(before);
+        // The clear stays pending for the release that can read the store.
+        expect(recoveryMarkers()).toHaveLength(1);
+        const database = openDatabase();
+        expect(database.getAllBranches().flatMap((branch) => database.getBranchChunkIds(branch)).sort()).toEqual(keys);
+        database.close();
       });
 
       it("keeps the store whole when that run cannot publish the empty index", async () => {

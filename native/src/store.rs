@@ -680,6 +680,7 @@ impl VectorStoreInner {
         let mut manifest = staged.manifest.clone();
         let directory = self.generations_path().join(&manifest.generation);
         let published = (|| -> Result<()> {
+            self.refuse_publication_of_another_release()?;
             // The generation this one replaces is kept by the next cleanup, so
             // a pointer that cannot be read stops the publication.
             manifest.previous_generation = Self::published_generation(&pointer_path)
@@ -860,6 +861,43 @@ impl VectorStoreInner {
         unreachable!("the last load attempt returns")
     }
 
+    /// The error for a pointer of this format in another version, which
+    /// another release wrote.
+    fn pointer_of_another_release(
+        pointer_path: &Path,
+        value: &serde_json::Value,
+    ) -> Option<anyhow::Error> {
+        let format = value.get("format").and_then(serde_json::Value::as_str);
+        let version = value.get("version").and_then(serde_json::Value::as_u64);
+        if format != Some(PUBLICATION_FORMAT) || version == Some(u64::from(PUBLICATION_VERSION)) {
+            return None;
+        }
+        Some(anyhow!(
+            "Vector publication pointer {} has version {}; this release reads version {}. Use the release that wrote it",
+            pointer_path.display(),
+            version.map_or_else(|| "unknown".to_string(), |version| version.to_string()),
+            PUBLICATION_VERSION
+        ))
+    }
+
+    /// Stops a writer at a store another release published: this release cannot
+    /// read that publication, so it neither replaces nor removes it. A pointer
+    /// that does not parse at all is a broken one, which a writer may replace.
+    fn refuse_publication_of_another_release(&self) -> Result<()> {
+        let pointer_path = self.pointer_path();
+        let Some(bytes) = Self::read_pointer_bytes(&pointer_path)
+            .map_err(|error| anyhow!("Could not read {}: {}", pointer_path.display(), error))?
+        else {
+            return Ok(());
+        };
+        match serde_json::from_slice::<serde_json::Value>(&bytes) {
+            Ok(value) => {
+                Self::pointer_of_another_release(&pointer_path, &value).map_or(Ok(()), Err)
+            }
+            Err(_) => Ok(()),
+        }
+    }
+
     fn parse_pointer(pointer_path: &Path, bytes: &[u8]) -> LoadResult<PublicationManifest> {
         let unparseable = |error: serde_json::Error| {
             integrity(
@@ -874,15 +912,8 @@ impl VectorStoreInner {
         // A pointer of this format in another version was written by another
         // release. It is not broken, and a repair by this release must not
         // replace it, so it is no integrity failure.
-        let format = value.get("format").and_then(serde_json::Value::as_str);
-        let version = value.get("version").and_then(serde_json::Value::as_u64);
-        if format == Some(PUBLICATION_FORMAT) && version != Some(u64::from(PUBLICATION_VERSION)) {
-            return Err(LoadError::Other(anyhow!(
-                "Vector publication pointer {} has version {}; this release reads version {}. Use the release that wrote it",
-                pointer_path.display(),
-                version.map_or_else(|| "unknown".to_string(), |version| version.to_string()),
-                PUBLICATION_VERSION
-            )));
+        if let Some(error) = Self::pointer_of_another_release(pointer_path, &value) {
+            return Err(LoadError::Other(error));
         }
 
         let manifest: PublicationManifest = serde_json::from_value(value).map_err(unparseable)?;
@@ -1263,6 +1294,7 @@ impl VectorStoreInner {
     /// Empties the store and removes its publication. Stopped or failed
     /// anywhere, it leaves the publication whole or the store without one.
     pub fn clear(&mut self) -> Result<()> {
+        self.refuse_publication_of_another_release()?;
         self.reset()?;
 
         // A published generation without a pointer reads as a store that lost
@@ -2215,6 +2247,71 @@ mod tests {
         assert_eq!(reader.integrity_failure(), None);
         assert!(reader.load().is_err());
         assert_eq!(reader.integrity_failure(), None);
+    }
+
+    #[test]
+    fn no_writer_replaces_or_removes_a_pointer_of_another_version() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        let generations = generation_dirs(dir.path());
+
+        let pointer_path = dir.path().join("vectors.pointer.json");
+        let mut pointer: serde_json::Value =
+            serde_json::from_slice(&fs::read(&pointer_path).unwrap()).unwrap();
+        pointer["version"] = serde_json::json!(PUBLICATION_VERSION + 1);
+        fs::write(&pointer_path, serde_json::to_vec(&pointer).unwrap()).unwrap();
+        let published = fs::read(&pointer_path).unwrap();
+        let untouched = |dir: &Path| {
+            assert_eq!(
+                fs::read(dir.join("vectors.pointer.json")).unwrap(),
+                published
+            );
+            assert_eq!(generation_dirs(dir), generations);
+            let generation = dir.join("vectors.generations").join(&generations[0]);
+            assert!(generation.join("vectors").is_file());
+            assert!(!generation.join(PENDING_POINTER_FILE).exists());
+            assert_eq!(
+                fs::read_dir(dir.join("vectors.generations"))
+                    .unwrap()
+                    .count(),
+                1
+            );
+        };
+
+        // An empty store published over it, as a reset does.
+        let error = store_at(dir.path()).save().unwrap_err().to_string();
+        assert!(error.contains("Use the release that wrote it"), "{error}");
+        untouched(dir.path());
+
+        let mut writer = store_at(dir.path());
+        writer.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        let staged = writer.stage_generation().unwrap();
+        let error = writer.publish_staged(&staged).unwrap_err().to_string();
+        assert!(error.contains("Use the release that wrote it"), "{error}");
+        untouched(dir.path());
+
+        let error = store_at(dir.path()).clear().unwrap_err().to_string();
+        assert!(error.contains("Use the release that wrote it"), "{error}");
+        untouched(dir.path());
+    }
+
+    #[test]
+    fn a_pointer_that_does_not_parse_is_replaced_by_the_next_save() {
+        let dir = tempdir().unwrap();
+        let mut store = store_at(dir.path());
+        store.add("a", &[1.0, 0.0, 0.0], "a").unwrap();
+        store.save().unwrap();
+        fs::write(dir.path().join("vectors.pointer.json"), b"{ not json").unwrap();
+
+        let mut writer = store_at(dir.path());
+        writer.add("b", &[0.0, 1.0, 0.0], "b").unwrap();
+        writer.save().unwrap();
+
+        let mut reader = store_at(dir.path());
+        reader.load_strict().unwrap();
+        assert_eq!(reader.get_all_keys(), vec!["b".to_string()]);
     }
 
     #[test]
