@@ -4,7 +4,7 @@
       "command": "sh",
       "args": [
         "-c",
-        "if [ \"$OS\" = Windows_NT ]; then echo \"codebase-index: this plugin's launcher does not support Windows; register open-codebase-index-mcp directly in the host's MCP settings (docs/installation.md)\" >&2; exit 1; fi; if command -v ocbi-mcp >/dev/null 2>&1; then exec ocbi-mcp \"$@\"; fi; exec npx -y --package 'https://github.com/filip-gooddata/open-codebase-index/releases/download/v0.38.2-gd.11/open-codebase-index-0.38.2-gd.11.tgz' open-codebase-index-mcp \"$@\"",
+        "if [ \"$OS\" = Windows_NT ]; then echo \"codebase-index: this plugin's launcher does not support Windows; register open-codebase-index-mcp directly in the host's MCP settings (docs/installation.md)\" >&2; exit 1; fi; if command -v ocbi-mcp >/dev/null 2>&1; then exec ocbi-mcp \"$@\"; fi; exec npx -y --package 'https://github.com/filip-gooddata/open-codebase-index/releases/download/v0.38.2-gd.12/open-codebase-index-0.38.2-gd.12.tgz' open-codebase-index-mcp \"$@\"",
         "ocbi-mcp",
         "--host",
         "codex"
@@ -12,7 +12,7 @@
       "startup_timeout_sec": 300,
       "tool_timeout_sec": 420,
       "env": {
-        "OCBI_PLUGIN_VERSION": "0.38.2-gd.11"
+        "OCBI_PLUGIN_VERSION": "0.38.2-gd.12"
       }
     }
   }

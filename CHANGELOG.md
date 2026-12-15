@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.2-gd.12] - 2026-12-15
+
+Fork release on top of 0.38.2-gd.11. Not published to npm; the GitHub release ships native binaries for linux-x64-gnu (glibc 2.35 or newer) and darwin-arm64, built by GitHub Actions.
+
 ### Fixed
 
 - **An interrupted save can no longer leave a store unreadable.** The vector index and its metadata were written in place, one after the other, so a save that stopped in between left a vectors file without its trailer next to metadata from the publication before it, and every later load failed. A save now writes both as a new immutable generation under `vectors.generations/`, checks and syncs it, and publishes it by renaming one pointer file, `vectors.pointer.json`. The previous generation stays until the next save. The rebuild that drops removed chunks, the clear, the recovery of an interrupted clear and the reset of a project store with a corrupt database publish the same way. A store saved by an earlier release loads unchanged and moves to generations on its next ordinary index run; no rebuild is needed after upgrading. See [Vector index files](docs/configuration.md#vector-index-files).
