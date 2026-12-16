@@ -167,6 +167,9 @@ For those conceptual queries, ordinary name/path matches no longer place an
 entire definition-priority lane ahead of hybrid evidence. The promotion and
 retrieval lanes instead compete through RRF with independent lane relevance
 floors, preserving useful lexical promotions and strong retrieval-only matches.
+The leaders of the two lanes share the top score. When the hybrid leader
+also ranks among the top `rerankTopN` keyword hits and has a higher keyword
+score, it wins this tie. Otherwise the results keep their RRF agreement order.
 This balancing requires both semantic and keyword candidates, enabled local
 reranking, and no external reranker. Explicit identifier lookups, lexical-only
 fallback, weighted fusion, and external reranker ordering retain their existing

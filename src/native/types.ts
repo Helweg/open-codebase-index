@@ -313,6 +313,11 @@ export interface IndexPresence {
   hasEmbeddings: boolean;
 }
 
+export interface OrphanGcCounts {
+  embeddingCount: number;
+  chunkCount: number;
+}
+
 export interface DatabaseStats {
   embeddingCount: number;
   chunkCount: number;

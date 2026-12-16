@@ -16,6 +16,7 @@ export type {
   CommunityRelationshipData,
   DatabaseStats,
   IndexPresence,
+  OrphanGcCounts,
   DynamicBatchOptions,
   FileInput,
   KeywordSearchResult,

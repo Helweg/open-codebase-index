@@ -7,9 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.2-gd.14] - 2026-12-16
+
+Fork release on top of 0.38.2-gd.13. Existing stores need no migration or rebuild.
+
 ### Fixed
 
-- The local monitor gives the process listing more time under load. It logs failed notification attempts, preserves the original check error and retries while the problem persists, within the hourly alert limit.
+- After removing stale chunks, the indexer now counts only embeddings and chunks to decide whether to run automatic garbage collection. This avoids scanning every branch's catalog while holding the writer lock. The cleanup threshold and `index_status` output are unchanged.
+- The optional local monitor gives the process listing more time under load. It logs failed notification attempts and retries while the problem persists. Alerts held back by the hourly limit get another chance when a slot opens.
+- Conceptual searches now favor the hybrid result in a first-place tie with a name or path match when it also scores higher among the top keyword hits.
 
 ## [0.38.2-gd.13] - 2026-12-16
 

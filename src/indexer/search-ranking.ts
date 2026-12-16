@@ -163,6 +163,30 @@ function applyRrfLaneCoverage(
   fused.sort((a, b) => b.score - a.score);
 }
 
+/**
+ * Both lane leaders get the same coverage score. Prefer the hybrid leader
+ * over a name/path promotion only if the keyword search also scored it
+ * higher within the reranking window. A vector match or a weak keyword hit
+ * alone can be incidental. All other ties keep RRF agreement order.
+ */
+export function fuseConceptualLanes(
+  promotionLane: RankedCandidate[],
+  hybridLane: RankedCandidate[],
+  keywordCandidates: readonly RankedCandidate[],
+  { rrfK, rerankTopN, limit }: Pick<HybridRankOptions, "rrfK" | "rerankTopN" | "limit">
+): RankedCandidate[] {
+  const fused = fuseResultsRrf(promotionLane, hybridLane, rrfK, Math.max(2, limit), true);
+  const [first, second] = fused;
+  if (second && second.id === hybridLane[0]?.id && second.score === first.score) {
+    const position = keywordCandidates.findIndex((candidate) => candidate.id === second.id);
+    const promotedScore = keywordCandidates.find((candidate) => candidate.id === first.id)?.score ?? 0;
+    if (position >= 0 && position < rerankTopN && keywordCandidates[position].score > promotedScore) {
+      [fused[0], fused[1]] = [second, first];
+    }
+  }
+  return fused.slice(0, limit);
+}
+
 export function rerankResults(
   query: string,
   candidates: RankedCandidate[],

@@ -19,6 +19,7 @@ import {
   rerankResults,
 } from "../src/indexer/index.js";
 import { parseConfig } from "../src/config/schema.js";
+import { fuseConceptualLanes } from "../src/indexer/search-ranking.js";
 import { analyzeQueryIntent } from "../src/indexer/intent-aware-ranking.js";
 import { OperationCancelledError } from "../src/utils/operation-control.js";
 
@@ -375,6 +376,119 @@ describe("retrieval ranking", () => {
 
     expect(fuseResultsRrf([], [], 60, 10)).toEqual([]);
     expect(rankSemanticOnlyResults("q", [], { rerankTopN: 10, limit: 5 })).toEqual([]);
+  });
+
+  describe("conceptual promotion and hybrid lane blend", () => {
+    const lane = (ids: string[]): Candidate[] => ids.map((id, index) => ({
+      id,
+      score: 1 - index * 0.01,
+      metadata: meta({ filePath: `/repo/src/${id}.ts`, name: id, chunkType: "function" }),
+    }));
+    const options = (limit: number, rerankTopN = 20) => ({ rrfK: 60, limit, rerankTopN });
+    const lexicalHits = lane(["zEvidence", "aPromoted"]);
+    const fillers = (prefix: string, count: number): string[] =>
+      Array.from({ length: count }, (_, index) => `${prefix}${String(index).padStart(2, "0")}`);
+
+    it.each([
+      ["is absent from the promotion lane", ["aPromoted", "p1", "p2"], ["zEvidence", "aPromoted", "h1"]],
+      ["sits deep in the promotion lane", ["aPromoted", ...fillers("p", 9), "zEvidence"], ["zEvidence", "h1", "aPromoted"]],
+      ["shares no candidate with the promotion lane", ["aPromoted", "p1"], ["zEvidence", "h1"]],
+    ])("prefers a stronger keyword match from the hybrid lane when it %s", (_case, promotionIds, hybridIds) => {
+      const promotion = lane(promotionIds);
+      const hybrid = lane(hybridIds);
+
+      const blended = fuseConceptualLanes(promotion, hybrid, lexicalHits, options(50));
+
+      expect(blended.slice(0, 2).map((candidate) => candidate.id)).toEqual(["zEvidence", "aPromoted"]);
+      expect(blended[0]?.score).toBe(1);
+      expect(blended[1]?.score).toBe(1);
+      expect(fuseConceptualLanes(promotion, hybrid, lexicalHits, options(1)).map((candidate) => candidate.id)).toEqual(["zEvidence"]);
+    });
+
+    it.each([
+      ["the hybrid leader has no keyword support", ["other"]],
+      ["the promoted result has the stronger keyword match", ["aPromoted", "zEvidence"]],
+    ])("keeps agreement order when %s", (_case, keywords) => {
+      const promotion = lane(["aPromoted", "p1"]);
+      const hybrid = lane(["zEvidence", "aPromoted"]);
+      const coverage = fuseResultsRrf(promotion, hybrid, 60, 2, true);
+      expect(coverage.map((item) => item.id)).toEqual(["aPromoted", "zEvidence"]);
+      expect(fuseConceptualLanes(promotion, hybrid, lane(keywords), options(2))).toEqual(coverage);
+    });
+
+    it("ignores a keyword match below the reranking window", () => {
+      const promotion = lane(["aPromoted", "p1"]);
+      const hybrid = lane(["zEvidence", "aPromoted"]);
+      const keywords = lane(["other", "zEvidence"]);
+      expect(fuseConceptualLanes(promotion, hybrid, keywords, options(2, 1)))
+        .toEqual(fuseResultsRrf(promotion, hybrid, 60, 2, true));
+      expect(fuseConceptualLanes(promotion, hybrid, keywords, options(2, 2))[0]?.id).toBe("zEvidence");
+    });
+
+    it("keeps agreement order for equal keyword scores", () => {
+      const promotion = lane(["aPromoted", "p1"]);
+      const hybrid = lane(["zEvidence", "aPromoted"]);
+      const keywords = lexicalHits.map((item) => ({ ...item, score: 1 }));
+      expect(fuseConceptualLanes(promotion, hybrid, keywords, options(2)))
+        .toEqual(fuseResultsRrf(promotion, hybrid, 60, 2, true));
+    });
+
+    it("moves only the hybrid leader and keeps RRF agreement order for every other tie", () => {
+      const promotion = lane(["aPromoted", "agreed", "p1", "p2"]);
+      const hybrid = lane(["zEvidence", "zHybridOnly", "h1", "agreed"]);
+
+      const coverage = fuseResultsRrf(promotion, hybrid, 60, 50, true);
+      const blended = fuseConceptualLanes(promotion, hybrid, lexicalHits, options(50));
+
+      expect(coverage.map((candidate) => candidate.id).slice(0, 4))
+        .toEqual(["aPromoted", "zEvidence", "agreed", "zHybridOnly"]);
+      // "agreed" and "zHybridOnly" tie at the second lane position; two-lane agreement still decides.
+      expect(blended.map((candidate) => candidate.id)).toEqual([
+        "zEvidence",
+        ...coverage.map((candidate) => candidate.id).filter((id) => id !== "zEvidence"),
+      ]);
+      expect(blended[2]?.score).toBe(blended[3]?.score);
+      expect(fuseConceptualLanes(promotion, hybrid, lexicalHits, options(50))).toEqual(blended);
+    });
+
+    it("leaves the order unchanged when both lanes share a leader or one lane is empty", () => {
+      const promotion = lane(["shared", "p1"]);
+      const hybrid = lane(["shared", "h1"]);
+
+      expect(fuseConceptualLanes(promotion, hybrid, lexicalHits, options(50))).toEqual(fuseResultsRrf(promotion, hybrid, 60, 50, true));
+      expect(fuseConceptualLanes(promotion, [], lexicalHits, options(50))).toEqual(fuseResultsRrf(promotion, [], 60, 50, true));
+      expect(fuseConceptualLanes([], hybrid, lexicalHits, options(50))).toEqual(fuseResultsRrf([], hybrid, 60, 50, true));
+      expect(fuseConceptualLanes([], [], lexicalHits, options(50))).toEqual([]);
+    });
+
+    it("keeps the scores, lane coverage and duplicate matching of lane-coverage RRF", () => {
+      const promotion = lane(["shared", "aPromoted", "deepInBoth", ...fillers("p", 6)]);
+      const hybrid = lane(["zEvidence", "shared", ...fillers("h", 6), "deepInBoth"]);
+      const size = promotion.length + hybrid.length;
+
+      const coverage = fuseResultsRrf(promotion, hybrid, 60, size, true);
+      const blended = fuseConceptualLanes(promotion, hybrid, lexicalHits, options(size));
+
+      const scoreById = (candidates: Candidate[]): Map<string, number> =>
+        new Map(candidates.map((candidate) => [candidate.id, candidate.score]));
+      expect(scoreById(blended)).toEqual(scoreById(coverage));
+      expect(blended).toHaveLength(new Set([...promotion, ...hybrid].map((candidate) => candidate.id)).size);
+      const scores = blended.map((candidate) => candidate.score);
+      expect(scores).toEqual([...scores].sort((a, b) => b - a));
+      // "shared" leads one lane and is second in the other: a real two-lane match keeps a top score.
+      expect(blended.slice(0, 2).map((candidate) => candidate.id)).toEqual(["zEvidence", "shared"]);
+      expect(blended.findIndex((candidate) => candidate.id === "deepInBoth"))
+        .toBeLessThan(blended.findIndex((candidate) => candidate.id === "p00"));
+    });
+
+    it("leaves semantic and keyword RRF agreement order unchanged", () => {
+      const semantic = lane(["aAgreed", "s1", "s2"]);
+      const keyword = lane(["zKeywordOnly", "aAgreed", "k1"]);
+
+      expect(fuseResultsRrf(semantic, keyword, 60, 10, true).slice(0, 2).map((candidate) => candidate.id))
+        .toEqual(["aAgreed", "zKeywordOnly"]);
+      expect(fuseResultsRrf(semantic, keyword, 60, 10)[0]?.id).toBe("aAgreed");
+    });
   });
 
   it("prefers src implementation paths over tests/docs for implementation-intent queries", () => {

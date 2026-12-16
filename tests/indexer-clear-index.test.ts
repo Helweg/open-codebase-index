@@ -1319,6 +1319,75 @@ describe("indexer clearIndex force rebuild", () => {
     gcChunksSpy.mockRestore();
   });
 
+  it("checks the automatic orphan threshold from the two counts without full database stats", async () => {
+    embeddingDimensions = 8;
+    const indexer = trackIndexer(new Indexer(tempDir, parseConfig({
+      embeddingProvider: "custom",
+      customProvider: {
+        baseUrl: "http://localhost:11434/v1",
+        model: "mock-8d",
+        dimensions: 8,
+      },
+      indexing: {
+        watchFiles: false,
+        retries: 0,
+        retryDelayMs: 1,
+        autoGc: true,
+        gcOrphanThreshold: 1,
+      },
+    }), "opencode"));
+    expect((await indexer.index()).indexedChunks).toBeGreaterThan(0);
+
+    const getStatsSpy = vi.spyOn(Database.prototype, "getStats");
+    const countsSpy = vi.spyOn(Database.prototype, "getOrphanGcCounts");
+    const gcEmbeddingsSpy = vi.spyOn(Database.prototype, "gcOrphanEmbeddings");
+    const gcChunksSpy = vi.spyOn(Database.prototype, "gcOrphanChunks");
+    let revision = 0;
+    const reindexAfterEdit = async (): Promise<{ gcRuns: number; removedChunks: number }> => {
+      revision += 1;
+      fs.writeFileSync(sourceFile, [
+        "export function alpha() {",
+        `  return 'alpha-${revision}';`,
+        "}",
+      ].join("\n"), "utf-8");
+      const countsBefore = countsSpy.mock.calls.length;
+      const embeddingGcBefore = gcEmbeddingsSpy.mock.calls.length;
+      const chunkGcBefore = gcChunksSpy.mock.calls.length;
+      const result = await indexer.index();
+      expect(countsSpy.mock.calls.length - countsBefore).toBe(1);
+      // Chunk collection marks the automatic run; other index steps also collect embeddings.
+      const gcRuns = gcChunksSpy.mock.calls.length - chunkGcBefore;
+      expect(gcEmbeddingsSpy.mock.calls.length - embeddingGcBefore).toBeGreaterThanOrEqual(gcRuns);
+      return { gcRuns, removedChunks: result.removedChunks };
+    };
+
+    try {
+      // Real counts: the edit leaves the replaced chunks' embeddings behind.
+      const real = await reindexAfterEdit();
+      expect(real.removedChunks).toBeGreaterThan(0);
+      const realCounts = countsSpy.mock.results.at(-1)?.value as { embeddingCount: number; chunkCount: number };
+      expect(Object.keys(realCounts).sort()).toEqual(["chunkCount", "embeddingCount"]);
+      expect(real.gcRuns).toBe(realCounts.embeddingCount - realCounts.chunkCount > 1 ? 1 : 0);
+
+      countsSpy.mockReturnValue({ embeddingCount: 3, chunkCount: 2 });
+      expect((await reindexAfterEdit()).gcRuns).toBe(0);
+
+      countsSpy.mockReturnValue({ embeddingCount: 4, chunkCount: 2 });
+      expect((await reindexAfterEdit()).gcRuns).toBe(1);
+
+      // Duplicate chunks sharing one embedding make the difference negative.
+      countsSpy.mockReturnValue({ embeddingCount: 1, chunkCount: 5 });
+      expect((await reindexAfterEdit()).gcRuns).toBe(0);
+
+      expect(getStatsSpy).not.toHaveBeenCalled();
+    } finally {
+      getStatsSpy.mockRestore();
+      countsSpy.mockRestore();
+      gcEmbeddingsSpy.mockRestore();
+      gcChunksSpy.mockRestore();
+    }
+  });
+
   it("surfaces rebuild guidance when automatic orphan GC resets a corrupted local index", async () => {
     embeddingDimensions = 8;
     const indexer = trackIndexer(new Indexer(tempDir, parseConfig({
@@ -1340,13 +1409,10 @@ describe("indexer clearIndex force rebuild", () => {
     const initialStats = await indexer.index();
     expect(initialStats.indexedChunks).toBeGreaterThan(0);
 
-    const getStatsSpy = vi.spyOn(Database.prototype, "getStats").mockReturnValue({
+    const getStatsSpy = vi.spyOn(Database.prototype, "getStats");
+    const countsSpy = vi.spyOn(Database.prototype, "getOrphanGcCounts").mockReturnValue({
       embeddingCount: 2,
       chunkCount: 1,
-      branchChunkCount: 1,
-      branchCount: 1,
-      symbolCount: 0,
-      callEdgeCount: 0,
     });
     const realGcOrphanEmbeddings = Database.prototype.gcOrphanEmbeddings;
     const gcEmbeddingsSpy = vi.spyOn(Database.prototype, "gcOrphanEmbeddings").mockImplementation(function () {
@@ -1369,10 +1435,15 @@ describe("indexer clearIndex force rebuild", () => {
     ].join("\n"), "utf-8");
 
     const result = await indexer.index();
+    const fullStatsCalls = getStatsSpy.mock.calls.length;
+    const countsCalls = countsSpy.mock.calls.length;
     getStatsSpy.mockRestore();
+    countsSpy.mockRestore();
     gcEmbeddingsSpy.mockRestore();
     gcChunksSpy.mockRestore();
     expect(maybeRunOrphanGc).toHaveBeenCalled();
+    expect(countsCalls).toBe(1);
+    expect(fullStatsCalls).toBe(0);
     expect(result.resetCorruptedIndex).toBe(true);
     expect(result.warning).toContain("reset the local index");
 
