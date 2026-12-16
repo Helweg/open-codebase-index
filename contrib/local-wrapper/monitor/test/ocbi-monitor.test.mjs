@@ -192,9 +192,9 @@ describe("writer", () => {
     assert.deepEqual(notifications(), []);
   });
 
-  test("a writer that neither uses CPU nor writes is stalled", () => {
+  test("a quiet writer outside processMatch is still detected as stalled", () => {
     writeLock(500, T0 - 10 * MIN);
-    runEveryMinute(T0, 8, [[500, T0 - 11 * MIN, 12, 100_000, OCBI]]);
+    runEveryMinute(T0, 8, [[500, T0 - 11 * MIN, 12, 100_000, "/opt/custom-writer"]]);
     const sent = notifications();
     assert.equal(sent.filter((l) => l.includes("looks stalled")).length, 1);
     assert.equal(sent.filter((l) => l.includes("over 6 min")).length, 1);
@@ -416,4 +416,45 @@ describe("notifier and controls", () => {
     runMonitor(T0 + 3 * MIN);
     assert.equal(JSON.parse(fs.readFileSync(path.join(state, "state.json"), "utf-8")).stores.app.files["wt0.log"], undefined);
   });
+});
+
+test("missing repository config does not silence another store", () => {
+  writeConfig({ stores: [{ name: "gone", repositoryConfig: path.join(dir, "gone.json") }, { name: "app", indexPath: index }] });
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  assert.match(incidents(), /gone:config/);
+  assert.match(incidents(), /app:store-missing/);
+});
+
+test("null notifier logs without calling the default script", () => {
+  fs.mkdirSync(path.dirname(state));
+  fs.copyFileSync(path.join(dir, "notify.sh"), path.join(dir, "ocbi-home", "ocbi-notify.sh"));
+  writeConfig({ notifyScript: null });
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  assert.match(incidents(), /app:store-missing/);
+  assert.deepEqual(notifications(), []);
+});
+
+test("first scan ignores old or undated integrity notices in a recently touched log", () => {
+  appendHook("old", ["== integrity check: broken", "== start " + iso(T0 - 86400000), "== integrity check: broken", "== exit 0 " + iso(T0)], T0);
+  runEveryMinute(T0, 2);
+  assert.doesNotMatch(incidents(), /app:integrity/);
+});
+
+test("relative and default paths use the Git common directory", () => {
+  const file = path.join(dir, "codebase-index", "config.json");
+  fs.mkdirSync(path.dirname(file));
+  writeConfig({ stores: [{ name: "app", repositoryConfig: file }] });
+  for (const [storage, expected] of [[{}, "codebase-index/index"], [{ indexPath: "custom" }, "custom"]]) {
+    fs.writeFileSync(file, JSON.stringify({ storage }));
+    const result = JSON.parse(runMonitor(T0, [], ["--check-config"]));
+    assert.equal(result.stores[0].indexPath, path.join(dir, expected));
+  }
+});
+
+test("zero sustain durations disable resource alerts", () => {
+  writeConfig({ thresholds: { rssSustainSeconds: 0, cpuSustainSeconds: 0 } });
+  runEveryMinute(T0, 3, (now, i) => [[42, T0 - MIN, i * 120, 10000000, OCBI]]);
+  assert.deepEqual(notifications(), []);
 });

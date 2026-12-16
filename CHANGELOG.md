@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Optional [local monitor](contrib/local-wrapper/monitor/README.md) for indexing delays, integrity failures and sustained resource use.
+
 ## [0.38.2-gd.12] - 2026-12-15
 
 Fork release on top of 0.38.2-gd.11. Not published to npm; the GitHub release ships native binaries for linux-x64-gnu (glibc 2.35 or newer) and darwin-arm64, built by GitHub Actions.

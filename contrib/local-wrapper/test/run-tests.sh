@@ -8,6 +8,7 @@
 set -u
 
 here="$(cd "$(dirname "$0")/.." && pwd)"
+node --test "$here/monitor/test/ocbi-monitor.test.mjs" || exit 1
 tmp_root="$(mktemp -d "${TMPDIR:-/tmp}/ocbi-wrapper-test.XXXXXX")" || exit 1
 T="$(cd "$tmp_root" && pwd -P)"
 trap 'rm -rf "$T"' EXIT

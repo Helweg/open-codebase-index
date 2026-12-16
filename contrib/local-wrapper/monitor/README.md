@@ -57,7 +57,7 @@ either `repositoryConfig`, the repository config at `<git common dir>/codebase-i
 directory), or an explicit `indexPath` and optional `hookLogDir`. Other top-level keys:
 `stateDir` (default `$OCBI_HOME/monitor`), `notifyScript` (`null` to only log), `intervalSeconds`
 (60, used to recognize a gap such as sleep) and `processMatch`. Every threshold in the table can
-be set under `thresholds`, and a count or duration of 0 turns that check off. `OCBI_HOME`
+be set under `thresholds`, and zero disables the CPU or memory check when used for its threshold or sustain duration. A zero hourly notification limit silences alerts. A missing repository config raises an incident after two checks while other stores remain monitored. `OCBI_HOME`
 defaults to `${XDG_DATA_HOME:-~/.local/share}/ocbi`.
 
 ## Check before installing

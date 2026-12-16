@@ -129,10 +129,14 @@ export function loadConfig(configPath, env = process.env, overrides = {}) {
       if (typeof repoConfigPath !== "string" || !path.isAbsolute(repoConfigPath)) throw new Error(`stores[${i}].repositoryConfig must be an absolute path`);
       hookLogDir ??= path.join(path.dirname(repoConfigPath), "logs", "post-checkout");
       if (indexPath === undefined) {
-        const repoConfig = readJsonFile(repoConfigPath, 1024 * 1024);
-        indexPath = repoConfig?.storage?.indexPath;
-        if (typeof indexPath !== "string") throw new Error(`${repoConfigPath} has no storage.indexPath; set stores[${i}].indexPath`);
-        indexPath = expandHome(indexPath);
+        try {
+          const repoConfig = readJsonFile(repoConfigPath, 1024 * 1024);
+          const configured = repoConfig.storage?.indexPath ?? "codebase-index/index";
+          if (typeof configured !== "string" || !configured.trim()) throw new Error("invalid index path");
+          indexPath = path.resolve(path.dirname(path.dirname(repoConfigPath)), expandHome(configured));
+        } catch {
+          return { name, repositoryConfigUnavailable: true, indexPath: null, hookLogDir };
+        }
       }
     }
     for (const [field, value] of [["indexPath", indexPath], ["hookLogDir", hookLogDir]]) {
@@ -144,7 +148,7 @@ export function loadConfig(configPath, env = process.env, overrides = {}) {
     return { name, indexPath, hookLogDir: hookLogDir ?? null };
   });
   const stateDir = expandHome(overrides.stateDir ?? raw.stateDir ?? path.join(home, "monitor"));
-  const notifyScript = expandHome(raw.notifyScript ?? path.join(home, "ocbi-notify.sh"));
+  const notifyScript = raw.notifyScript === null ? null : expandHome(raw.notifyScript ?? path.join(home, "ocbi-notify.sh"));
   if (!path.isAbsolute(stateDir)) throw new Error("stateDir must be an absolute path");
   if (notifyScript !== null && !path.isAbsolute(notifyScript)) throw new Error("notifyScript must be an absolute path or null");
   return { configPath, intervalSeconds, thresholds, processMatch, stores, stateDir, notifyScript };
@@ -282,9 +286,14 @@ function readWorkerLeases(indexPath) {
 export function parseHookLines(lines, pending, fallbackMs) {
   const events = [];
   let { integrity } = pending;
+  let lastTime = fallbackMs;
   for (const line of lines) {
+    if (line.startsWith("== ")) {
+      const stamp = ISO_TS.exec(line)?.[1];
+      if (stamp) lastTime = Date.parse(stamp);
+    }
     if (/Vector fingerprint mismatch|vector index is broken|integrity check: broken|VECTOR_INTEGRITY/i.test(line) && !line.startsWith("== skipped")) {
-      if (line.startsWith("== integrity check: broken")) events.push({ kind: "integrity", ms: fallbackMs });
+      if (line.startsWith("== integrity check: broken")) events.push({ kind: "integrity", ms: lastTime });
       else integrity = true;
       continue;
     }
@@ -373,7 +382,7 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
     chunk = chunk.subarray(0, lastNewline);
     let lines = chunk.toString("utf-8").split("\n");
     if (skipFirst) lines = lines.slice(1);
-    const fallbackMs = prev ? nowMs : stat.mtimeMs;
+    const fallbackMs = prev && prev.ino === ino && start === prev.offset ? nowMs : null;
     const parsed = parseHookLines(lines, pending, fallbackMs);
     for (const event of parsed.events) if (event.ms > nowMs - windowMs && event.ms <= nowMs + 60_000) events.push(event);
     files[name] = { ino, offset: start + lastNewline + 1, ...(parsed.pending.integrity ? { integrity: true } : {}) };
@@ -413,7 +422,6 @@ export function evaluate(config, previous, inputs) {
   const ours = processes.filter((row) => config.processMatch.some((m) => row.command.includes(m)));
   let cpuDelta = 0;
   let rssKiB = 0;
-  const cpuByPid = new Map();
   for (const row of ours) {
     rssKiB += row.rssKiB;
     const key = String(row.pid);
@@ -422,7 +430,6 @@ export function evaluate(config, previous, inputs) {
     if (!gap && seen && Math.abs(seen.startMs - row.startMs) < 5_000 && row.cpuSeconds >= seen.cpuSeconds) {
       const delta = row.cpuSeconds - seen.cpuSeconds;
       cpuDelta += delta;
-      cpuByPid.set(row.pid, (delta * 100_000) / elapsedMs);
     }
   }
   const cpuPercent = elapsedMs > 0 ? (cpuDelta * 100_000) / elapsedMs : null;
@@ -430,7 +437,7 @@ export function evaluate(config, previous, inputs) {
   if (cpuStreak) {
     const avg = Math.round(((prev.cpuAvg ?? cpuPercent) * (cpuStreak.ms - elapsedMs) + cpuPercent * elapsedMs) / Math.max(cpuStreak.ms, 1));
     next.cpuAvg = avg;
-    if (cpuStreak.ms >= t.cpuSustainSeconds * 1000) {
+    if (t.cpuSustainSeconds > 0 && cpuStreak.ms >= t.cpuSustainSeconds * 1000) {
       conditions.push({
         key: "cpu",
         title: "OCBI: high CPU",
@@ -440,7 +447,7 @@ export function evaluate(config, previous, inputs) {
   }
   const rssMiB = Math.round(rssKiB / 1024);
   const rssStreak = streak("rss", t.rssTotalMiB > 0 && rssMiB >= t.rssTotalMiB);
-  if (rssStreak && rssStreak.ms >= t.rssSustainSeconds * 1000) {
+  if (t.rssSustainSeconds > 0 && rssStreak && rssStreak.ms >= t.rssSustainSeconds * 1000) {
     conditions.push({
       key: "rss",
       title: "OCBI: high memory",
@@ -454,6 +461,12 @@ export function evaluate(config, previous, inputs) {
     const nextStore = { events: [] };
     next.stores[name] = nextStore;
 
+    if (store.repositoryConfigUnavailable) {
+      if (streak(`${name}:config`, true).runs >= 2) {
+        conditions.push({ key: `${name}:config`, title: `OCBI: repository config unavailable (${name})`, body: "Check the repository location and index configuration." });
+      }
+      continue;
+    }
     if (!fs.existsSync(store.indexPath)) {
       if (streak(`${name}:missing`, true).runs >= 2) {
         conditions.push({ key: `${name}:store-missing`, title: `OCBI monitor: store not found (${name})`, body: `The index path configured for ${name} does not exist.` });
@@ -470,8 +483,10 @@ export function evaluate(config, previous, inputs) {
         const heldMs = nowMs - lock.startedAtMs;
         const longStreak = streak(`${name}:writer:${lock.token}`, true);
         const lastActivityMs = prevStore.writer?.token === lock.token ? prevStore.writer.activityMs : null;
-        nextStore.writer = { token: lock.token, activityMs };
-        const pidCpu = cpuByPid.get(lock.pid);
+        nextStore.writer = { token: lock.token, activityMs, cpuSeconds: owner.cpuSeconds };
+        const before = prevStore.writer?.cpuSeconds;
+        const pidCpu = !gap && lastActivityMs !== null && owner.cpuSeconds >= before && elapsedMs > 0
+          ? (owner.cpuSeconds - before) * 100_000 / elapsedMs : undefined;
         const quiet = streak(
           `${name}:writer-quiet:${lock.token}`,
           pidCpu !== undefined && pidCpu < t.writerStallCpuPercent && lastActivityMs !== null && activityMs <= lastActivityMs,
@@ -701,7 +716,7 @@ export function run(argv, env = process.env, out = process.stdout) {
   if (options.checkConfig) {
     const stores = config.stores.map((s) => ({
       ...s,
-      indexPathExists: fs.existsSync(s.indexPath),
+      indexPathExists: s.indexPath !== null && fs.existsSync(s.indexPath),
       hookLogDirExists: s.hookLogDir ? fs.existsSync(s.hookLogDir) : null,
     }));
     out.write(`${JSON.stringify({ ...config, stores, notifier }, null, 2)}\n`);

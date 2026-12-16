@@ -10,7 +10,7 @@ plugin comes from the repository's own marketplace
 ([installation](../../docs/installation.md#claude-code)). For why each piece exists, the settings it relies on and the migration from the
 `projects.conf` launcher of earlier versions, read [docs/local-wrapper.md](../../docs/local-wrapper.md).
 
-Each piece is self-contained. Install any subset with `install.sh --pieces`, and delete a piece's
+Each piece is self-contained. Install the monitor separately using its guide. Install other pieces with `install.sh --pieces`, and delete a piece's
 directory once the package does its job natively.
 
 | Piece | Files | Installs to | What it does | Platforms |
