@@ -8152,7 +8152,9 @@ export class Indexer {
     };
   }
 
-  async getIndexFreshness(options: IndexOperationOptions = {}): Promise<IndexFreshnessResult> {
+  async getIndexFreshness(
+    options: IndexOperationOptions & { requireCurrentResolutionDigest?: boolean } = {},
+  ): Promise<IndexFreshnessResult> {
     throwIfOperationAborted(options.signal);
     await options.setPhase?.("scanning");
     await options.heartbeat?.();
@@ -8226,10 +8228,13 @@ export class Indexer {
     ) {
       return { readable: true, current: false, reason: "metadata-changed" };
     }
-    if (!this.isStoredResolutionConfigCurrent(
-      database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey()),
-      localModuleResolutionState,
-    )) {
+    const storedResolutionHash = database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey());
+    // Let an explicit refresh adopt a matching legacy digest under the normal writer
+    // lease. Retrieval and status can keep reading the current index in the meantime.
+    if (options.requireCurrentResolutionDigest && storedResolutionHash && isRawTextResolutionConfigHash(storedResolutionHash)) {
+      return { readable: true, current: false, reason: "migration-required" };
+    }
+    if (!this.isStoredResolutionConfigCurrent(storedResolutionHash, localModuleResolutionState)) {
       return { readable: true, current: false, reason: "metadata-changed" };
     }
     const currentFileHashes = new Map<string, string>();

@@ -19,6 +19,11 @@ import {
   createResolutionConfigChange,
 } from "../src/indexer/resolution-config-state.js";
 import { Database, hashContent } from "../src/native/index.js";
+import {
+  configureAutoIndex,
+  resetAutoIndexCoordinatorsForTests,
+  runCoordinatedIndex,
+} from "../src/utils/auto-index.js";
 
 function git(cwd: string, args: string[]): string {
   return execFileSync("git", ["-c", "gc.auto=0", "-c", "maintenance.auto=false", ...args], {
@@ -470,6 +475,44 @@ describe("resolution config invalidation", () => {
     expect(calleeFile(snapshot, "useLater", "later")).toBe("unresolved");
     expect(calleeFile(snapshot, "useCjs", "cjsHelper")).toBe("packages/cjs/lib.js");
   }
+
+  it.each(process.platform === "win32" ? ["__proto__"] : ["__proto__", "?lib"])("keeps a config-dependent call edge current in %s", async (dir) => {
+    const setAlias = (target: string): void => writeJson(repo, `${dir}/tsconfig.json`, {
+      compilerOptions: { baseUrl: ".", paths: { "tools/*": [`${target}/*`] } },
+    });
+    write(repo, `${dir}/one/support.ts`, "export function showThing() { return 1; }\n");
+    write(repo, `${dir}/two/support.ts`, "export function showThing() { return 2; }\n");
+    write(repo, `${dir}/caller.ts`, 'import { showThing } from "tools/support";\nexport function runTask() { return showThing(); }\n');
+    setAlias("one");
+    const initial = await indexRepo();
+    expect(calleeFile(initial.snapshot, "runTask", "showThing")).toBe(`${dir}/one/support.ts`);
+    setAlias("two");
+    const { snapshot } = await indexRepo();
+    expect(calleeFile(snapshot, "runTask", "showThing")).toBe(`${dir}/two/support.ts`);
+    expect(snapshot).toEqual((await scratchSnapshot()).snapshot);
+  });
+
+  it("adopts a matching legacy digest on explicit index even when retrieval is already current", async () => {
+    await indexRepo();
+    const rawHash = rawTextConfigHash(repo);
+    const currentHash = storedResolutionHash();
+    downgradeStoredState(rawHash);
+    const indexer = createIndexer(repo);
+    configureAutoIndex(repo, "opencode", config, () => indexer, { synchronizeBackgroundWorker: false });
+    try {
+      expect((await indexer.getIndexFreshness()).current).toBe(true);
+      expect(storedResolutionHash()).toBe(rawHash);
+      const result = await runCoordinatedIndex(repo, "opencode", false);
+      expect(result).toMatchObject({ outcome: "ready", stats: { reprocessedFiles: 0 } });
+      expect(storedResolutionHash()).toBe(currentHash);
+      expect(await runCoordinatedIndex(repo, "opencode", false)).toMatchObject({ outcome: "ready", skipped: true });
+    } finally {
+      await resetAutoIndexCoordinatorsForTests();
+      await closeIndexer(indexer);
+    }
+    applyIrrelevantConfigEdits(repo);
+    expect((await indexRepo()).stats.reprocessedFiles).toBe(0);
+  });
 
   it("reprocesses nothing for manifest and config edits that leave resolution unchanged", async () => {
     const initial = await indexRepo();

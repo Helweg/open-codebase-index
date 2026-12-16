@@ -9,8 +9,6 @@ import * as path from "node:path";
 import {
   declaredPackageFormat,
   isJavaScriptFamilyFilePath,
-  MODULE_FORMAT_DEPENDENCY_PREFIX,
-  MODULE_PROBE_DEPENDENCY_PREFIX,
   WORKSPACE_PACKAGE_DEPENDENCY_PREFIX,
 } from "./local-module-resolution.js";
 
@@ -44,11 +42,8 @@ export interface ResolutionConfigStateOptions {
 }
 
 function sortedRecord(entries: Iterable<readonly [string, string]>): Record<string, string> {
-  const record: Record<string, string> = {};
-  for (const [key, value] of [...entries].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0))) {
-    record[key] = value;
-  }
-  return record;
+  // Directory and package names such as "__proto__" must survive a JSON round trip.
+  return Object.fromEntries([...entries].sort(([left], [right]) => (left < right ? -1 : left > right ? 1 : 0)));
 }
 
 function pathDepth(directory: string): number {
@@ -247,12 +242,9 @@ export function createResolutionConfigChange(
           && changedPackages.has(key.slice(WORKSPACE_PACKAGE_DEPENDENCY_PREFIX.length))
         )) return true;
       }
-      // A path may itself begin with the package prefix, so such a key is checked both ways.
+      // An exact path can begin with any dependency prefix, including a literal '?'.
       return aliasScopesChanged && dependencyKeys.some((key) =>
-        !key.startsWith(MODULE_PROBE_DEPENDENCY_PREFIX)
-        && !key.startsWith(MODULE_FORMAT_DEPENDENCY_PREFIX)
-        && isJavaScriptFamilyFilePath(key)
-        && aliasesChangedFor(key)
+        isJavaScriptFamilyFilePath(key) && aliasesChangedFor(key)
       );
     },
   };

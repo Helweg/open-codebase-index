@@ -671,6 +671,7 @@ class AutoIndexCoordinator {
         if (request.checkFreshness && !request.force) {
           if (indexer.getIndexFreshness) {
             const freshness = await indexer.getIndexFreshness({
+              requireCurrentResolutionDigest: request.source === "manual",
               signal: controller.signal,
               setPhase: setOperationPhase,
               heartbeat: heartbeatOperation,
