@@ -509,7 +509,7 @@ export function parseHookLines(lines, pending, fallbackMs) {
       const at = ms ?? fallbackMs;
       if (code !== "0") events.push({ kind: "error", ms: at });
       if (integrity) events.push({ kind: "integrity", ms: at });
-      passes.push({ ms, partial });
+      passes.push({ ms, partial, success: code === "0" });
       integrity = false;
       partial = null;
     } else if (/^== \S+ failed to start a refresh/.test(line)) {
@@ -520,17 +520,21 @@ export function parseHookLines(lines, pending, fallbackMs) {
 }
 
 /**
- * The latest partial pass of one log after `passes`: a partial pass replaces it, and a later dated
- * pass without one clears it. Undated passes say nothing about when they ran and are ignored.
+ * A failed retry can report another severe omission, but it cannot establish that an earlier
+ * omission was fixed. Only a later successful refresh can clear the incident.
  */
-function latestPartial(previous, passes) {
+function latestPartial(previous, passes, threshold) {
   let latest = previous;
   for (const pass of passes) {
-    if (!Number.isFinite(pass.ms)) continue;
-    if (pass.partial !== null) latest = { ms: pass.ms, count: pass.partial };
-    else if (latest && pass.ms >= latest.ms) latest = null;
+    if (latest && pass.ms < latest.ms) continue;
+    if (pass.partial !== null && pass.partial >= threshold) latest = { ms: pass.ms, count: pass.partial };
+    else if (pass.success) latest = null;
   }
   return latest;
+}
+
+function inHookWindow(ms, nowMs, windowMs) {
+  return Number.isFinite(ms) && ms > nowMs - windowMs && ms <= nowMs + 60_000;
 }
 
 function isPartialPass(value) {
@@ -552,7 +556,8 @@ function readRange(file, start, end) {
  * New hook events of one store since the previous run. A file never seen before is read only when
  * it changed within the hook window, and only its tail; events older than the window never count.
  */
-function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
+function scanHookLogs(dir, previousFiles, nowMs, thresholds, firstRun) {
+  const windowMs = thresholds.hookWindowSeconds * 1000;
   const files = {};
   const events = [];
   if (!dir) return { files, events, missing: false };
@@ -579,7 +584,7 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
     let pending = { integrity: false, partial: null };
     // The last partial pass of this log stays through rotation and truncation; a summary waiting
     // for its exit line does not, since the rest of that pass is gone with the old content.
-    let partial = isPartialPass(prev?.partial) && prev.partial.ms > nowMs - windowMs ? prev.partial : null;
+    let partial = isPartialPass(prev?.partial) && inHookWindow(prev.partial.ms, nowMs, windowMs) ? prev.partial : null;
     const record = (offset, waiting) => ({
       ino,
       offset,
@@ -618,8 +623,9 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
     if (skipFirst) lines = lines.slice(1);
     const fallbackMs = prev && prev.ino === ino && start === prev.offset ? nowMs : null;
     const parsed = parseHookLines(lines, pending, fallbackMs);
-    for (const event of parsed.events) if (event.ms > nowMs - windowMs && event.ms <= nowMs + 60_000) events.push(event);
-    partial = latestPartial(partial, parsed.passes.filter((pass) => pass.ms > nowMs - windowMs && pass.ms <= nowMs + 60_000));
+    for (const event of parsed.events) if (inHookWindow(event.ms, nowMs, windowMs)) events.push(event);
+    const recent = parsed.passes.filter((pass) => inHookWindow(pass.ms, nowMs, windowMs));
+    partial = latestPartial(partial, recent, thresholds.partialIndexFileCount);
     files[name] = record(start + lastNewline + 1, parsed.pending);
   }
   return { files, events, missing: false };
@@ -790,7 +796,7 @@ export function evaluate(config, previous, inputs) {
 
     // Post-checkout hook logs.
     const windowMs = t.hookWindowSeconds * 1000;
-    const scan = scanHookLogs(store.hookLogDir, firstRun ? null : prevStore.files, nowMs, windowMs, firstRun || prevStore.files === undefined);
+    const scan = scanHookLogs(store.hookLogDir, firstRun ? null : prevStore.files, nowMs, t, firstRun || prevStore.files === undefined);
     nextStore.files = scan.files;
     const events = [...(prevStore.events ?? []), ...scan.events.map((e) => [e.kind, e.ms])]
       .filter(([, ms]) => ms > nowMs - windowMs)
@@ -821,7 +827,7 @@ export function evaluate(config, previous, inputs) {
     if (t.partialIndexFileCount > 0) {
       const partialCount = Math.max(0, ...Object.values(scan.files)
         .map((file) => file.partial)
-        .filter((p) => isPartialPass(p) && p.ms > nowMs - windowMs && p.ms <= nowMs + 60_000 && p.count >= t.partialIndexFileCount)
+        .filter((p) => isPartialPass(p) && inHookWindow(p.ms, nowMs, windowMs) && p.count >= t.partialIndexFileCount)
         .map((p) => p.count));
       if (partialCount > 0) {
         conditions.push({

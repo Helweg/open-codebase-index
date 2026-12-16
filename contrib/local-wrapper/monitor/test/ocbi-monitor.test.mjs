@@ -869,7 +869,7 @@ describe("partial indexing", () => {
 
   test("an appended exit still needs a timestamp for a partial refresh", () => {
     const { passes } = parseHookLines([vanished(250), "== exit 0"], { integrity: false }, T0);
-    assert.deepEqual(passes, [{ ms: null, partial: 250 }]);
+    assert.deepEqual(passes, [{ ms: null, partial: 250, success: true }]);
   });
 
   test("a skip or failed start separates a pending summary from a later exit", () => {
@@ -882,7 +882,7 @@ describe("partial indexing", () => {
         { integrity: false, partial: 250 },
         null,
       );
-      assert.deepEqual(passes, [{ ms: T0 + MIN, partial: null }]);
+      assert.deepEqual(passes, [{ ms: T0 + MIN, partial: null, success: true }]);
     }
   });
 
@@ -904,7 +904,11 @@ describe("partial indexing", () => {
       header(T0 + 9 * MIN),
       vanished(120),
     ], { integrity: false }, null);
-    assert.deepEqual(passes, [{ ms: T0 + MIN, partial: 3114 }, { ms: T0 + 3 * MIN, partial: null }, { ms: T0 + 6 * MIN, partial: null }]);
+    assert.deepEqual(passes, [
+      { ms: T0 + MIN, partial: 3114, success: true },
+      { ms: T0 + 3 * MIN, partial: null, success: true },
+      { ms: T0 + 6 * MIN, partial: null, success: true },
+    ]);
     assert.equal(pending.partial, 120);
   });
 
@@ -929,6 +933,42 @@ describe("partial indexing", () => {
     runEveryMinute(T0 + MIN, 3);
     assert.deepEqual(notifications(), []);
     assert.doesNotMatch(incidents(), /partial-index/);
+  });
+
+  for (const code of ["1", "signal"]) {
+    test(`a queued exit ${code} cannot hide a partial pass in the same read`, () => {
+      runMonitor(T0);
+      appendHook("wt", [
+        header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`,
+        header(T0 + 3000), `== exit ${code} ${iso(T0 + 4000)}`,
+      ]);
+      runMonitor(T0 + MIN);
+      assert.equal(partialAlerts().length, 1);
+    });
+
+    test(`a later exit ${code} cannot resolve an open partial incident`, () => {
+      runMonitor(T0);
+      appendHook("wt", [header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`]);
+      runMonitor(T0 + MIN);
+      appendHook("wt", [header(T0 + MIN + 1000), `== exit ${code} ${iso(T0 + MIN + 2000)}`]);
+      runEveryMinute(T0 + 2 * MIN, 4);
+      assert.equal(partialAlerts().length, 1);
+      assert.doesNotMatch(incidents(), /RESOLVED app:partial-index/);
+      appendHook("wt", [header(T0 + 6 * MIN), `== exit 0 ${iso(T0 + 6 * MIN + 1000)}`]);
+      runEveryMinute(T0 + 7 * MIN, 3);
+      assert.match(incidents(), /RESOLVED app:partial-index/);
+    });
+  }
+
+  test("a failed refresh can report many missing files, including a mix of read errors and empty files", () => {
+    runMonitor(T0);
+    const mixed = noChunks(150).replace("assets/empty0.json", "lib/a.ts: ENOENT: no such file or directory");
+    appendHook("wt", [header(T0 + 1000), mixed, `== exit 1 ${iso(T0 + 2000)}`]);
+    runMonitor(T0 + MIN);
+    assert.match(partialAlerts()[0], /150 files, some because they could not be read/);
+    appendHook("wt", [header(T0 + MIN + 1000), vanished(1), `== exit 1 ${iso(T0 + MIN + 2000)}`]);
+    runEveryMinute(T0 + 2 * MIN, 4);
+    assert.doesNotMatch(incidents(), /RESOLVED app:partial-index/);
   });
 
   test("a summary whose exit line arrives in a later run is still associated with it", () => {
