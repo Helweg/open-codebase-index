@@ -711,7 +711,45 @@ export function run(argv, env = process.env, out = process.stdout) {
       return 0;
     } else throw new Error(`unknown argument ${arg}`);
   }
-  const config = loadConfig(expandHome(options.config), env, { stateDir: options.stateDir });
+  const configPath = expandHome(options.config);
+  const fallback = path.join(ocbiHome(env), "monitor");
+  let config;
+  try {
+    config = loadConfig(configPath, env, { stateDir: options.stateDir });
+    const result = runChecks(options, config, out);
+    if (!options.dryRun && !options.checkConfig && result === 0) {
+      for (const dir of new Set([fallback, config.stateDir])) {
+        const marker = path.join(dir, "run-failed.json");
+        if (fs.existsSync(marker)) fs.unlinkSync(marker);
+      }
+    }
+    return result;
+  } catch (error) {
+    if (options.dryRun || options.checkConfig) throw error;
+    const raw = config ?? tryReadJson(configPath);
+    const script = raw?.notifyScript === null ? null : expandHome(raw?.notifyScript ?? path.join(ocbiHome(env), "ocbi-notify.sh"));
+    const message = String(error.message ?? error).split("\n")[0].slice(0, 512);
+    for (const dir of new Set([config?.stateDir ?? fallback, fallback])) {
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        const marker = path.join(dir, "run-failed.json");
+        if (tryReadJson(marker)?.message === message) return 1;
+        appendLog(path.join(dir, "incidents.log"), new Date().toISOString() + " RUN-FAILED " + message);
+        fs.writeFileSync(marker, JSON.stringify({ message }), { mode: 0o600 });
+        break;
+      } catch (reportError) {
+        if (dir === fallback) throw reportError;
+      }
+    }
+    const notifier = typeof script === "string" && checkNotifier(script);
+    if (notifier?.ok && raw?.thresholds?.maxNotificationsPerHour !== 0) {
+      notify(notifier.path, "OCBI monitor stopped checking", "Check the monitor configuration and incident log.");
+    }
+    throw error;
+  }
+}
+
+function runChecks(options, config, out) {
   const notifier = checkNotifier(config.notifyScript);
   if (options.checkConfig) {
     const stores = config.stores.map((s) => ({

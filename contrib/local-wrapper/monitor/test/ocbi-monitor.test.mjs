@@ -458,3 +458,28 @@ test("zero sustain durations disable resource alerts", () => {
   runEveryMinute(T0, 3, (now, i) => [[42, T0 - MIN, i * 120, 10000000, OCBI]]);
   assert.deepEqual(notifications(), []);
 });
+
+test("failed runs notify once until a successful check re-arms the alert", () => {
+  const fail = () => {
+    writeConfig({ thresholds: { writerLimitSecond: 60 } });
+    for (let i = 0; i < 3; i++) assert.throws(() => runMonitor(T0 + i * MIN));
+  };
+  fail();
+  assert.equal(incidents().match(/RUN-FAILED/g).length, 1);
+  assert.equal(notifications().length, 1);
+  writeConfig();
+  runMonitor(T0 + 4 * MIN);
+  fail();
+  assert.equal(notifications().length, 2);
+});
+
+test("missing config uses the fallback notifier and invalid log-only config stays quiet", () => {
+  fs.mkdirSync(path.dirname(state));
+  fs.copyFileSync(path.join(dir, "notify.sh"), path.join(dir, "ocbi-home", "ocbi-notify.sh"));
+  writeConfig({ notifyScript: null, thresholds: { unknown: 1 } });
+  assert.throws(() => runMonitor(T0));
+  assert.deepEqual(notifications(), []);
+  fs.unlinkSync(configPath);
+  assert.throws(() => runMonitor(T0 + MIN));
+  assert.equal(notifications().length, 1);
+});

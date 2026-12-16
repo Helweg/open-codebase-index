@@ -104,3 +104,5 @@ node --test contrib/local-wrapper/monitor/test/ocbi-monitor.test.mjs
 
 Synthetic stores, hook logs, `ps` listings and a stub notifier in temporary directories. No
 index, embedding provider or network is needed.
+
+If a scheduled check fails, the monitor records RUN-FAILED in incidents.log and sends a fixed alert once per distinct consecutive failure. A successful check re-arms it. If the configuration cannot load, logs go to `$OCBI_HOME/monitor` and the default notifier is used unless the configuration still specifies a notifier or explicitly disables it. Check launchd.log for startup errors. Dry runs and configuration checks never send notifications.
