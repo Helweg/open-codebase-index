@@ -15,6 +15,7 @@ Fork release on top of 0.38.2-gd.13. Existing stores need no migration or rebuil
 
 - After removing stale chunks, the indexer now counts only embeddings and chunks to decide whether to run automatic garbage collection. This avoids scanning every branch's catalog while holding the writer lock. The cleanup threshold and `index_status` output are unchanged.
 - The optional local monitor gives the process listing more time under load. It logs failed notification attempts and retries while the problem persists. Alerts held back by the hourly limit get another chance when a slot opens.
+- When a name or path match ties the strongest hybrid result for first place on a conceptual search, the hybrid result now wins. This keeps small changes in the candidate list from putting an incidental name match first.
 
 ## [0.38.2-gd.13] - 2026-12-16
 
