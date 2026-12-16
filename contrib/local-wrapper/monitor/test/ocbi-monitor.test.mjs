@@ -1,6 +1,5 @@
-// Synthetic tests for ocbi-monitor.mjs: run with `node --test contrib/local-wrapper/monitor/test/`.
-// Every test builds a fake store, hook log directory, ps listing and notifier in a temporary
-// directory and drives the monitor through its CLI with --now and --ps-file.
+// Run with `node --test contrib/local-wrapper/monitor/test/ocbi-monitor.test.mjs`.
+// Each test uses a temporary store and notifier. Most supply synthetic process listings.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -9,7 +8,7 @@ import * as path from "node:path";
 import { afterEach, beforeEach, describe, test } from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { parseClock, parseHookLines, parsePs, safeText } from "../ocbi-monitor.mjs";
+import { FOOTPRINT_HELPER, isPackageProcess, measureMemory, nodeScript, parseClock, parseFootprint, parseHookLines, parsePs, safeText } from "../ocbi-monitor.mjs";
 
 const MONITOR = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "ocbi-monitor.mjs");
 const T0 = Date.parse("2026-12-16T10:00:00Z");
@@ -115,6 +114,21 @@ afterEach(() => {
 });
 
 describe("parsing", () => {
+  test("the system process listing recognizes the test process as a live writer", {
+    skip: !["darwin", "linux"].includes(process.platform) && "requires /bin/ps",
+  }, () => {
+    writeConfig({ memoryMetric: "rss" });
+    writeLock(process.pid, Date.now());
+    const live = JSON.parse(execFileSync(process.execPath, [MONITOR, "--config", configPath, "--dry-run"], {
+      encoding: "utf-8",
+      env: { ...process.env, TZ: "Pacific/Honolulu", OCBI_HOME: path.join(dir, "ocbi-home") },
+    }));
+    assert.ok(!live.notes.some((note) => note.includes("process that is gone")));
+    const absent = JSON.parse(runMonitor(Date.now(), [], ["--dry-run"]));
+    assert.ok(absent.notes.some((note) => note.includes("process that is gone")));
+    assert.deepEqual(notifications(), []);
+  });
+
   test("ps clocks", () => {
     assert.equal(parseClock("02:05"), 125);
     assert.equal(parseClock("1:02:03"), 3723);
@@ -624,4 +638,224 @@ test("only the first occurrence of a failed check writes to stderr in log-only m
   assert.throws(() => runMonitor(T0), /unknown threshold/);
   assert.throws(() => runMonitor(T0 + MIN), (error) => error.status === 1 && error.stderr === "");
   assert.equal(incidents().match(/RUN-FAILED/g).length, 1);
+});
+
+describe("memory metric", () => {
+  const GiB = 1024 * 1024 * 1024;
+  const CBI = "/opt/homebrew/Cellar/node/26.1.0/bin/node /home/u/.local/share/ocbi/pkg/node_modules/open-codebase-index/dist/cbi.js index --project /p";
+  const WORKER = "/opt/homebrew/bin/node --max-old-space-size=4096 /home/u/.local/share/ocbi/pkg/node_modules/open-codebase-index/dist/mcp-worker.js --host codex";
+
+  /** Footprint helper output: [pid, bytes, startMs] rows or [pid, "err", errno]. */
+  function footprintText(rows) {
+    return rows.map(([pid, a, b]) => (a === "err" ? `${pid} err ${b}` : `${pid} ok ${Math.round(a)} ${Math.floor(b / 1000)} ${(b % 1000) * 1000}`)).join("\n") + "\n";
+  }
+
+  /** One run with a ps listing and footprint helper output (`null` makes the helper fail). */
+  function runWithFootprint(nowMs, rows, footprints, args = []) {
+    const file = path.join(dir, "footprint.txt");
+    if (footprints === null) fs.rmSync(file, { force: true });
+    else fs.writeFileSync(file, footprintText(footprints));
+    return runMonitor(nowMs, rows, ["--footprint-file", file, ...args]);
+  }
+
+  const START = T0 - 60 * MIN;
+  // The verified sample: an index at 3.5 GiB footprint while compression left 49 MiB resident.
+  const compressed = [
+    [801, START, 1, 49 * 1024, CBI],
+    [802, START, 1, 60 * 1024, OCBI],
+    [803, START, 1, 70 * 1024, WORKER],
+  ];
+  const compressedFootprints = [[801, 3602 * 1024 * 1024, START], [802, 3 * GiB, START], [803, 2.5 * GiB, START]];
+
+  test("the installed engines match; commands that only mention them do not", () => {
+    const match = ["/node_modules/open-codebase-index/dist/", "/node_modules/opencode-codebase-index/dist/"];
+    const is = (command) => isPackageProcess({ command }, match);
+    assert.ok(is(OCBI));
+    assert.ok(is(CBI));
+    assert.ok(is(WORKER));
+    assert.ok(is("/usr/local/bin/node --require /x/hook.cjs /Users/a b/node_modules/opencode-codebase-index/dist/cli.js --host codex"));
+    assert.equal(nodeScript("/usr/bin/node /a b/dist/cli.js --host x"), "/a b/dist/cli.js");
+    assert.equal(nodeScript("/Applications/My Tools/bin/node /a/dist/cbi.js index"), "/a/dist/cbi.js");
+    for (const command of [
+      "/usr/bin/grep -r foo /h/node_modules/open-codebase-index/dist/cli.js",
+      "tail -f /h/node_modules/open-codebase-index/dist/cbi.js",
+      "/usr/bin/vim /h/node_modules/open-codebase-index/dist/mcp-worker.js",
+      "/bin/sh -c /opt/node /h/node_modules/open-codebase-index/dist/cli.js",
+      "/opt/node /other/tool.js /h/node_modules/open-codebase-index/dist/cli.js",
+      "/opt/node -e require('/h/node_modules/open-codebase-index/dist/cli.js')",
+      "/opt/node /h/node_modules/open-codebase-index/dist-old/cli.js",
+      "/opt/node relative/node_modules/open-codebase-index/dist/cli.js",
+    ]) assert.equal(is(command), false, command);
+  });
+
+  test("Node options with separate values do not hide package workers", () => {
+    const script = "/opt/node_modules/open-codebase-index/dist/mcp-worker.js";
+    for (const flags of [
+      "--env-file /tmp/profile", "--env-file-if-exists .env", "--input-type module", "--inspect-port 9131",
+      "--env-file=.env --require /opt/preload.cjs", "--disable-warning ExperimentalWarning",
+      "--unhandled-rejections strict", "--report-dir /tmp/reports", "--watch-path /tmp/source",
+    ]) {
+      assert.equal(nodeScript(`node ${flags} ${script}`), script);
+      assert.equal(nodeScript(`node ${flags} /tmp/other.js ${script}`), "/tmp/other.js");
+    }
+  });
+
+  test("a delayed ps listing still identifies live processes and rejects reused pids", () => {
+    // The sample is 20 seconds late. The kernel reports start times with subsecond precision.
+    const listing = [
+      ` 801 Wed Dec 16 09:00:00 2026  3:12.45 50176 ${CBI}`,
+      ` 802 Wed Dec  2 09:00:00 2026  1-06:10:33 2048 ${OCBI}`,
+    ].join("\n");
+    const rows = parsePs(listing, T0 - 20_000);
+    assert.deepEqual(rows.map((row) => row.startMs), [START, START - 14 * 86400_000]);
+    assert.deepEqual(rows, parsePs(listing, T0));
+    const byPid = new Map([
+      [801, { startMs: START + 900, footprintBytes: 9 * GiB }],
+      [802, { startMs: T0, footprintBytes: 2 * GiB }],
+    ]);
+    const memory = measureMemory(rows, { byPid });
+    assert.equal(memory.footprintProcesses, 1);
+    assert.equal(memory.goneProcesses, 1);
+    assert.equal(memory.totalMiB, 9 * 1024);
+  });
+
+  test("helper output parses; a gone or reused pid is left out and an unreadable one falls back", () => {
+    const byPid = parseFootprint("10 ok 2147483648 1797400000 250000\n11 err 3\n12 err 1\n13 ok 1048576 1797400000 0\nnoise\n");
+    assert.deepEqual(byPid.get(10), { footprintBytes: 2 * GiB, startMs: 1797400000250 });
+    const start = 1797400000000;
+    const rows = [10, 11, 12, 13, 14].map((pid) => ({ pid, startMs: pid === 13 ? start - 3600_000 : start, rssKiB: 1024 }));
+    const memory = measureMemory(rows, { byPid });
+    assert.equal(memory.metric, "footprint");
+    assert.equal(memory.footprintProcesses, 1);
+    assert.equal(memory.goneProcesses, 2, "pid 11 exited and pid 13 is another process now");
+    assert.equal(memory.rssProcesses, 2, "pid 12 is not readable and pid 14 got no reply");
+    assert.equal(memory.totalMiB, 2048 + 2);
+    const denied = measureMemory([{ pid: 12, startMs: start, rssKiB: 2048 }], { byPid });
+    assert.equal(denied.metric, "rss");
+    assert.match(denied.reason, /footprint unreadable \(1\)/);
+  });
+
+  test("a sustained high footprint notifies while resident memory stays low", () => {
+    for (let i = 0; i < 5; i += 1) runWithFootprint(T0 + i * MIN, compressed, compressedFootprints);
+    assert.deepEqual(notifications(), [], "under the 5 sustained minutes");
+    const out = JSON.parse(runWithFootprint(T0 + 5 * MIN, compressed, compressedFootprints, ["--dry-run"]));
+    assert.equal(out.metrics.memory.metric, "footprint");
+    assert.equal(out.metrics.memory.rssMiB, 179);
+    assert.equal(out.metrics.memory.totalMiB, 3602 + 3072 + 2560);
+    runWithFootprint(T0 + 5 * MIN, compressed, compressedFootprints);
+    runWithFootprint(T0 + 6 * MIN, compressed, compressedFootprints);
+    const sent = notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /^2\|OCBI: high memory\|Codebase index processes have used about 9\.0 GiB of memory \(physical footprint, compressed memory included\) for 5 minutes\.$/);
+    assert.match(incidents(), /OPEN memory OCBI: high memory/);
+    assert.doesNotMatch(incidents(), /MEMORY-METRIC/);
+  });
+
+  test("a high memory reading starts the timer at that observation", () => {
+    runWithFootprint(T0, compressed, compressedFootprints.map(([pid, , start]) => [pid, GiB, start]));
+    for (let i = 1; i <= 5; i += 1) runWithFootprint(T0 + i * MIN, compressed, compressedFootprints);
+    assert.deepEqual(notifications(), [], "only four minutes since the first high reading");
+    runWithFootprint(T0 + 6 * MIN, compressed, compressedFootprints);
+    assert.equal(notifications().length, 1);
+  });
+
+  test("the same processes measured by resident memory alone never alert", () => {
+    writeConfig({ memoryMetric: "rss" });
+    for (let i = 0; i < 10; i += 1) runWithFootprint(T0 + i * MIN, compressed, compressedFootprints);
+    assert.deepEqual(notifications(), []);
+    assert.equal(incidents(), "", "resident memory by configuration is not a degradation");
+  });
+
+  test("normal memory pressure stays quiet, including high resident memory of shared pages", () => {
+    const rows = [[801, START, 1, 6 * 1024 * 1024, CBI], [802, START, 1, 3 * 1024 * 1024, OCBI]];
+    for (let i = 0; i < 12; i += 1) runWithFootprint(T0 + i * MIN, rows, [[801, 2 * GiB, START], [802, 1 * GiB, START]]);
+    assert.deepEqual(notifications(), []);
+    assert.equal(incidents(), "");
+  });
+
+  test("a failing helper falls back to resident memory, logs once and logs recovery once", () => {
+    const rows = [[801, START, 1, 9 * 1024 * 1024, CBI]];
+    for (let i = 0; i < 7; i += 1) runWithFootprint(T0 + i * MIN, rows, null);
+    const sent = notifications();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /used about 9\.0 GiB of resident memory for 5 minutes/);
+    assert.equal(incidents().match(/MEMORY-METRIC rss \(physical footprint unavailable: footprint helper failed: ENOENT\)/g).length, 1);
+    for (let i = 7; i < 10; i += 1) runWithFootprint(T0 + i * MIN, rows, [[801, 1 * GiB, START]]);
+    assert.equal(incidents().match(/MEMORY-METRIC footprint$/gm).length, 1);
+    assert.equal(incidents().match(/MEMORY-METRIC/g).length, 2);
+    assert.match(incidents(), /RESOLVED memory/);
+  });
+
+  test("a switch of metric restarts the sustain time instead of mixing metrics", () => {
+    const rows = [[801, START, 1, 9 * 1024 * 1024, CBI]];
+    for (let i = 0; i < 4; i += 1) runWithFootprint(T0 + i * MIN, rows, [[801, 9 * GiB, START]]);
+    for (let i = 4; i < 9; i += 1) runWithFootprint(T0 + i * MIN, rows, null);
+    assert.deepEqual(notifications(), [], "neither metric held for 5 minutes");
+    runWithFootprint(T0 + 9 * MIN, rows, null);
+    assert.equal(notifications().length, 1);
+  });
+
+  test("a process without a readable footprint is counted by resident memory and named in the alert", () => {
+    const rows = [...compressed, [804, START, 1, 2 * 1024 * 1024, OCBI]];
+    const footprints = [...compressedFootprints, [804, "err", 1]];
+    for (let i = 0; i < 7; i += 1) runWithFootprint(T0 + i * MIN, rows, footprints);
+    assert.match(notifications()[0], /about 11\.0 GiB of memory \(physical footprint, compressed memory included; resident memory for 1 process\)/);
+  });
+
+  test("a reused pid does not lend its footprint to the listed process", () => {
+    const rows = [[801, START, 1, 100 * 1024, CBI]];
+    for (let i = 0; i < 8; i += 1) runWithFootprint(T0 + i * MIN, rows, [[801, 20 * GiB, T0 + i * MIN]]);
+    assert.deepEqual(notifications(), []);
+  });
+
+  test("memoryMetric is validated and check-config reports the metric", () => {
+    writeConfig({ memoryMetric: "footprint" });
+    assert.throws(() => runMonitor(T0, [], ["--check-config"]), /memoryMetric must be one of auto, rss/);
+    writeConfig({ memoryMetric: "rss" });
+    assert.deepEqual(JSON.parse(runMonitor(T0, [], ["--check-config"])).memory, { configured: "rss", metric: "rss", reason: "memoryMetric is rss" });
+  });
+});
+
+describe("memory metric on this machine", { skip: process.platform !== "darwin" && "macOS only" }, () => {
+  test("the helper reads a disposable process's footprint, and an independent sample agrees", async () => {
+    const script = path.join(dir, "ocbi-fixture", "hold.js");
+    fs.mkdirSync(path.dirname(script));
+    fs.writeFileSync(script, "const kept = []; for (let i = 0; i < 6; i += 1) kept.push(Buffer.alloc(64 * 1024 * 1024, 1)); process.stdout.write('ready\\n'); setInterval(() => kept.length, 1000);\n");
+    const { spawn } = await import("node:child_process");
+    const child = spawn(process.execPath, [script], { stdio: ["ignore", "pipe", "ignore"] });
+    try {
+      await new Promise((resolve, reject) => {
+        child.stdout.once("data", resolve);
+        child.once("exit", () => reject(new Error("fixture exited")));
+      });
+      writeConfig({ processMatch: [path.join(dir, "ocbi-fixture") + "/"], notifyScript: null });
+      // Simulate the LaunchAgent being delayed between taking the run time and sampling ps.
+      const args = [MONITOR, "--config", configPath, "--dry-run", "--now", iso(Date.now() - 20_000)];
+      const out = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf-8", env: { ...process.env, OCBI_HOME: path.join(dir, "ocbi-home") } }));
+      assert.equal(out.metrics.processes, 1);
+      assert.equal(out.metrics.memory.metric, "footprint");
+      assert.equal(out.metrics.memory.footprintProcesses, 1);
+      const helperMiB = out.metrics.memory.totalMiB;
+      assert.ok(helperMiB >= 384 && helperMiB < 1024, `footprint ${helperMiB} MiB`);
+      // Independent read-only samples: top's MEM column and footprint(1), both Apple tools.
+      const top = execFileSync("/usr/bin/top", ["-l", "1", "-s", "0", "-stats", "pid,mem", "-pid", String(child.pid)], { encoding: "utf-8" });
+      const topLine = new RegExp(`^\\s*${child.pid}\\s+(\\d+(?:\\.\\d+)?)([KMG])`, "m").exec(top);
+      assert.ok(topLine, top);
+      const topMiB = Number(topLine[1]) * { K: 1 / 1024, M: 1, G: 1024 }[topLine[2]];
+      assert.ok(Math.abs(topMiB - helperMiB) <= 8, `top ${topMiB} MiB, helper ${helperMiB} MiB`);
+      const direct = parseFootprint(execFileSync("/usr/bin/perl", ["-e", FOOTPRINT_HELPER, String(child.pid)], { encoding: "utf-8" })).get(child.pid);
+      assert.ok(Math.abs(direct.startMs - (Date.now() - 60_000)) < 120_000);
+      if (fs.existsSync("/usr/bin/footprint")) {
+        const sample = /Footprint: (\d+(?:\.\d+)?) ([KMG])B/.exec(execFileSync("/usr/bin/footprint", ["-p", String(child.pid)], { encoding: "utf-8" }));
+        const sampleMiB = Number(sample[1]) * { K: 1 / 1024, M: 1, G: 1024 }[sample[2]];
+        assert.ok(Math.abs(sampleMiB - helperMiB) <= 8, `footprint(1) ${sampleMiB} MiB, helper ${helperMiB} MiB`);
+      }
+      // Asking for a pid that is gone, or one of root, never fails the run.
+      const other = parseFootprint(execFileSync("/usr/bin/perl", ["-e", FOOTPRINT_HELPER, "1", "99999999"], { encoding: "utf-8" }));
+      assert.ok(other.get(1).errno > 0);
+      assert.equal(other.get(99999999).errno, 3);
+    } finally {
+      child.kill();
+    }
+  });
 });

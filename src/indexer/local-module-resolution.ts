@@ -30,6 +30,19 @@ const TYPESCRIPT_SOURCE_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts"] as const;
 export const MODULE_PROBE_DEPENDENCY_PREFIX = "?";
 /** Prefix of a dependency key naming a file whose nearest package format a resolution consulted. */
 export const MODULE_FORMAT_DEPENDENCY_PREFIX = "%";
+/**
+ * Prefix of a dependency key naming a workspace package a bare specifier was looked up in,
+ * whether or not that package existed. The bare prefix alone marks a record captured with
+ * these keys, so an older record is never mistaken for one that consulted no package.
+ */
+export const WORKSPACE_PACKAGE_DEPENDENCY_PREFIX = "#";
+
+/** The only workspace package name a bare specifier can select: `name` or `@scope/name`. */
+export function workspacePackageNameForSpecifier(specifier: string): string | undefined {
+  const segments = specifier.split("/");
+  if (!specifier.startsWith("@")) return segments[0] || undefined;
+  return segments.length >= 2 && segments[1] ? `${segments[0]}/${segments[1]}` : undefined;
+}
 
 /**
  * Dependency keys whose recorded resolutions may change when `filePath` is added, removed, or
@@ -557,6 +570,11 @@ export class TsConfigPathAliasCache {
     const state = resolveTsConfigAliasState(configPath, (candidate) => this.loadConfigCached(candidate));
     this.aliasesByConfigPath.set(configPath, state);
     return state;
+  }
+
+  /** The config file whose aliases apply to an importer, or undefined when none encloses it. */
+  getConfigPathForImporter(importerFilePath: string): string | undefined {
+    return this.findNearestConfigPath(importerFilePath);
   }
 
   getConfigState(importerFilePaths: readonly string[]): LocalModuleResolutionConfigState {
@@ -1476,6 +1494,11 @@ export class LocalModuleCallResolver {
     const packageNames = [...this.workspacePackages.keys()]
       .filter((name) => specifier === name || specifier.startsWith(`${name}/`))
       .sort((left, right) => right.length - left.length || left.localeCompare(right));
+    // Recorded before the lookup so a package that appears later invalidates this miss.
+    const selectableName = workspacePackageNameForSpecifier(specifier);
+    for (const name of new Set([...(selectableName ? [selectableName] : []), ...packageNames])) {
+      this.recordDependency(`${WORKSPACE_PACKAGE_DEPENDENCY_PREFIX}${name}`);
+    }
     const packageName = packageNames[0];
     if (!packageName) return [];
 

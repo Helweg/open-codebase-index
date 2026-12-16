@@ -95,6 +95,12 @@ Source Files → Parse → Chunk → Embed → Store
 
 Changed-file source, parse results, pending embedding text, and queued requests are released between file batches. Embedding requests still use provider-aware dynamic batches and queue backpressure. Failed embedding records are written incrementally as versioned JSONL and streamed during retry, while legacy JSON-array state remains readable.
 
+The project compares a digest of effective import resolution settings (`src/indexer/resolution-config-state.ts`). It covers aliases inherited by each `tsconfig` or `jsconfig`, each workspace package's entry points and export maps, and the nearest manifest's module format for each source directory. Changes to package descriptions, versions, scripts, dependency ranges or formatting leave this digest unchanged when they preserve those settings.
+
+For each JavaScript or TypeScript file, `file-dependencies.<branch-hash>.json` records the modules read, extension and index probes, module format queries and workspace package lookups, including misses. A change to an alias scope or package definition re-resolves project files that read it, including through re-exports. Module format queries are checked again. Any digest change also refreshes JavaScript-family knowledge-base files so their reuse records follow the new digest. Scoped and SCIP-enabled runs, and runs without a trusted record matching the stored digest, fall back to resolving the whole JavaScript family when the digest changes.
+
+An explicit index request adopts the new digest under the writer lease even when a branch is otherwise current. Retrieval and status accept a matching legacy digest without requesting a migration. If the legacy config text has already changed, the next refresh re-resolves the JavaScript-family files once. Files without recorded package lookups are re-resolved on the first change to workspace package resolution.
+
 SQLite mutations participate in one coordinated write transaction, so an interrupted run does not expose partially indexed rows to other connections. Vector, BM25, file-hash, and branch-catalog publication remains at the existing final boundary. These separate artifacts are not claimed to form one cross-storage atomic transaction.
 
 ### Search Flow
