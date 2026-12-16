@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- **Removing symbols from a branch no longer slows down with the size of the store.** Every symbol that left a branch made SQLite read all of that branch's call-edge targets, so an index run that dropped a few hundred symbols from a large branch could spend minutes in the database, and emptying a branch after a failed seed took longer still. The cost now depends only on the removed symbols' own call edges. Existing stores are fixed the first time this release opens them for writing: one trigger is replaced, no rows are rewritten and no rebuild is needed. Earlier releases keep the replaced trigger when they open the same store.
+
 ## [0.38.2-gd.12] - 2026-12-15
 
 Fork release on top of 0.38.2-gd.11. Not published to npm; the GitHub release ships native binaries for linux-x64-gnu (glibc 2.35 or newer) and darwin-arm64, built by GitHub Actions.
