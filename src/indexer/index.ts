@@ -7821,7 +7821,7 @@ export class Indexer {
       scopedSemanticCandidates.length > 0 && scopedKeywordCandidates.length > 0 &&
       !this.config.reranker?.enabled;
     const tiered = balanceConceptualLanes
-      ? fuseConceptualLanes(primaryLane, rescued, rrfK, maxResults * 4)
+      ? fuseConceptualLanes(primaryLane, rescued, scopedKeywordCandidates, { rrfK, rerankTopN, limit: maxResults * 4 })
       : mergeTieredResults(primaryLane, rescued, maxResults * 4);
     const hasCodeHints = extractCodeTermHints(query).length > 0 || identifierHints.length > 0;
 
