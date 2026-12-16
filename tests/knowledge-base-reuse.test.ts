@@ -381,7 +381,7 @@ describe("knowledge-base reuse across branches", () => {
     await indexCurrentBranch();
     git(repo, ["checkout", "-b", "feature"]);
     fs.writeFileSync(path.join(repo, "tsconfig.json"), JSON.stringify({
-      compilerOptions: { baseUrl: ".", paths: { "@sdk/*": ["../sdk/*"] } },
+      compilerOptions: { baseUrl: ".", paths: { "@sdk/*": ["vendor/sdk/*"] } },
     }));
     git(repo, ["add", "."]);
     git(repo, ["commit", "-m", "tsconfig"]);
@@ -391,6 +391,20 @@ describe("knowledge-base reuse across branches", () => {
       path.join(canonicalKnowledgeBase, "client.ts"),
       path.join(canonicalKnowledgeBase, "format.ts"),
     ]);
+  });
+
+  it("reuses JavaScript knowledge-base files when a new project config resolves no alias", async () => {
+    await indexCurrentBranch();
+    git(repo, ["checkout", "-b", "feature"]);
+    // An alias target outside the project is never resolved, so no import can change.
+    fs.writeFileSync(path.join(repo, "tsconfig.json"), JSON.stringify({
+      compilerOptions: { baseUrl: ".", strict: true, paths: { "@sdk/*": ["../sdk/*"] } },
+    }));
+    git(repo, ["add", "."]);
+    git(repo, ["commit", "-m", "tsconfig"]);
+
+    await indexCurrentBranch();
+    expect(knowledgeBaseParses()).toEqual([]);
   });
 
   it("serves a seeded branch from its ancestor when the reuse cache is missing", async () => {
