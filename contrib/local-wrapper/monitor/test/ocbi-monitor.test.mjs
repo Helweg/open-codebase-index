@@ -859,3 +859,136 @@ describe("memory metric on this machine", { skip: process.platform !== "darwin" 
     }
   });
 });
+
+describe("partial indexing", () => {
+  // The summary formatIndexStats prints, for files a checkout lost while a refresh read it.
+  const vanished = (count, at = T0) => `Files not indexed (${count}): ${Array.from({ length: 10 }, (_, i) => `packages/foo/src/x${i}.ts: ENOENT: no such file or directory, open '/tmp/wt-${at}/packages/foo/src/x${i}.ts'`).join(", ")}...`;
+  const noChunks = (count) => `Files not indexed (${count}): ${Array.from({ length: 10 }, (_, i) => `assets/empty${i}.json`).join(", ")}...`;
+  const header = (ms) => `== ${iso(ms)} /tmp/wt-${ms} feature/x abc1234`;
+  const partialAlerts = () => notifications().filter((l) => l.includes("refresh left files unindexed"));
+
+  test("a summary with read failures is dated by its own exit line and nothing after it", () => {
+    const { passes, pending } = parseHookLines([
+      header(T0),
+      vanished(3114),
+      `== exit 0 ${iso(T0 + MIN)}`,
+      header(T0 + 2 * MIN),
+      noChunks(500),
+      `== exit 0 ${iso(T0 + 3 * MIN)}`,
+      header(T0 + 4 * MIN),
+      vanished(200),
+      header(T0 + 5 * MIN),
+      `== exit 0 ${iso(T0 + 6 * MIN)}`,
+      header(T0 + 7 * MIN),
+      vanished(150),
+      `== busy: another index operation holds the store; skipped ${iso(T0 + 8 * MIN)}`,
+      header(T0 + 9 * MIN),
+      vanished(120),
+    ], { integrity: false }, null);
+    assert.deepEqual(passes, [{ ms: T0 + MIN, partial: 3114 }, { ms: T0 + 3 * MIN, partial: null }, { ms: T0 + 6 * MIN, partial: null }]);
+    assert.equal(pending.partial, 120);
+  });
+
+  test("a refresh that exits 0 after a checkout vanished notifies once without file names", () => {
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 10_000), vanished(3114), `== exit 0 ${iso(T0 + 50_000)}`]);
+    runEveryMinute(T0 + MIN, 5);
+    const sent = partialAlerts();
+    assert.equal(sent.length, 1);
+    assert.match(sent[0], /^2\|OCBI: refresh left files unindexed \(app\)\|A background refresh of the app store finished without 3114 files/);
+    assert.doesNotMatch(sent[0], /ENOENT|\/tmp|packages|\.ts|Run/);
+    assert.match(incidents(), /OPEN app:partial-index/);
+    assert.deepEqual(notifications(), sent);
+  });
+
+  test("files without extractable chunks, small counts and an unrelated pass raise nothing", () => {
+    runMonitor(T0);
+    appendHook("chunks", [header(T0 + 1000), noChunks(3114), `== exit 0 ${iso(T0 + 2000)}`]);
+    appendHook("small", [header(T0 + 1000), vanished(99), `== exit 0 ${iso(T0 + 2000)}`]);
+    appendHook("other", [header(T0 + 1000), vanished(3114), header(T0 + 3000), `== exit 0 ${iso(T0 + 4000)}`]);
+    appendHook("busy", [header(T0 + 1000), vanished(3114), `== busy: another index operation holds the store; skipped ${iso(T0 + 4000)}`]);
+    runEveryMinute(T0 + MIN, 3);
+    assert.deepEqual(notifications(), []);
+    assert.doesNotMatch(incidents(), /partial-index/);
+  });
+
+  test("a summary whose exit line arrives in a later run is still associated with it", () => {
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(3114)]);
+    runMonitor(T0 + MIN);
+    assert.deepEqual(partialAlerts(), []);
+    appendHook("wt", [`== exit 0 ${iso(T0 + MIN + 30_000)}`]);
+    runMonitor(T0 + 2 * MIN);
+    assert.equal(partialAlerts().length, 1);
+  });
+
+  test("old partial passes and undated exits on a first read raise nothing", () => {
+    const old = T0 - 120 * MIN;
+    appendHook("old", [header(old), vanished(3114, old), `== exit 0 ${iso(old + 1000)}`], T0 - MIN);
+    appendHook("undated", [vanished(3114), "== exit 0"], T0 - MIN);
+    appendHook("ancient", [header(old), vanished(3114, old), `== exit 0 ${iso(old + 1000)}`], old);
+    runEveryMinute(T0, 3);
+    assert.deepEqual(notifications(), []);
+  });
+
+  test("repeated partial passes stay one incident; a later clean pass of that checkout clears it", () => {
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`]);
+    appendHook("wt2", [header(T0 + 1000), vanished(500), `== exit 0 ${iso(T0 + 2000)}`]);
+    runMonitor(T0 + MIN);
+    appendHook("wt", [header(T0 + MIN + 1000), vanished(3000), `== exit 0 ${iso(T0 + MIN + 2000)}`]);
+    runMonitor(T0 + 2 * MIN);
+    assert.equal(partialAlerts().length, 1);
+    appendHook("wt", [header(T0 + 2 * MIN + 1000), `== exit 0 ${iso(T0 + 2 * MIN + 2000)}`]);
+    appendHook("wt2", [header(T0 + 2 * MIN + 1000), `== exit 0 ${iso(T0 + 2 * MIN + 2000)}`]);
+    runEveryMinute(T0 + 3 * MIN, 4);
+    assert.match(incidents(), /RESOLVED app:partial-index/);
+    assert.equal(partialAlerts().length, 1);
+  });
+
+  test("an incident that nothing renews resolves once the window passes", () => {
+    writeConfig({ thresholds: { hookWindowSeconds: 600 } });
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`]);
+    runEveryMinute(T0 + MIN, 14);
+    assert.equal(partialAlerts().length, 1);
+    assert.match(incidents(), /RESOLVED app:partial-index/);
+  });
+
+  test("the count is configurable and zero disables the check", () => {
+    writeConfig({ thresholds: { partialIndexFileCount: 10 } });
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(12), `== exit 0 ${iso(T0 + 2000)}`]);
+    runMonitor(T0 + MIN);
+    assert.equal(partialAlerts().length, 1);
+    fs.rmSync(state, { recursive: true, force: true });
+    fs.rmSync(notified, { force: true });
+    writeConfig({ thresholds: { partialIndexFileCount: 0 } });
+    runMonitor(T0 + 2 * MIN);
+    appendHook("wt", [header(T0 + 2 * MIN + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2 * MIN + 2000)}`]);
+    runEveryMinute(T0 + 3 * MIN, 2);
+    assert.deepEqual(notifications(), []);
+  });
+
+  test("a rotated log keeps its partial pass and drops a summary still waiting for its exit", () => {
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`, header(T0 + 3000), vanished(3114)]);
+    runMonitor(T0 + MIN);
+    assert.equal(partialAlerts().length, 1);
+    fs.renameSync(path.join(hooks, "wt.log"), path.join(hooks, "wt.log.1"));
+    appendHook("wt", [`== exit 0 ${iso(T0 + MIN + 1000)}`]);
+    runMonitor(T0 + 2 * MIN);
+    // The exit closes nothing it can see, so it is a clean pass and the incident starts to clear.
+    runEveryMinute(T0 + 3 * MIN, 3);
+    assert.match(incidents(), /RESOLVED app:partial-index/);
+    assert.equal(partialAlerts().length, 1);
+  });
+
+  test("dry run reports the condition and sends nothing", () => {
+    runMonitor(T0);
+    appendHook("wt", [header(T0 + 1000), vanished(3114), `== exit 0 ${iso(T0 + 2000)}`]);
+    const out = JSON.parse(runMonitor(T0 + MIN, [], ["--dry-run"]));
+    assert.ok(out.conditions.some((c) => c.key === "app:partial-index"));
+    assert.deepEqual(notifications(), []);
+  });
+});
