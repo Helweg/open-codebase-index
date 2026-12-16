@@ -10,6 +10,8 @@
 //   worker-stalled    a background worker lease whose live process stopped its heartbeat
 //   hook-busy         the post-checkout refresh found the store busy many times in a window
 //   hook-errors       the post-checkout refresh failed repeatedly in a window
+//   partial-index     a refresh finished, even with exit 0, leaving many files unindexed, and its
+//                     summary shows files it could not read (a checkout that changed under it)
 //   integrity         a live `vectors.integrity.json`, a published generation that is gone, or a
 //                     refresh that reported a broken vector index
 //   cpu, memory       sustained CPU or memory across all package processes (memory is the
@@ -49,6 +51,7 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
   hookWindowSeconds: 1800,
   hookBusyCount: 10,
   hookErrorCount: 3,
+  partialIndexFileCount: 100,
   cpuPercent: 150,
   cpuSustainSeconds: 900,
   rssTotalMiB: 8192,
@@ -446,18 +449,48 @@ function readWorkerLeases(indexPath) {
 // ---------------------------------------------------------------------------------------------
 // Hook logs
 
+// The index summary of src/tools/utils.ts formatIndexStats: `<label> (<count>): <first ten>[...]`,
+// each entry a path, or `<path>: <error message>` when the file could not be read or prepared.
+const UNINDEXED_SUMMARY = /^\s*(?:Files not indexed|Files with no extractable chunks) \((\d+)\): /;
+// A file read error as Node.js words it (`ENOENT: no such file or directory, open '...'`).
+const READ_FAILURE = /: (?:ENOENT|EACCES|EPERM|EIO|ENOTDIR|EISDIR|ELOOP|EMFILE|ENFILE|ENAMETOOLONG|ESTALE|EBUSY|ENXIO): /;
+
+/**
+ * The number of files an index summary line reports as not indexed, when the entries it shows
+ * include a file read failure; null for any other line, including a summary of files that were
+ * read but yielded no chunks.
+ */
+export function unreadableSummaryCount(line) {
+  const match = UNINDEXED_SUMMARY.exec(line);
+  if (!match || !READ_FAILURE.test(line.slice(match[0].length))) return null;
+  const count = Number(match[1]);
+  return Number.isSafeInteger(count) ? count : null;
+}
+
 /**
  * Events in post-checkout hook log lines, in order. A pass's own output (an integrity failure
- * message) precedes the `== exit` line that dates it, so such hints wait in `pending`.
+ * message, an index summary) precedes the `== exit` line that dates it, so such hints wait in
+ * `pending`. `passes` lists each exit line with its time (null when undated) and the not-indexed
+ * count of its summary when that summary showed read failures.
  */
 export function parseHookLines(lines, pending, fallbackMs) {
   const events = [];
+  const passes = [];
   let { integrity } = pending;
+  let partial = Number.isSafeInteger(pending.partial) ? pending.partial : null;
   let lastTime = fallbackMs;
   for (const line of lines) {
     if (line.startsWith("== ")) {
       const stamp = ISO_TS.exec(line)?.[1];
       if (stamp) lastTime = Date.parse(stamp);
+      // The header of a new pass, or a skip or start failure: no summary before it belongs to
+      // the next exit line.
+      if (/^== (?:\d{4}-\d{2}-\d{2}T|skipped\b)/.test(line)) partial = null;
+    }
+    const unreadable = unreadableSummaryCount(line);
+    if (unreadable !== null) {
+      partial = unreadable;
+      continue;
     }
     if (/Vector fingerprint mismatch|vector index is broken|integrity check: broken|VECTOR_INTEGRITY/i.test(line) && !line.startsWith("== skipped")) {
       if (line.startsWith("== integrity check: broken")) events.push({ kind: "integrity", ms: lastTime });
@@ -467,6 +500,7 @@ export function parseHookLines(lines, pending, fallbackMs) {
     const ts = ISO_TS.exec(line)?.[1];
     const ms = ts ? Date.parse(ts) : null;
     if (line.startsWith("== busy:")) {
+      partial = null;
       events.push({ kind: "busy", ms: ms ?? fallbackMs });
     } else if (line.startsWith("== skipped") && /vector index is broken/.test(line)) {
       events.push({ kind: "integrity", ms: ms ?? fallbackMs });
@@ -475,12 +509,36 @@ export function parseHookLines(lines, pending, fallbackMs) {
       const at = ms ?? fallbackMs;
       if (code !== "0") events.push({ kind: "error", ms: at });
       if (integrity) events.push({ kind: "integrity", ms: at });
+      passes.push({ ms, partial, success: code === "0" });
       integrity = false;
+      partial = null;
     } else if (/^== \S+ failed to start a refresh/.test(line)) {
       events.push({ kind: "error", ms: ms ?? fallbackMs });
     }
   }
-  return { events, pending: { integrity } };
+  return { events, passes, pending: { integrity, partial } };
+}
+
+/**
+ * A failed retry can report another severe omission, but it cannot establish that an earlier
+ * omission was fixed. Only a later successful refresh can clear the incident.
+ */
+function latestPartial(previous, passes, threshold) {
+  let latest = previous;
+  for (const pass of passes) {
+    if (latest && pass.ms < latest.ms) continue;
+    if (pass.partial !== null && pass.partial >= threshold) latest = { ms: pass.ms, count: pass.partial };
+    else if (pass.success) latest = null;
+  }
+  return latest;
+}
+
+function inHookWindow(ms, nowMs, windowMs) {
+  return Number.isFinite(ms) && ms > nowMs - windowMs && ms <= nowMs + 60_000;
+}
+
+function isPartialPass(value) {
+  return typeof value === "object" && value !== null && Number.isFinite(value.ms) && Number.isSafeInteger(value.count);
 }
 
 function readRange(file, start, end) {
@@ -498,7 +556,8 @@ function readRange(file, start, end) {
  * New hook events of one store since the previous run. A file never seen before is read only when
  * it changed within the hook window, and only its tail; events older than the window never count.
  */
-function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
+function scanHookLogs(dir, previousFiles, nowMs, thresholds, firstRun) {
+  const windowMs = thresholds.hookWindowSeconds * 1000;
   const files = {};
   const events = [];
   if (!dir) return { files, events, missing: false };
@@ -522,10 +581,20 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
     const prev = previousFiles?.[name];
     const ino = String(stat.ino);
     let start;
-    let pending = { integrity: false };
+    let pending = { integrity: false, partial: null };
+    // The last partial pass of this log stays through rotation and truncation; a summary waiting
+    // for its exit line does not, since the rest of that pass is gone with the old content.
+    let partial = isPartialPass(prev?.partial) && inHookWindow(prev.partial.ms, nowMs, windowMs) ? prev.partial : null;
+    const record = (offset, waiting) => ({
+      ino,
+      offset,
+      ...(waiting.integrity ? { integrity: true } : {}),
+      ...(Number.isSafeInteger(waiting.partial) ? { pendingPartial: waiting.partial } : {}),
+      ...(partial ? { partial } : {}),
+    });
     if (prev && prev.ino === ino && stat.size >= prev.offset) {
       start = prev.offset;
-      pending = { integrity: Boolean(prev.integrity) };
+      pending = { integrity: Boolean(prev.integrity), partial: Number.isSafeInteger(prev.pendingPartial) ? prev.pendingPartial : null };
     } else if (prev || (!firstRun && stat.mtimeMs > nowMs - windowMs)) {
       start = 0; // rotated, truncated or created since the last run
     } else if (stat.mtimeMs > nowMs - windowMs) {
@@ -534,16 +603,19 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
       files[name] = { ino, offset: stat.size };
       continue;
     }
-    if (stat.size - start > MAX_LOG_READ_BYTES) start = stat.size - MAX_LOG_READ_BYTES;
+    if (stat.size - start > MAX_LOG_READ_BYTES) {
+      start = stat.size - MAX_LOG_READ_BYTES;
+      pending.partial = null;
+    }
     if (stat.size === start) {
-      files[name] = { ino, offset: start, ...(pending.integrity ? { integrity: true } : {}) };
+      files[name] = record(start, pending);
       continue;
     }
     let chunk = readRange(file, start, stat.size);
     let skipFirst = start > 0 && !(prev && prev.ino === ino && start === prev.offset);
     const lastNewline = chunk.lastIndexOf(0x0a);
     if (lastNewline < 0) {
-      files[name] = { ino, offset: start, ...(pending.integrity ? { integrity: true } : {}) };
+      files[name] = record(start, pending);
       continue;
     }
     chunk = chunk.subarray(0, lastNewline);
@@ -551,8 +623,10 @@ function scanHookLogs(dir, previousFiles, nowMs, windowMs, firstRun) {
     if (skipFirst) lines = lines.slice(1);
     const fallbackMs = prev && prev.ino === ino && start === prev.offset ? nowMs : null;
     const parsed = parseHookLines(lines, pending, fallbackMs);
-    for (const event of parsed.events) if (event.ms > nowMs - windowMs && event.ms <= nowMs + 60_000) events.push(event);
-    files[name] = { ino, offset: start + lastNewline + 1, ...(parsed.pending.integrity ? { integrity: true } : {}) };
+    for (const event of parsed.events) if (inHookWindow(event.ms, nowMs, windowMs)) events.push(event);
+    const recent = parsed.passes.filter((pass) => inHookWindow(pass.ms, nowMs, windowMs));
+    partial = latestPartial(partial, recent, thresholds.partialIndexFileCount);
+    files[name] = record(start + lastNewline + 1, parsed.pending);
   }
   return { files, events, missing: false };
 }
@@ -722,7 +796,7 @@ export function evaluate(config, previous, inputs) {
 
     // Post-checkout hook logs.
     const windowMs = t.hookWindowSeconds * 1000;
-    const scan = scanHookLogs(store.hookLogDir, firstRun ? null : prevStore.files, nowMs, windowMs, firstRun || prevStore.files === undefined);
+    const scan = scanHookLogs(store.hookLogDir, firstRun ? null : prevStore.files, nowMs, t, firstRun || prevStore.files === undefined);
     nextStore.files = scan.files;
     const events = [...(prevStore.events ?? []), ...scan.events.map((e) => [e.kind, e.ms])]
       .filter(([, ms]) => ms > nowMs - windowMs)
@@ -746,6 +820,22 @@ export function evaluate(config, previous, inputs) {
         title: `OCBI: refresh failures (${name})`,
         body: `Background refreshes of the ${name} store failed ${errors} times in the last ${window} minutes. Details are in its post-checkout logs.`,
       });
+    }
+    // A refresh that left many files out because it could not read them (the checkout changed or
+    // vanished under it) still exits 0. One incident per store while the latest pass of any of its
+    // logs within the window was such a pass.
+    if (t.partialIndexFileCount > 0) {
+      const partialCount = Math.max(0, ...Object.values(scan.files)
+        .map((file) => file.partial)
+        .filter((p) => isPartialPass(p) && inHookWindow(p.ms, nowMs, windowMs) && p.count >= t.partialIndexFileCount)
+        .map((p) => p.count));
+      if (partialCount > 0) {
+        conditions.push({
+          key: `${name}:partial-index`,
+          title: `OCBI: refresh left files unindexed (${name})`,
+          body: `A background refresh of the ${name} store finished without ${partialCount} files, some because they could not be read. Searches on that checkout may miss results until its next refresh.`,
+        });
+      }
     }
     if (count("integrity") > 0 && !conditions.some((c) => c.key === `${name}:integrity`)) {
       conditions.push({

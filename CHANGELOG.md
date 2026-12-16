@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- The local health monitor raises a `partial-index` alert when a refresh, even one that exits 0, leaves at least 100 files unindexed (configurable with `partialIndexFileCount`, 0 disables it) and its summary shows that files could not be read, as when a temporary checkout disappears during a refresh.
+
 ## [0.38.2-gd.16] - 2026-12-16
 
 Fork release on top of 0.38.2-gd.15. Existing stores stay readable. No forced rebuild is needed.
