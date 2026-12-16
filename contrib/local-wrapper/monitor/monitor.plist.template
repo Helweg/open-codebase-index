@@ -1,0 +1,37 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<!-- Runs ocbi-monitor.mjs every minute. Replace @LABEL@, @NODE@, @MONITOR@, @CONFIG@, @STATE_DIR@
+     and @PATH@ (see monitor/README.md), write it to ~/Library/LaunchAgents/@LABEL@.plist and load
+     it with launchctl bootstrap. launchd never starts a run while the previous one still runs. -->
+<plist version="1.0">
+<dict>
+  <key>Label</key>
+  <string>@LABEL@</string>
+  <key>ProgramArguments</key>
+  <array>
+    <string>@NODE@</string>
+    <string>@MONITOR@</string>
+    <string>--config</string>
+    <string>@CONFIG@</string>
+  </array>
+  <key>StartInterval</key>
+  <integer>60</integer>
+  <key>RunAtLoad</key>
+  <true/>
+  <key>ProcessType</key>
+  <string>Background</string>
+  <key>LowPriorityIO</key>
+  <true/>
+  <key>Nice</key>
+  <integer>10</integer>
+  <key>EnvironmentVariables</key>
+  <dict>
+    <key>PATH</key>
+    <string>@PATH@</string>
+  </dict>
+  <key>StandardOutPath</key>
+  <string>@STATE_DIR@/launchd.log</string>
+  <key>StandardErrorPath</key>
+  <string>@STATE_DIR@/launchd.log</string>
+</dict>
+</plist>

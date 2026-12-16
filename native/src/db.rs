@@ -5,6 +5,8 @@ use thiserror::Error;
 
 mod branch_prune;
 mod call_graph;
+#[cfg(test)]
+mod cleanup_scaling_tests;
 pub use branch_prune::*;
 pub use call_graph::*;
 
@@ -40,6 +42,39 @@ const SQL_BIND_PARAM_BATCH_SIZE: usize = 900;
 /// queue the overlay rows a `call_edges` or `branch_symbols` delete may orphan.
 const BRANCH_CALL_EDGES_MARKER_KEY: &str = "branch_call_edges_version";
 const BRANCH_CALL_EDGES_MARKER_VERSION: &str = "4";
+/// The trigger that queues a branch's overlay rows for the edges of a symbol
+/// that left the branch. `branch_call_edges_marker_is_current` compares the
+/// store's copy with this text, so a store holding another definition gets this
+/// one on its next writable open while the marker stays at 4: releases that
+/// only check the marker and the trigger's name keep what they find and do not
+/// put their own definition back.
+///
+/// CROSS JOIN fixes the join order. Left to choose, SQLite reads every overlay
+/// row of the branch and looks up each one's edge, once per deleted symbol; in
+/// this order it reads the deleted symbol's edges through `idx_call_edges_from`
+/// and looks up each one's overlay row by primary key. The WHEN clause skips
+/// the body for a branch without overlay rows, which is what the deletes that
+/// drop a whole branch's overlay first leave.
+const BRANCH_CALL_EDGES_MEMBER_DELETED_TRIGGER_SQL: &str = r#"CREATE TRIGGER branch_call_edges_member_deleted
+AFTER DELETE ON branch_symbols
+WHEN EXISTS (SELECT 1 FROM branch_call_edges WHERE branch = OLD.branch)
+  OR EXISTS (SELECT 1 FROM branch_call_edges_stale WHERE branch = OLD.branch)
+BEGIN
+    INSERT OR IGNORE INTO branch_call_edges_pending_gc (branch, edge_id)
+    SELECT bce.branch, bce.edge_id
+    FROM call_edges ce
+    CROSS JOIN branch_call_edges bce
+    WHERE ce.from_symbol_id = OLD.symbol_id
+      AND bce.branch = OLD.branch
+      AND bce.edge_id = ce.id;
+    INSERT OR IGNORE INTO branch_call_edges_pending_gc (branch, edge_id)
+    SELECT st.branch, st.edge_id
+    FROM call_edges ce
+    CROSS JOIN branch_call_edges_stale st
+    WHERE ce.from_symbol_id = OLD.symbol_id
+      AND st.branch = OLD.branch
+      AND st.edge_id = ce.id;
+END"#;
 /// Metadata key set when the queue is installed: rows that earlier writers
 /// orphaned were never queued, so the next drain sweeps every branch once.
 pub(crate) const BRANCH_CALL_EDGES_SWEEP_PENDING_KEY: &str = "branch_call_edges_sweep_pending";
@@ -169,7 +204,18 @@ fn branch_call_edges_marker_is_current(conn: &Connection) -> DbResult<bool> {
         && has_schema_object(conn, "trigger", "branch_call_edges_legacy_write")?
         && has_branch_call_edges_pending_gc(conn)?
         && has_schema_object(conn, "trigger", "branch_call_edges_edge_deleted")?
-        && has_schema_object(conn, "trigger", "branch_call_edges_member_deleted")?)
+        && member_deleted_trigger_is_current(conn)?)
+}
+
+fn member_deleted_trigger_is_current(conn: &Connection) -> DbResult<bool> {
+    let sql: Option<String> = conn
+        .query_row(
+            "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = 'branch_call_edges_member_deleted'",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    Ok(sql.as_deref() == Some(BRANCH_CALL_EDGES_MEMBER_DELETED_TRIGGER_SQL))
 }
 
 /// Create the `branch_call_edges` overlay in one immediate transaction.
@@ -201,6 +247,10 @@ fn branch_call_edges_marker_is_current(conn: &Connection) -> DbResult<bool> {
 /// that drop overlay rows first queue nothing. `INSERT OR REPLACE` deletes
 /// fire neither trigger while `recursive_triggers` is off; the insert trigger
 /// above covers them.
+///
+/// The marker also counts as current only while the store holds this release's
+/// `branch_call_edges_member_deleted`; a store with an earlier definition has
+/// its triggers replaced here, which rewrites no rows.
 ///
 /// A store without `call_edges` or `branch_symbols` has no edges to scope, so
 /// it is left without the overlay and reads use the legacy path.
@@ -288,22 +338,9 @@ fn ensure_branch_call_edges(conn: &Connection) -> DbResult<()> {
                 SELECT branch, edge_id FROM branch_call_edges_stale WHERE edge_id = OLD.id;
             END;
             DROP TRIGGER IF EXISTS branch_call_edges_member_deleted;
-            CREATE TRIGGER branch_call_edges_member_deleted
-            AFTER DELETE ON branch_symbols
-            BEGIN
-                INSERT OR IGNORE INTO branch_call_edges_pending_gc (branch, edge_id)
-                SELECT bce.branch, bce.edge_id
-                FROM call_edges ce
-                JOIN branch_call_edges bce ON bce.branch = OLD.branch AND bce.edge_id = ce.id
-                WHERE ce.from_symbol_id = OLD.symbol_id;
-                INSERT OR IGNORE INTO branch_call_edges_pending_gc (branch, edge_id)
-                SELECT st.branch, st.edge_id
-                FROM call_edges ce
-                JOIN branch_call_edges_stale st ON st.branch = OLD.branch AND st.edge_id = ce.id
-                WHERE ce.from_symbol_id = OLD.symbol_id;
-            END;
             "#,
         )?;
+        conn.execute_batch(BRANCH_CALL_EDGES_MEMBER_DELETED_TRIGGER_SQL)?;
         let has_overlay_rows = || -> DbResult<bool> {
             Ok(conn
                 .query_row(

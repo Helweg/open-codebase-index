@@ -10,7 +10,7 @@ plugin comes from the repository's own marketplace
 ([installation](../../docs/installation.md#claude-code)). For why each piece exists, the settings it relies on and the migration from the
 `projects.conf` launcher of earlier versions, read [docs/local-wrapper.md](../../docs/local-wrapper.md).
 
-Each piece is self-contained. Install any subset with `install.sh --pieces`, and delete a piece's
+Each piece is self-contained. Install the monitor separately using its guide. Install other pieces with `install.sh --pieces`, and delete a piece's
 directory once the package does its job natively.
 
 | Piece | Files | Installs to | What it does | Platforms |
@@ -18,6 +18,7 @@ directory once the package does its job natively.
 | `mcp` | `mcp/ocbi-mcp` | bin dir | `ocbi-mcp` running `$OCBI_HOME/pkg` with the chosen Node.js; the Claude Code and Codex plugins start the first `ocbi-mcp` on `PATH`, so this serves them without `npx`. Placed only in front of a package that reports plugin version skew (gd.9 or later). | macOS, Linux |
 | `rebuild` | `rebuild/ocbi-rebuild.sh`, `rebuild/ocbi-check.sh`, `rebuild/ocbi-rebuild`, `rebuild/ocbi-schedule`, `rebuild/*.plist.template`, `rebuild/systemd/` | `$OCBI_HOME`, bin dir, `~/Library/LaunchAgents` (macOS) or `~/.config/systemd/user` (Linux) | `ocbi-rebuild [checkout]`: full rebuild of a repository's shared store from its primary checkout, in the background, through an on-demand launchd job or systemd user unit. `ocbi-check.sh`: an optional daily timer that notifies when a full rebuild (provider or model change) or a prune is worth doing, and never runs either by itself; the post-checkout hook installed with `--stale-notify` runs the same checks after checkouts, so the timer is mainly for machines that rarely check out a branch. `ocbi-schedule install [checkout...]`, `uninstall`, `status`: loads, removes and reports the jobs. | macOS, Linux |
 | `notify` | `notify/ocbi-notify.sh`, `notify/notifier/` (Swift source) | `$OCBI_HOME` | Desktop notifications for the checks and the rebuild, with an action button: on macOS when the notifier app is built, on Linux when the notification server supports actions and `notify-send` has `--action` (libnotify 0.7.10 or later); otherwise the command ends the text. Without a desktop the notification and its command are printed and logged. | macOS, Linux |
+| `monitor` | `monitor/ocbi-monitor.mjs`, `monitor/monitor.plist.template` | installed by hand, see [monitor/README.md](monitor/README.md) | A read-only health monitor run every minute: flags a shared writer held past the follower limit or stalled, repeated busy or failed post-checkout refreshes, vector integrity failures and sustained CPU or memory of the package's processes, once per incident, through `ocbi-notify.sh`. `install.sh` does not install it. | macOS (launchd); elsewhere from cron |
 | `pkg` | none | `$OCBI_HOME/pkg` | `npm install` of the package spec you pass with `--package`. | macOS, Linux |
 
 `repository-config.example.json` is a starting point for `<git common dir>/codebase-index/config.json`;
