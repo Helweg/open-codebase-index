@@ -82,9 +82,12 @@ function backingDigests() {
 }
 
 describe("enrolled writer using native storage", () => {
-  it("preserves indexed snippets on reopen, reports byte staleness and settles a proven empty branch", () => {
+  it.each([
+    ["reopen", "preserves indexed snippets on reopen, reports byte staleness and settles a proven empty branch"],
+    ["source-fallback", "publishes exact over-cap source windows only with fallback enabled and preserves them on reindex"],
+  ])("%s: %s", (scenario) => {
     const fixture = fileURLToPath(new URL("./fixtures/enrolled-indexer.ts", import.meta.url));
-    complete(spawnSync(process.execPath, ["--import", "tsx", fixture, root], { encoding: "utf8", timeout: 20_000 }));
+    complete(spawnSync(process.execPath, ["--import", "tsx", fixture, root, scenario], { encoding: "utf8", timeout: 20_000 }));
   });
 
   it("keeps independent attempts on one physical identifier and preserves sibling membership and backing", async () => {
