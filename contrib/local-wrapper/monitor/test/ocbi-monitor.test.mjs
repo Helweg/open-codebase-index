@@ -867,6 +867,25 @@ describe("partial indexing", () => {
   const header = (ms) => `== ${iso(ms)} /tmp/wt-${ms} feature/x abc1234`;
   const partialAlerts = () => notifications().filter((l) => l.includes("refresh left files unindexed"));
 
+  test("an appended exit still needs a timestamp for a partial refresh", () => {
+    const { passes } = parseHookLines([vanished(250), "== exit 0"], { integrity: false }, T0);
+    assert.deepEqual(passes, [{ ms: null, partial: 250 }]);
+  });
+
+  test("a skip or failed start separates a pending summary from a later exit", () => {
+    for (const boundary of [
+      `== skipped ${iso(T0)}: the store's vector index is broken`,
+      `== ${iso(T0)} failed to start a refresh`,
+    ]) {
+      const { passes } = parseHookLines(
+        [boundary, `== exit 0 ${iso(T0 + MIN)}`],
+        { integrity: false, partial: 250 },
+        null,
+      );
+      assert.deepEqual(passes, [{ ms: T0 + MIN, partial: null }]);
+    }
+  });
+
   test("a summary with read failures is dated by its own exit line and nothing after it", () => {
     const { passes, pending } = parseHookLines([
       header(T0),

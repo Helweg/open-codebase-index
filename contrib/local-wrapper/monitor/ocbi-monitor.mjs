@@ -485,7 +485,7 @@ export function parseHookLines(lines, pending, fallbackMs) {
       if (stamp) lastTime = Date.parse(stamp);
       // The header of a new pass, or a skip or start failure: no summary before it belongs to
       // the next exit line.
-      if (/^== \d{4}-\d{2}-\d{2}T/.test(line)) partial = null;
+      if (/^== (?:\d{4}-\d{2}-\d{2}T|skipped\b)/.test(line)) partial = null;
     }
     const unreadable = unreadableSummaryCount(line);
     if (unreadable !== null) {
@@ -509,7 +509,7 @@ export function parseHookLines(lines, pending, fallbackMs) {
       const at = ms ?? fallbackMs;
       if (code !== "0") events.push({ kind: "error", ms: at });
       if (integrity) events.push({ kind: "integrity", ms: at });
-      passes.push({ ms: at, partial });
+      passes.push({ ms, partial });
       integrity = false;
       partial = null;
     } else if (/^== \S+ failed to start a refresh/.test(line)) {
@@ -827,7 +827,7 @@ export function evaluate(config, previous, inputs) {
         conditions.push({
           key: `${name}:partial-index`,
           title: `OCBI: refresh left files unindexed (${name})`,
-          body: `A background refresh of the ${name} store finished without ${partialCount} files, some because they could not be read. Searches miss them until a later refresh indexes them.`,
+          body: `A background refresh of the ${name} store finished without ${partialCount} files, some because they could not be read. Searches on that checkout may miss results until its next refresh.`,
         });
       }
     }
