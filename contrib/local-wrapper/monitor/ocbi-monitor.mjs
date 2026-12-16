@@ -87,9 +87,9 @@ function readJsonFile(file, limit = MAX_JSON_BYTES) {
   }
 }
 
-function tryReadJson(file) {
+function tryReadJson(file, limit) {
   try {
-    return readJsonFile(file);
+    return readJsonFile(file, limit);
   } catch {
     return null;
   }
@@ -190,7 +190,8 @@ function readProcesses(options, nowMs) {
     ? fs.readFileSync(options.psFile, "utf-8")
     : execFileSync("/bin/ps", ["-axww", "-o", "pid=,etime=,time=,rss=,command="], {
       encoding: "utf-8",
-      timeout: 10_000,
+      // Background jobs can be throttled while the machine is under load.
+      timeout: 30_000,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
     });
@@ -613,7 +614,9 @@ export function reconcile(config, state, conditions, nowMs) {
     if (incident) {
       incident.misses = 0;
       incident.lastSeenMs = nowMs;
-      if (t.renotifySeconds > 0 && nowMs - incident.notifiedMs >= t.renotifySeconds * 1000) {
+      if (incident.retry) {
+        actions.push({ type: "retry", ...condition });
+      } else if (t.renotifySeconds > 0 && nowMs - incident.notifiedMs >= t.renotifySeconds * 1000) {
         incident.notifiedMs = nowMs;
         actions.push({ type: "renotify", ...condition });
       }
@@ -627,9 +630,9 @@ export function reconcile(config, state, conditions, nowMs) {
   for (const [key, closedMs] of Object.entries(state.recent)) {
     if (nowMs - closedMs > Math.max(t.reopenCooldownSeconds, 3600) * 1000) delete state.recent[key];
   }
-  state.notifications = state.notifications.filter((ms) => nowMs - ms < 3600_000);
+  state.notifications = recentAttempts(state.notifications, nowMs);
   for (const action of actions) {
-    if (action.type !== "open" && action.type !== "renotify") continue;
+    if (action.type !== "open" && action.type !== "renotify" && action.type !== "retry") continue;
     if (state.notifications.length >= t.maxNotificationsPerHour) {
       action.suppressed = "rate limit";
       continue;
@@ -656,8 +659,22 @@ export function checkNotifier(file) {
   }
 }
 
-function notify(notifier, title, body) {
-  execFileSync(notifier, [safeText(title), safeText(body)], { stdio: "ignore", timeout: 20_000 });
+function notify(notifier, title, body, logFile, stamp, key) {
+  try {
+    execFileSync(notifier, [safeText(title), safeText(body)], { stdio: "ignore", timeout: 20_000 });
+    return true;
+  } catch (error) {
+    appendLog(logFile, `${stamp} NOTIFY-FAILED ${key} ${String(error.message ?? error).split("\n")[0]}`);
+    return false;
+  }
+}
+
+function recentAttempts(values, nowMs) {
+  return Array.isArray(values) ? values.filter((ms) => Number.isFinite(ms) && nowMs - ms < 3600_000) : [];
+}
+
+function readState(dir) {
+  return tryReadJson(path.join(dir, "state.json"), 8 * 1024 * 1024);
 }
 
 function appendLog(file, line) {
@@ -729,21 +746,38 @@ export function run(argv, env = process.env, out = process.stdout) {
     const raw = config ?? tryReadJson(configPath);
     const script = raw?.notifyScript === null ? null : expandHome(raw?.notifyScript ?? path.join(ocbiHome(env), "ocbi-notify.sh"));
     const message = String(error.message ?? error).split("\n")[0].slice(0, 512);
+    const when = Date.parse(options.now);
+    const nowMs = Number.isFinite(when) ? when : Date.now();
+    const stamp = new Date(nowMs).toISOString();
+    const limit = raw?.thresholds?.maxNotificationsPerHour ?? DEFAULT_THRESHOLDS.maxNotificationsPerHour;
     for (const dir of new Set([config?.stateDir ?? fallback, fallback])) {
       try {
         fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
         const marker = path.join(dir, "run-failed.json");
-        if (tryReadJson(marker)?.message === message) return 1;
-        appendLog(path.join(dir, "incidents.log"), new Date().toISOString() + " RUN-FAILED " + message);
-        fs.writeFileSync(marker, JSON.stringify({ message }), { mode: 0o600 });
+        const logFile = path.join(dir, "incidents.log");
+        const previous = tryReadJson(marker);
+        const repeated = previous?.message === message;
+        if (repeated && previous.delivered) return 1;
+        if (!repeated) appendLog(logFile, `${stamp} RUN-FAILED ${message}`);
+        // Failed checks cannot rely on being able to write the main state file.
+        // Keep their attempts in the marker until the next successful check.
+        const attempts = recentAttempts(previous?.attempts, nowMs);
+        const normalAttempts = recentAttempts(readState(dir)?.notifications, nowMs);
+        const notifier = typeof script === "string" && checkNotifier(script);
+        const failure = { message, attempts, delivered: false };
+        fs.writeFileSync(marker, JSON.stringify(failure), { mode: 0o600 });
+        if (notifier?.ok && attempts.length + normalAttempts.length < limit) {
+          attempts.push(nowMs);
+          const body = error.code === "ETIMEDOUT"
+            ? "A system check timed out. The monitor will try again on its next run."
+            : "Check the monitor configuration and incident log.";
+          failure.delivered = notify(notifier.path, "OCBI monitor stopped checking", body, logFile, stamp, "monitor");
+          fs.writeFileSync(marker, JSON.stringify(failure), { mode: 0o600 });
+        }
         break;
       } catch (reportError) {
         if (dir === fallback) throw reportError;
       }
-    }
-    const notifier = typeof script === "string" && checkNotifier(script);
-    if (notifier?.ok && raw?.thresholds?.maxNotificationsPerHour !== 0) {
-      notify(notifier.path, "OCBI monitor stopped checking", "Check the monitor configuration and incident log.");
     }
     throw error;
   }
@@ -771,14 +805,11 @@ function runChecks(options, config, out) {
     if (!release) return 0;
   }
   try {
-    let previous = null;
-    try {
-      previous = readJsonFile(statePath, 8 * 1024 * 1024);
-    } catch {
-      previous = null;
-    }
+    const previous = readState(config.stateDir);
     const processes = readProcesses(options, nowMs);
     const { conditions, next, notes, metrics } = evaluate(config, previous, { nowMs, processes });
+    const failed = tryReadJson(path.join(config.stateDir, "run-failed.json"));
+    next.notifications.push(...recentAttempts(failed?.attempts, nowMs));
     const actions = reconcile(config, next, conditions, nowMs);
     const stamp = new Date(nowMs).toISOString();
     if (options.dryRun) {
@@ -795,11 +826,9 @@ function runChecks(options, config, out) {
       const suffix = action.suppressed ? ` (not notified: ${action.suppressed})` : action.type === "reopened" ? " (not notified: reopened within cooldown)" : "";
       appendLog(logFile, `${stamp} ${action.type.toUpperCase()} ${action.key}${detail}${suffix}`);
       if (action.notify && notifier.ok) {
-        try {
-          notify(notifier.path, action.title, action.body);
-        } catch (error) {
-          appendLog(logFile, `${stamp} NOTIFY-FAILED ${action.key} ${error instanceof Error ? error.message.split("\n")[0] : String(error)}`);
-        }
+        const incident = next.incidents[action.key];
+        incident.retry = !notify(notifier.path, action.title, action.body, logFile, stamp, action.key);
+        if (!incident.retry) incident.notifiedMs = nowMs;
       }
     }
     const temporary = `${statePath}.tmp.${process.pid}`;

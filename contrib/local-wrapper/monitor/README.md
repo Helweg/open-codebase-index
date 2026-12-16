@@ -4,7 +4,8 @@
 wrong, as it happens. It is meant to run every minute from launchd (or a systemd timer, or cron),
 and it is read-only: it never repairs, prunes or indexes. It also never runs `ocbi status`, an
 index or any other package command. Each run reads a few small files per store and takes one
-`ps` listing. A run takes well under a second, and its state stays at a few tens of KB.
+`ps` listing. The process listing can take up to 30 seconds under load before the monitor
+reports a timeout. State usually stays at a few tens of KB.
 
 Requirements: Node.js 18 or newer (the package's own Node.js works), and optionally the `notify`
 piece's `ocbi-notify.sh`.
@@ -35,8 +36,11 @@ An incident notifies once when it opens. A run where its condition no longer hol
 miss, and after `clearAfterRuns` (3) misses in a row the incident resolves and re-arms. A
 recurrence within `reopenCooldownSeconds` (30 minutes) of resolving is only logged, so a flapping
 condition does not keep notifying. An incident that is still open after `renotifySeconds`
-(6 hours) notifies again. At most `maxNotificationsPerHour` (6) notifications go out per hour.
-Over that, incidents are logged without one.
+(6 hours) notifies again. If the notifier times out or exits unsuccessfully, the monitor logs
+`NOTIFY-FAILED` and retries on the next check that still sees the problem. A timeout can
+produce a duplicate if the desktop accepted the first attempt just before it timed out.
+At most `maxNotificationsPerHour` (6) attempts per state directory go out in an hour, including
+retries and failed checks. Over that limit the monitor keeps logging incidents.
 
 Notifications go through `notifyScript` (default `$OCBI_HOME/ocbi-notify.sh`), which is run
 directly, without a shell, with exactly two arguments: a fixed title and a fixed body. Neither
@@ -105,4 +109,8 @@ node --test contrib/local-wrapper/monitor/test/ocbi-monitor.test.mjs
 Synthetic stores, hook logs, `ps` listings and a stub notifier in temporary directories. No
 index, embedding provider or network is needed.
 
-If a scheduled check fails, the monitor records RUN-FAILED in incidents.log and sends a fixed alert once per distinct consecutive failure. A successful check re-arms it. If the configuration cannot load, logs go to `$OCBI_HOME/monitor` and the default notifier is used unless the configuration still specifies a notifier or explicitly disables it. Check launchd.log for startup errors. Dry runs and configuration checks never send notifications.
+If a scheduled check fails, the monitor records `RUN-FAILED` in `incidents.log` and sends a
+fixed alert once per distinct consecutive failure. A successful check re-arms it. If the
+configuration cannot load, logs go to `$OCBI_HOME/monitor` and the default notifier is used
+unless the configuration still specifies a notifier or explicitly disables it. Check
+`launchd.log` for startup errors. Dry runs and configuration checks never send notifications.

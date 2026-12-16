@@ -147,6 +147,11 @@ describe("parsing", () => {
     assert.equal(safeText("a Run: rm -rf ~"), "a run - rm -rf ~");
     assert.equal(safeText("x\ny"), "x y");
   });
+
+  test("daily integrity failures use the preceding exit timestamp on a first scan", () => {
+    const { events } = parseHookLines([`== exit 0 ${iso(T0)}`, "== integrity check: broken"], {}, null);
+    assert.deepEqual(events, [{ kind: "integrity", ms: T0 }]);
+  });
 });
 
 describe("idle and old state", () => {
@@ -482,4 +487,76 @@ test("missing config uses the fallback notifier and invalid log-only config stay
   fs.unlinkSync(configPath);
   assert.throws(() => runMonitor(T0 + MIN));
   assert.equal(notifications().length, 1);
+});
+
+function failFirstNotification() {
+  const file = path.join(dir, "notify.sh");
+  const original = fs.readFileSync(file, "utf8");
+  const flag = path.join(dir, "failed-once");
+  fs.writeFileSync(file, `#!/bin/sh\nif [ ! -e '${flag}' ]; then touch '${flag}'; exit 1; fi\n${original}`);
+}
+
+test("a failed monitor alert keeps the original error and retries only until delivery", () => {
+  failFirstNotification();
+  writeConfig({ thresholds: { writerLimitSecond: 60 } });
+  assert.throws(() => runMonitor(T0), /unknown threshold writerLimitSecond/);
+  assert.match(incidents(), /NOTIFY-FAILED monitor/);
+  assert.deepEqual(notifications(), []);
+  for (let i = 1; i <= 3; i++) assert.throws(() => runMonitor(T0 + i * MIN));
+  assert.equal(incidents().match(/RUN-FAILED/g).length, 1);
+  assert.equal(notifications().length, 1);
+  assert.doesNotMatch(notifications()[0], /writerLimitSecond/);
+});
+
+test("a process listing error uses the configured state directory and honors a zero limit", () => {
+  const custom = path.join(dir, "custom");
+  writeConfig({ stateDir: custom, thresholds: { maxNotificationsPerHour: 0 } });
+  const missing = ["--ps-file", path.join(dir, "missing")];
+  assert.throws(() => runMonitor(T0, [], missing));
+  assert.match(fs.readFileSync(path.join(custom, "incidents.log"), "utf8"), /RUN-FAILED/);
+  assert.deepEqual(notifications(), []);
+  runMonitor(T0 + MIN);
+  assert.equal(fs.existsSync(path.join(custom, "run-failed.json")), false);
+  assert.equal(incidents(), "");
+});
+
+test("an incident retries a failed notification only while the condition persists", () => {
+  failFirstNotification();
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  assert.match(incidents(), /NOTIFY-FAILED app:store-missing/);
+  assert.deepEqual(notifications(), []);
+  runEveryMinute(T0 + 2 * MIN, 3);
+  assert.equal(notifications().length, 1);
+  assert.match(incidents(), /RETRY app:store-missing/);
+  assert.equal(incidents().match(/OPEN app:store-missing/g).length, 1);
+});
+
+test("an incident that clears before the retry sends no obsolete notification", () => {
+  failFirstNotification();
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  fs.mkdirSync(index);
+  runEveryMinute(T0 + 2 * MIN, 3);
+  assert.match(incidents(), /RESOLVED app:store-missing/);
+  assert.deepEqual(notifications(), []);
+});
+
+test("failed checks and incident retries share the hourly notification limit", () => {
+  const thresholds = { maxNotificationsPerHour: 1 };
+  writeConfig({ thresholds });
+  failFirstNotification();
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 3);
+  assert.match(incidents(), /RETRY app:store-missing .*rate limit/);
+  writeConfig({ thresholds: { ...thresholds, unknown: 1 } });
+  assert.throws(() => runMonitor(T0 + 5 * MIN));
+  assert.deepEqual(notifications(), []);
+  assert.throws(() => runMonitor(T0 + 62 * MIN));
+  assert.equal(notifications().length, 1);
+  writeConfig({ thresholds });
+  runEveryMinute(T0 + 63 * MIN, 3);
+  assert.equal(notifications().length, 1);
+  runEveryMinute(T0 + 123 * MIN, 3);
+  assert.equal(notifications().length, 2);
 });

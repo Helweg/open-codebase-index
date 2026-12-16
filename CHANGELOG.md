@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- The local monitor gives the process listing more time under load. It logs failed notification attempts, preserves the original check error and retries while the problem persists, within the hourly alert limit.
+
 ## [0.38.2-gd.13] - 2026-12-16
 
 ### Added
