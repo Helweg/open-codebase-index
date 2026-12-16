@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **The automatic orphan check after an index run no longer counts every branch's rows.** When a run removed chunks, the check that decides whether to collect orphaned embeddings read the full database statistics, including branch membership, symbols and call edges, only to compare the embedding and chunk counts. On a store with many branches that took a noticeable part of each refresh. It now reads just those two counts. The threshold, the collection itself and `index_status` output are unchanged.
 - The local monitor gives the process listing more time under load. It logs failed notification attempts, preserves the original check error and retries while the problem persists, within the hourly alert limit.
 
 ## [0.38.2-gd.13] - 2026-12-16

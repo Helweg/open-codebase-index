@@ -4987,10 +4987,10 @@ export class Indexer {
   private async maybeRunOrphanGc(): Promise<CorruptedIndexResetResult | null> {
     if (!this.database) return null;
 
-    const stats = this.database.getStats();
-    if (!stats) return null;
+    const counts = this.database.getOrphanGcCounts();
+    if (!counts) return null;
 
-    const orphanCount = stats.embeddingCount - stats.chunkCount;
+    const orphanCount = counts.embeddingCount - counts.chunkCount;
     if (orphanCount > this.config.indexing.gcOrphanThreshold) {
       try {
         this.database.gcOrphanEmbeddings();

@@ -83,6 +83,12 @@ pub struct DatabaseStats {
 }
 
 #[napi(object)]
+pub struct OrphanGcCounts {
+    pub embedding_count: u32,
+    pub chunk_count: u32,
+}
+
+#[napi(object)]
 pub struct IndexPresence {
     pub has_chunks: bool,
     pub has_symbols: bool,
@@ -686,6 +692,18 @@ impl Database {
                 branch_count: stats.branch_count as u32,
                 symbol_count: stats.symbol_count as u32,
                 call_edge_count: stats.call_edge_count as u32,
+            })
+        })
+    }
+
+    #[napi]
+    pub fn get_orphan_gc_counts(&self) -> Result<OrphanGcCounts> {
+        self.with_conn(|conn| {
+            let counts =
+                db::get_orphan_gc_counts(conn).map_err(|e| Error::from_reason(e.to_string()))?;
+            Ok(OrphanGcCounts {
+                embedding_count: counts.embedding_count as u32,
+                chunk_count: counts.chunk_count as u32,
             })
         })
     }
