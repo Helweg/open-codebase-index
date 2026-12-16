@@ -370,6 +370,65 @@ end
     }
   });
 
+  it("ranks the hybrid evidence leader ahead of an equal-score declaration-name promotion", async () => {
+    const tempDir = fs.realpathSync.native(fs.mkdtempSync(path.join(os.tmpdir(), "conceptual-lane-tie-")));
+    const sourcePath = path.join(tempDir, "app", "delay.ts");
+    const query = "how is the delay computed before retrying";
+    fs.mkdirSync(path.dirname(sourcePath), { recursive: true });
+    fs.writeFileSync(sourcePath, [
+      "export function backoff(attempt: number): number {",
+      "  // The delay is computed before retrying: the delay doubles before retrying each attempt.",
+      "  return Math.min(30_000, 250 * 2 ** attempt);",
+      "}",
+    ].join("\n"));
+    // The strongest lexical match among the name-only declarations leads the promotion lane.
+    const promotedPath = path.join(tempDir, "app", "promoted.ts");
+    fs.writeFileSync(promotedPath, 'export function delay() { return "computed retrying"; }');
+    for (let index = 0; index < 30; index += 1) {
+      fs.writeFileSync(path.join(tempDir, "app", `noise-${index}.ts`),
+        `export function delay() { return "unrelated item ${index}"; }`);
+    }
+
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (_url, init) => {
+      const body = JSON.parse(String(init?.body ?? "{}")) as { input?: string | string[] };
+      const texts = Array.isArray(body.input) ? body.input : [body.input ?? ""];
+      return new Response(JSON.stringify({
+        data: texts.map((text) => ({
+          embedding: text.includes("backoff") || text.includes(query)
+            ? [1, 0, 0, 0, 0, 0, 0, 0]
+            : [0, 1, 0, 0, 0, 0, 0, 0],
+        })),
+        usage: { total_tokens: texts.length },
+      }), { status: 200 });
+    });
+    const indexer = new Indexer(tempDir, parseConfig({
+      embeddingProvider: "custom",
+      customProvider: { baseUrl: "http://localhost:11434/v1", model: "mock-model", dimensions: 8 },
+      indexing: { watchFiles: false, requireProjectMarker: false },
+      search: { minScore: 0, fusionStrategy: "rrf", rrfK: 60, rerankTopN: 20 },
+    }), "opencode");
+
+    try {
+      await indexer.index();
+      let trace: import("../src/indexer/index.js").SearchTrace | undefined;
+      const results = await indexer.search(query, 5, {
+        metadataOnly: true,
+        definitionIntent: false,
+        prioritizeSourcePaths: true,
+        trace: (searchTrace) => { trace = searchTrace; },
+      });
+
+      // Precondition: the two lanes disagree on their leader, so both reach the top score.
+      expect(trace?.postExternalRerankCandidates[0]).toEqual(expect.objectContaining({ name: "backoff" }));
+      expect(results[0]).toEqual(expect.objectContaining({ filePath: sourcePath, name: "backoff", score: 1 }));
+      expect(results[1]).toEqual(expect.objectContaining({ filePath: promotedPath, name: "delay", score: 1 }));
+    } finally {
+      await indexer.close();
+      fetchSpy.mockRestore();
+      fs.rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
   it("keeps hybrid evidence ahead of identifier lanes for multi-term identifier prose", async () => {
     const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), "identifier-prose-search-"));
     const sourcePath = path.join(tempDir, "Src", "Library", "DefaultContractResolver.cs");

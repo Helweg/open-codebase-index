@@ -163,6 +163,32 @@ function applyRrfLaneCoverage(
   fused.sort((a, b) => b.score - a.score);
 }
 
+/**
+ * Blends the declaration name/path promotion lane with the hybrid retrieval
+ * lane for conceptual queries. Each candidate keeps the stronger of its RRF
+ * consensus score and its best lane position, and equal scores keep the RRF
+ * agreement order.
+ *
+ * The leaders of the two lanes always share the top score, so their order
+ * would otherwise depend on how deep the other lane happens to list each of
+ * them. The promotion lane repeats a name/path signal that hybrid reranking
+ * has already weighed, so the hybrid leader takes the first position.
+ */
+export function fuseConceptualLanes(
+  promotionLane: RankedCandidate[],
+  hybridLane: RankedCandidate[],
+  rrfK: number,
+  limit: number
+): RankedCandidate[] {
+  const fused = fuseResultsRrf(promotionLane, hybridLane, rrfK, promotionLane.length + hybridLane.length, true);
+  const hybridLeaderId = hybridLane[0]?.id;
+  const leaderIndex = fused.findIndex((candidate) => candidate.id === hybridLeaderId);
+  if (leaderIndex > 0 && fused[leaderIndex].score === fused[0].score) {
+    fused.unshift(...fused.splice(leaderIndex, 1));
+  }
+  return fused.slice(0, limit);
+}
+
 export function rerankResults(
   query: string,
   candidates: RankedCandidate[],
