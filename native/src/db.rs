@@ -1622,6 +1622,21 @@ pub fn get_stats(conn: &Connection) -> DbResult<DbStats> {
         call_edge_count: call_edge_count as u64,
     })
 }
+/// Count only the two tables the automatic orphan threshold compares. Unlike
+/// `get_stats` it reads no branch, symbol or call-edge table, whose size grows
+/// with every indexed branch.
+pub fn get_orphan_gc_counts(conn: &Connection) -> DbResult<OrphanGcCounts> {
+    let (embedding_count, chunk_count): (i64, i64) = conn.query_row(
+        "SELECT (SELECT COUNT(*) FROM embeddings), (SELECT COUNT(*) FROM chunks)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?;
+    Ok(OrphanGcCounts {
+        embedding_count: embedding_count as u64,
+        chunk_count: chunk_count as u64,
+    })
+}
+
 /// Report which index tables hold any rows, using `EXISTS` probes that stop at
 /// the first row instead of counting whole tables.
 pub fn get_index_presence(conn: &Connection) -> DbResult<IndexPresence> {
@@ -1652,6 +1667,12 @@ pub struct IndexPresence {
     pub has_chunks: bool,
     pub has_symbols: bool,
     pub has_embeddings: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OrphanGcCounts {
+    pub embedding_count: u64,
+    pub chunk_count: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -2643,6 +2664,56 @@ mod tests {
             get_chunk_count(&conn).unwrap(),
             get_stats(&conn).unwrap().chunk_count
         );
+    }
+
+    #[test]
+    fn test_orphan_gc_counts_match_stats_without_unrelated_tables() {
+        let (_temp_dir, conn) = setup_test_db();
+        assert_eq!(
+            get_orphan_gc_counts(&conn).unwrap(),
+            OrphanGcCounts {
+                embedding_count: 0,
+                chunk_count: 0,
+            }
+        );
+
+        upsert_embedding(&conn, "shared", &[0u8; 4], "text", "model").unwrap();
+        upsert_embedding(&conn, "orphan", &[0u8; 4], "text", "model").unwrap();
+        for (chunk_id, file_path) in [("c1", "src/a.ts"), ("c2", "src/b.ts"), ("c3", "src/c.ts")] {
+            upsert_chunk(
+                &conn,
+                chunk_id,
+                "shared",
+                file_path,
+                1,
+                5,
+                None,
+                None,
+                "typescript",
+            )
+            .unwrap();
+        }
+        add_chunks_to_branch(&conn, "main", &["c1".to_string(), "c2".to_string()]).unwrap();
+        upsert_symbol(&conn, &call_graph_symbol("s1", "alpha", "typescript")).unwrap();
+
+        // Three chunks share one embedding, so chunks outnumber embeddings.
+        let expected = OrphanGcCounts {
+            embedding_count: 2,
+            chunk_count: 3,
+        };
+        assert_eq!(get_orphan_gc_counts(&conn).unwrap(), expected);
+        let stats = get_stats(&conn).unwrap();
+        assert_eq!(stats.embedding_count, expected.embedding_count);
+        assert_eq!(stats.chunk_count, expected.chunk_count);
+
+        // Without the branch, symbol and call-edge tables the full stats
+        // fail, while the threshold counts are unaffected.
+        conn.execute_batch(
+            "DROP TABLE branch_call_edges; DROP TABLE call_edges; DROP TABLE branch_symbols; DROP TABLE symbols; DROP TABLE branch_chunks;",
+        )
+        .unwrap();
+        assert!(get_stats(&conn).is_err());
+        assert_eq!(get_orphan_gc_counts(&conn).unwrap(), expected);
     }
 
     #[test]

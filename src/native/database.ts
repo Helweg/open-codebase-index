@@ -9,6 +9,7 @@ import type {
   CommunityData,
   DatabaseStats,
   IndexPresence,
+  OrphanGcCounts,
   PathHopData,
   ReachabilityData,
   SymbolData,
@@ -295,6 +296,11 @@ export class Database {
   getStats(): DatabaseStats {
     this.throwIfClosed();
     return this.inner.getStats();
+  }
+
+  getOrphanGcCounts(): OrphanGcCounts {
+    this.throwIfClosed();
+    return this.inner.getOrphanGcCounts();
   }
 
   getIndexPresence(): IndexPresence {

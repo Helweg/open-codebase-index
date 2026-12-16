@@ -29,6 +29,7 @@ describe("Database", () => {
 
       expect(() => db.getStats()).toThrow("Database is closed");
       expect(() => db.getIndexPresence()).toThrow("Database is closed");
+      expect(() => db.getOrphanGcCounts()).toThrow("Database is closed");
       expect(() => db.getChunkCount()).toThrow("Database is closed");
       expect(() => db.embeddingExists("hash123")).toThrow("Database is closed");
       expect(() => db.setMetadata("key", "value")).toThrow("Database is closed");
@@ -794,6 +795,30 @@ describe("Database", () => {
       expect(db.getIndexPresence()).toEqual({ hasChunks: true, hasSymbols: true, hasEmbeddings: true });
       expect(db.getChunkCount()).toBe(2);
       expect(db.getChunkCount()).toBe(db.getStats().chunkCount);
+    });
+
+    it("should report orphan threshold counts matching full stats", () => {
+      expect(db.getOrphanGcCounts()).toEqual({ embeddingCount: 0, chunkCount: 0 });
+
+      const embedding = Buffer.from(new Float32Array([1.0]).buffer);
+      db.upsertEmbedding("hash_shared", embedding, "text", "model");
+      db.upsertEmbedding("hash_orphan", embedding, "text", "model");
+      for (const chunkId of ["chunk_counts_a", "chunk_counts_b", "chunk_counts_c"]) {
+        db.upsertChunk({
+          chunkId,
+          contentHash: "hash_shared",
+          filePath: `/${chunkId}.ts`,
+          startLine: 1,
+          endLine: 5,
+          language: "typescript",
+        });
+      }
+      db.addChunksToBranch("main", ["chunk_counts_a"]);
+
+      const counts = db.getOrphanGcCounts();
+      const stats = db.getStats();
+      expect(counts).toEqual({ embeddingCount: 2, chunkCount: 3 });
+      expect(counts).toEqual({ embeddingCount: stats.embeddingCount, chunkCount: stats.chunkCount });
     });
   });
 
