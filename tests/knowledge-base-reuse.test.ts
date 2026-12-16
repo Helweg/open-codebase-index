@@ -377,6 +377,44 @@ describe("knowledge-base reuse across branches", () => {
     expect(knowledgeBaseParses()).toEqual([]);
   });
 
+  it.each(["main", "seeded"])("keeps unchanged knowledge-base chunks branch-local without a reuse record on %s", async (branch) => {
+    const file = path.join(knowledgeBase, "other.ts");
+    const storedPath = path.join(canonicalKnowledgeBase, "other.ts");
+    const original = 'export const message = "original";\n';
+    git(repo, ["branch", "alternate"]);
+    git(repo, ["commit", "--allow-empty", "-m", "closer main ancestor"]);
+    fs.writeFileSync(file, original);
+    const mainDb = await indexCurrentBranch();
+    const mainIds = mainDb.getBranchChunkIds("main").sort();
+    const mainGraph = knowledgeBaseGraph(mainDb, "main");
+
+    git(repo, ["checkout", "alternate"]);
+    fs.writeFileSync(file, 'export const message = "alternate";\n');
+    const alternateDb = await indexCurrentBranch();
+    const alternateIds = alternateDb.getBranchChunkIds("alternate").sort();
+    const foreign = alternateDb.getChunksByFile(storedPath)
+      .map((chunk) => chunk.chunkId)
+      .filter((id) => !mainIds.includes(id));
+    expect(foreign.length).toBeGreaterThan(0);
+    expect(alternateIds).toEqual(expect.arrayContaining(foreign));
+
+    git(repo, ["checkout", "main"]);
+    if (branch === "seeded") git(repo, ["checkout", "-b", branch]);
+    fs.writeFileSync(file, original);
+    fs.rmSync(path.join(repo, ".opencode", "index", "knowledge-base-files.json"), { force: true });
+    const refreshed = await indexCurrentBranch();
+    expect(knowledgeBaseParses()).toEqual([]);
+    expect(refreshed.getBranchChunkIds(branch).sort()).toEqual(mainIds);
+    expect(knowledgeBaseGraph(refreshed, branch)).toEqual(mainGraph);
+    expect(refreshed.getBranchChunkIds("alternate").sort()).toEqual(alternateIds);
+
+    const repeat = await (indexer as Indexer).index();
+    expect(repeat.removedChunks).toBe(0);
+    expect(repeat.totalChunks).toBe(0);
+    expect(knowledgeBaseParses()).toEqual([]);
+    expect(refreshed.getBranchChunkIds(branch).sort()).toEqual(mainIds);
+  });
+
   it("reprocesses JavaScript knowledge-base files when a project resolution config appears", async () => {
     await indexCurrentBranch();
     git(repo, ["checkout", "-b", "feature"]);

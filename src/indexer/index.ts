@@ -6398,12 +6398,14 @@ export class Indexer {
       if (scopedRoots && !this.isFileInCurrentScope(metadata.filePath, scopedRoots)) {
         continue;
       }
-      if (
-        restrictExistingChunksToBranch &&
-        this.isFileInProjectRoot(metadata.filePath) &&
-        !previousBranchChunkIdSet.has(key)
-      ) {
-        continue;
+      if (restrictExistingChunksToBranch && !previousBranchChunkIdSet.has(key)) {
+        // Different knowledge-base versions can share a path in the vector store.
+        // Only a reuse record or a fresh parse can identify a matching foreign chunk.
+        const unchangedWithoutRecord = unchangedFilePaths.has(metadata.filePath)
+          && !reusedKnowledgeBaseFiles.has(metadata.filePath);
+        if (unchangedWithoutRecord || this.isFileInProjectRoot(metadata.filePath)) {
+          continue;
+        }
       }
       if (forceScopedReembed && scopedRoots && this.isFileInCurrentScope(metadata.filePath, scopedRoots)) {
         continue;
