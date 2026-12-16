@@ -159,6 +159,29 @@ printf '// checkouts.primary.path OCBI_PLUGIN_VERSION\nconsole.log(process.argv.
 bash "$BO/local-wrapper/install.sh" --pieces mcp --home "$BO/home" --bin-dir "$BO/bin" >/dev/null 2>&1
 check "ocbi-mcp runs the package with the chosen node" grep -qF "exec \"$NODE\" \"$BD/cli.js\" \"\$@\"" "$BO/bin/ocbi-mcp"
 expect_eq "ocbi-mcp passes its arguments to the package's cli.js" "--host claude" "$(env PATH=/usr/bin:/bin "$BO/bin/ocbi-mcp" --host claude)"
+idle_parent="$BO/work trees [1]"
+idle_config="$BO/home/mcp-idle-worktrees.conf"
+git init -q "$idle_parent/primary" || exit 1
+git -C "$idle_parent/primary" commit -qm base --allow-empty || exit 1
+for dir in "$idle_parent/topic" "$BO/elsewhere" "$BO/work trees 1/topic"; do
+  git -C "$idle_parent/primary" worktree add -q --detach "$dir" HEAD || exit 1
+done
+git init -q --separate-git-dir="$BO/separate" "$idle_parent/plain" || exit 1
+run_mcp_in() { (cd "$1" && shift && env PATH=/usr/bin:/bin "$BO/bin/ocbi-mcp" "$@"); }
+expect_eq "linked worktrees keep the default when no policy is installed" "--host claude" "$(run_mcp_in "$idle_parent/topic" --host claude)"
+printf '# seconds parent\n0 %s\n-1 %s\n12s %s\n9999999 %s\n' "$idle_parent" "$idle_parent" "$idle_parent" "$idle_parent" >"$idle_config"
+expect_eq "invalid idle values are ignored" "--host claude" "$(run_mcp_in "$idle_parent/topic" --host claude)"
+printf '90 %s\n120 %s' "$BO/other" "$idle_parent" >>"$idle_config"
+expect_eq "a configured parent opts in its linked worktrees" "--host claude --mcp-idle-timeout 120" "$(run_mcp_in "$idle_parent/topic" --host claude)"
+expect_eq "the other plugin also uses the configured timeout" "--host codex --mcp-idle-timeout 120" "$(run_mcp_in "$idle_parent/topic" --host codex)"
+expect_eq "an explicit timeout wins" "--host claude --mcp-idle-timeout 0" "$(run_mcp_in "$idle_parent/topic" --host claude --mcp-idle-timeout 0)"
+expect_eq "a different project keeps its own defaults" "--host claude --project ../primary" "$(run_mcp_in "$idle_parent/topic" --host claude --project ../primary)"
+expect_eq "a standalone repository in the same folder is unaffected" "--host claude" "$(run_mcp_in "$idle_parent/primary" --host claude)"
+expect_eq "a separate Git directory alone does not opt in" "--host claude" "$(run_mcp_in "$idle_parent/plain" --host claude)"
+expect_eq "other worktree parents are unaffected" "--host claude" "$(run_mcp_in "$BO/elsewhere" --host claude)"
+expect_eq "paths are literal, not shell patterns" "--host claude" "$(run_mcp_in "$BO/work trees 1/topic" --host claude)"
+expect_eq "non-server commands are unchanged" "eval --help" "$(run_mcp_in "$idle_parent/topic" eval --help)"
+rm -f "$idle_config"
 # A shim this installer placed is retired once its package no longer qualifies, so the plugins reach npx.
 printf '// checkouts.primary.path\nconsole.log("old");\n' >"$BD/cli.js"
 out="$(bash "$BO/local-wrapper/install.sh" --pieces mcp --home "$BO/home" --bin-dir "$BO/bin" 2>&1)"

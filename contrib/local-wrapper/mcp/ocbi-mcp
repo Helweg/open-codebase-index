@@ -2,4 +2,20 @@
 # ocbi-mcp of the package in @OCBI_HOME@/pkg, run by a fixed Node.js so a host started
 # outside a login shell finds it. The Claude Code and Codex plugins start the first
 # ocbi-mcp on PATH and fall back to npx only when there is none.
+
+# Only the plugins' plain, cwd-based invocations may inherit an idle timeout.
+# Keep the policy outside the checkout and never interpret it as shell code.
+policy="@OCBI_HOME@/mcp-idle-worktrees.conf"
+if [ "$#" -eq 2 ] && [ "$1" = --host ] && { [ "$2" = claude ] || [ "$2" = codex ]; } &&
+   [ -f "$policy" ] && [ -r "$policy" ] && [ -f .git ] && [ ! -L .git ] &&
+   IFS= read -r pointer <.git && [ "${pointer#gitdir: }" != "$pointer" ] &&
+   [ -f "${pointer#gitdir: }/commondir" ] && checkout=$(pwd -P); then
+  while IFS=' ' read -r seconds parent || [ -n "$parent" ]; do
+    case "$seconds" in ''|*[!0-9]*|0*|???????*) continue ;; esac
+    if [ -n "$parent" ] && [ "$parent" = "${checkout%/*}" ]; then
+      set -- "$@" --mcp-idle-timeout "$seconds"
+      break
+    fi
+  done <"$policy"
+fi
 exec "@NODE@" "@OCBI_HOME@/pkg/node_modules/open-codebase-index/dist/cli.js" "$@"

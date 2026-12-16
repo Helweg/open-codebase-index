@@ -57,6 +57,30 @@ every option.
 environment variables. Setting `OCBI_HOME` overrides that, and `OCBI_NODE` overrides the Node.js
 chosen at install time.
 
+## Release idle worktree engines
+
+Each active MCP engine can hold a separate copy of a large index in memory.
+If you keep temporary linked worktrees under a dedicated folder, you can have
+the launcher pass [an idle timeout](../../docs/configuration.md#mcp-engine-idle-timeout)
+for those sessions. The connection stays open and the next request wakes the
+engine. File watching pauses while the engine sleeps, so keep checkouts that
+need continuous watching outside these folders.
+
+Create `$OCBI_HOME/mcp-idle-worktrees.conf` with one line per folder. For example,
+to release an engine after two idle minutes in any linked worktree directly
+under `/home/me/topic branches`, use
+
+```text
+120 /home/me/topic branches
+```
+
+Use a positive number of seconds (1–999999), a space and the absolute physical
+parent path without a trailing slash. The first valid matching line wins.
+Paths are literal. The launcher checks the file at startup only for
+`ocbi-mcp --host claude` and `ocbi-mcp --host codex` from a linked worktree
+root. Explicit project or timeout arguments pass through unchanged. Remove the
+line to restore the default for new sessions.
+
 ## Configure a repository
 
 For a repository at `~/src/myproject` (a normal clone, git common dir `~/src/myproject/.git`):
