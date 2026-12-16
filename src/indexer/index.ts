@@ -146,8 +146,16 @@ import {
   LocalModuleCallResolver,
   MODULE_FORMAT_DEPENDENCY_PREFIX,
   moduleDependencyKeysForPath,
+  WORKSPACE_PACKAGE_DEPENDENCY_PREFIX,
   TsConfigPathAliasCache,
 } from "./local-module-resolution.js";
+import type { ResolutionConfigState } from "./resolution-config-state.js";
+import {
+  computeResolutionConfigState,
+  createResolutionConfigChange,
+  isRawTextResolutionConfigHash,
+  parseResolutionConfigState,
+} from "./resolution-config-state.js";
 import {
   buildKnowledgeBaseReuseCache,
   computeKnowledgeBaseRoots,
@@ -686,8 +694,11 @@ export interface IndexFreshnessResult {
 }
 
 interface LocalModuleResolutionState {
+  /** Digest of the inputs the resolver reads; unchanged by config text it does not resolve with. */
   configHash: string;
-  presentConfigHash: string;
+  /** The digest of raw config text and missing lookups that earlier versions stored. */
+  rawTextConfigHash: () => string;
+  resolutionConfig: ResolutionConfigState;
   pathAliasCache: TsConfigPathAliasCache;
   workspacePackages: ReturnType<typeof getLocalWorkspacePackages>;
 }
@@ -1446,6 +1457,7 @@ export class Indexer {
   private fileDependencyGraphPath: string = "";
   private fileDependencyEntries: Map<string, string[]> | null = null;
   private fileDependencyModuleFormats: Map<string, string> = new Map();
+  private fileDependencyResolutionConfig: ResolutionConfigState | null = null;
   private fileEdgeFingerprints: Map<string, string> | null = null;
   private failedBatchesPath: string = "";
   private currentBranch: string = "default";
@@ -1837,6 +1849,7 @@ export class Indexer {
   private loadFileHashCache(): void {
     this.fileDependencyEntries = null;
     this.fileDependencyModuleFormats = new Map();
+    this.fileDependencyResolutionConfig = null;
     this.fileEdgeFingerprints = null;
     if (!existsSync(this.fileHashCachePath)) {
       this.fileHashCache = new Map();
@@ -1887,6 +1900,8 @@ export class Indexer {
       const edgeFingerprints = parseEdgeFingerprints(record.edgeFingerprints);
       if (!edgeFingerprints) return null;
       this.fileDependencyModuleFormats = loadedFormats;
+      // Absent from graphs written before resolver inputs were recorded.
+      this.fileDependencyResolutionConfig = parseResolutionConfigState(record.resolutionConfig);
       this.fileEdgeFingerprints = edgeFingerprints;
       return loaded;
     } catch (error: unknown) {
@@ -1902,6 +1917,7 @@ export class Indexer {
     entries: ReadonlyMap<string, readonly string[]>;
     moduleFormats: ReadonlyMap<string, string>;
     edgeFingerprints: ReadonlyMap<string, string>;
+    resolutionConfig: ResolutionConfigState;
   }): void {
     const obj: Record<string, string> = {};
     for (const [k, v] of this.fileHashCache) {
@@ -1912,6 +1928,7 @@ export class Indexer {
     if (!dependencyGraph) {
       this.fileDependencyEntries = null;
       this.fileDependencyModuleFormats = new Map();
+      this.fileDependencyResolutionConfig = null;
       this.fileEdgeFingerprints = null;
       rmSync(this.fileDependencyGraphPath, { force: true });
       return;
@@ -1934,10 +1951,12 @@ export class Indexer {
       entries,
       moduleFormats,
       edgeFingerprints,
+      resolutionConfig: dependencyGraph.resolutionConfig,
     };
     this.atomicPublishSync(this.fileDependencyGraphPath, (tempPath) => writeFileSync(tempPath, JSON.stringify(graph)));
     this.fileDependencyEntries = new Map(Object.entries(entries));
     this.fileDependencyModuleFormats = new Map(Object.entries(moduleFormats));
+    this.fileDependencyResolutionConfig = dependencyGraph.resolutionConfig;
     this.fileEdgeFingerprints = new Map(Object.entries(edgeFingerprints));
   }
 
@@ -5653,12 +5672,17 @@ export class Indexer {
   }
 
   private getLocalModuleResolutionState(files: readonly { path: string }[]): LocalModuleResolutionState {
+    const loadedFileTexts = new Map<string, string | undefined>();
     const loadFileText = (configPath: string): string | undefined => {
+      if (loadedFileTexts.has(configPath)) return loadedFileTexts.get(configPath);
+      let text: string | undefined;
       try {
-        return readFileSync(path.join(this.materializedProjectRoot, ...configPath.split("/")), "utf-8");
+        text = readFileSync(path.join(this.materializedProjectRoot, ...configPath.split("/")), "utf-8");
       } catch {
-        return undefined;
+        text = undefined;
       }
+      loadedFileTexts.set(configPath, text);
+      return text;
     };
     const pathAliasCache = new TsConfigPathAliasCache(loadFileText);
     const importerPaths = files.flatMap((file) => {
@@ -5669,19 +5693,39 @@ export class Indexer {
     const workspaceManifestPaths = getLocalWorkspacePackageManifestPaths(importerPaths, loadFileText);
     const workspacePackages = getLocalWorkspacePackages(importerPaths, loadFileText);
     const tsconfig = pathAliasCache.getConfigState(importerPaths);
-    const packageManifests = workspaceManifestPaths.map((manifestPath) => [
-      manifestPath,
-      loadFileText(manifestPath) ?? null,
-    ] as const);
-    const configHash = hashContent(JSON.stringify({ tsconfig, packageManifests }));
-    // Missing config lookups depend on which project directories hold sources, so a new
-    // directory would change configHash without changing how any import resolves.
-    const presentConfigHash = hashContent(JSON.stringify({
-      tsconfig: tsconfig.filter(([, content]) => content !== null),
-      packageManifests: packageManifests.filter(([, content]) => content !== null),
+    // Kept only to recognize an index written before resolver inputs were digested:
+    // identical raw text proves nothing changed, so such an index is adopted as it is.
+    const rawTextConfigHash = (): string => hashContent(JSON.stringify({
+      tsconfig,
+      packageManifests: workspaceManifestPaths.map((manifestPath) => [
+        manifestPath,
+        loadFileText(manifestPath) ?? null,
+      ] as const),
     }));
+    // The snapshot above must precede this: it reads configs no importer resolves through.
+    const resolutionConfig = computeResolutionConfigState({
+      importerPaths,
+      loadFileText,
+      pathAliasCache,
+      workspacePackages,
+      hash: hashContent,
+      packageManifestMaxBytes: PACKAGE_MANIFEST_MAX_BYTES,
+    });
 
-    return { configHash, presentConfigHash, pathAliasCache, workspacePackages };
+    return {
+      configHash: resolutionConfig.configHash,
+      rawTextConfigHash,
+      resolutionConfig,
+      pathAliasCache,
+      workspacePackages,
+    };
+  }
+
+  /** Whether the index was last resolved under the resolver inputs now on disk. */
+  private isStoredResolutionConfigCurrent(storedHash: string | null, state: LocalModuleResolutionState): boolean {
+    if (storedHash === null) return false;
+    if (storedHash === state.configHash) return true;
+    return isRawTextResolutionConfigHash(storedHash) && storedHash === state.rawTextConfigHash();
   }
 
   async indexBranchIfMissing(
@@ -5929,9 +5973,22 @@ export class Indexer {
     }
     const needsCallGraphResolutionMigration =
       database.getMetadata(this.getCallGraphResolutionMetadataKey()) !== CALL_GRAPH_RESOLUTION_VERSION;
-    const localModuleResolutionConfigChanged =
-      database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey())
-      !== this.localModuleResolutionConfigHash;
+    const storedResolutionConfigHash = database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey());
+    const resolutionConfigChanged =
+      !this.isStoredResolutionConfigCurrent(storedResolutionConfigHash, localModuleResolutionState);
+    // Unchanged JS/Python files keep their edges unless a module they resolved
+    // through changed, appeared, or disappeared. Files without a trusted record
+    // fall back to reprocessing their whole language family.
+    const dependencyGraphEligible = scopedRoots === null && this.scipTypeScriptState.outcome === "disabled";
+    const previousDependencyEntries = dependencyGraphEligible ? this.fileDependencyEntries : null;
+    // A changed resolver input re-resolves only the files that read it, provided the
+    // dependency record describes exactly the inputs the stored edges were resolved under.
+    const resolutionConfigChange = resolutionConfigChanged
+      && previousDependencyEntries
+      && this.fileDependencyResolutionConfig?.configHash === storedResolutionConfigHash
+      ? createResolutionConfigChange(this.fileDependencyResolutionConfig, localModuleResolutionState.resolutionConfig)
+      : null;
+    const localModuleResolutionConfigChanged = resolutionConfigChanged && !resolutionConfigChange;
     let javaScriptGraphSourcesChanged = Array.from(this.fileHashCache.keys()).some((filePath) =>
       (!scopedRoots || this.isFileInCurrentScope(filePath, scopedRoots))
       && isJavaScriptFamilyFilePath(filePath)
@@ -5964,9 +6021,15 @@ export class Indexer {
       if (!cachedHashMatches && isPythonFilePath(storedPath)) {
         pythonGraphSourcesChanged = true;
       }
+      // Knowledge-base reuse is recorded per resolver-input digest, so a file outside the
+      // project is re-recorded under the new digest instead of dropping out of reuse.
+      const refreshesKnowledgeBaseReuse = resolutionConfigChange !== null
+        && isJavaScriptFamilyFilePath(storedPath)
+        && knowledgeBaseReuse?.rootFor(storedPath) !== undefined;
       const needsCallGraphRefresh = cachedHashMatches
         && (
           staleCallEdgeFilePaths.has(storedPath)
+          || refreshesKnowledgeBaseReuse
           || (
             (needsCallGraphResolutionMigration || localModuleResolutionConfigChanged || scipStateChanged)
             && (
@@ -6017,13 +6080,8 @@ export class Indexer {
       scopedRoots,
       scipActive: scipConfig.enabled || recordsScipTypeScriptEnrichment(storedScipState),
       upgradeKeywordTokenizer,
-      localModuleResolutionConfigHash: localModuleResolutionState.presentConfigHash,
+      localModuleResolutionConfigHash: localModuleResolutionState.configHash,
     });
-    // Unchanged JS/Python files keep their edges unless a module they resolved
-    // through changed, appeared, or disappeared. Files without a trusted record
-    // fall back to reprocessing their whole language family.
-    const dependencyGraphEligible = scopedRoots === null && this.scipTypeScriptState.outcome === "disabled";
-    const previousDependencyEntries = dependencyGraphEligible ? this.fileDependencyEntries : null;
     // Call-edge rows carry no branch, so identical files on two branches share
     // them and the last branch indexed decides their targets. Files whose rows
     // no longer match what this branch recorded are re-resolved. An existing
@@ -6229,7 +6287,7 @@ export class Indexer {
         moduleFormatChanged = true;
       }
     }
-    if (javaScriptGraphSourcesChanged || pythonGraphSourcesChanged || moduleFormatChanged) {
+    if (javaScriptGraphSourcesChanged || pythonGraphSourcesChanged || moduleFormatChanged || resolutionConfigChange) {
       let processedDescriptors = 0;
       for (const [storedPath, descriptor] of allFileDescriptors) {
         if (processedDescriptors > 0 && processedDescriptors % 256 === 0) {
@@ -6238,12 +6296,17 @@ export class Indexer {
         }
         processedDescriptors += 1;
         if (
-          !((javaScriptGraphSourcesChanged || moduleFormatChanged) && isJavaScriptFamilyFilePath(storedPath))
+          !((javaScriptGraphSourcesChanged || moduleFormatChanged || resolutionConfigChange)
+            && isJavaScriptFamilyFilePath(storedPath))
           && !(pythonGraphSourcesChanged && isPythonFilePath(storedPath))
         ) continue;
         if (changedFilePathSet.has(storedPath) || reusedKnowledgeBaseFiles.has(storedPath)) continue;
         const dependencyKeys = previousDependencyEntries?.get(storedPath.split(path.sep).join("/"));
-        if (dependencyKeys && !dependencyKeys.some((key) => affectedDependencyKeys.has(key))) continue;
+        if (
+          dependencyKeys
+          && !dependencyKeys.some((key) => affectedDependencyKeys.has(key))
+          && !(isJavaScriptFamilyFilePath(storedPath) && resolutionConfigChange?.affects(dependencyKeys))
+        ) continue;
         unchangedFilePaths.delete(storedPath);
         changedFileDescriptors.push(descriptor);
         changedFilePathSet.add(storedPath);
@@ -6408,6 +6471,7 @@ export class Indexer {
       entries: Map<string, string[]>;
       moduleFormats: Map<string, string>;
       edgeFingerprints: Map<string, string>;
+      resolutionConfig: ResolutionConfigState;
     } | undefined => {
       if (!dependencyGraphEligible) return undefined;
       const entries = new Map<string, string[]>();
@@ -6432,7 +6496,12 @@ export class Indexer {
       }
       // Recorded after the commit so the next run can tell whether a run on
       // another branch rewrote any of this branch's shared call-edge rows.
-      return { entries, moduleFormats, edgeFingerprints: database.getCallEdgeFingerprintsForBranch(branchCatalogKey) };
+      return {
+        entries,
+        moduleFormats,
+        edgeFingerprints: database.getCallEdgeFingerprintsForBranch(branchCatalogKey),
+        resolutionConfig: localModuleResolutionState.resolutionConfig,
+      };
     };
     const localModuleResolver = new LocalModuleCallResolver({
       filePaths: [...sourceDescriptorsByPath.keys()],
@@ -6751,7 +6820,10 @@ export class Indexer {
           const fileLanguage = parsed.symbols[0]?.language ?? parsed.chunks[0]?.language;
           if (!fileLanguage || !CALL_GRAPH_LANGUAGES.has(fileLanguage)) {
             if (tracksModuleDependencies) {
-              capturedFileDependencies.set(descriptor.storedPath.split(path.sep).join("/"), []);
+              capturedFileDependencies.set(
+                descriptor.storedPath.split(path.sep).join("/"),
+                isJavaScriptFamilyFilePath(parsed.path) ? [WORKSPACE_PACKAGE_DEPENDENCY_PREFIX] : [],
+              );
             }
             continue;
           }
@@ -6831,9 +6903,13 @@ export class Indexer {
             }
           };
           if (tracksModuleDependencies) {
+            const dependencyKeys = await localModuleResolver.captureDependencies(parsed.path, resolveCallSites);
             capturedFileDependencies.set(
               descriptor.storedPath.split(path.sep).join("/"),
-              await localModuleResolver.captureDependencies(parsed.path, resolveCallSites),
+              // Marks the record as carrying every workspace package this file looked up.
+              isJavaScriptFamilyFilePath(parsed.path)
+                ? [WORKSPACE_PACKAGE_DEPENDENCY_PREFIX, ...dependencyKeys]
+                : dependencyKeys,
             );
           } else {
             await resolveCallSites();
@@ -8076,7 +8152,9 @@ export class Indexer {
     };
   }
 
-  async getIndexFreshness(options: IndexOperationOptions = {}): Promise<IndexFreshnessResult> {
+  async getIndexFreshness(
+    options: IndexOperationOptions & { requireCurrentResolutionDigest?: boolean } = {},
+  ): Promise<IndexFreshnessResult> {
     throwIfOperationAborted(options.signal);
     await options.setPhase?.("scanning");
     await options.heartbeat?.();
@@ -8150,10 +8228,13 @@ export class Indexer {
     ) {
       return { readable: true, current: false, reason: "metadata-changed" };
     }
-    if (
-      database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey())
-      !== localModuleResolutionState.configHash
-    ) {
+    const storedResolutionHash = database.getMetadata(this.getLocalModuleResolutionConfigMetadataKey());
+    // Let an explicit refresh adopt a matching legacy digest under the normal writer
+    // lease. Retrieval and status can keep reading the current index in the meantime.
+    if (options.requireCurrentResolutionDigest && storedResolutionHash && isRawTextResolutionConfigHash(storedResolutionHash)) {
+      return { readable: true, current: false, reason: "migration-required" };
+    }
+    if (!this.isStoredResolutionConfigCurrent(storedResolutionHash, localModuleResolutionState)) {
       return { readable: true, current: false, reason: "metadata-changed" };
     }
     const currentFileHashes = new Map<string, string>();
