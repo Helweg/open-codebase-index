@@ -560,3 +560,63 @@ test("failed checks and incident retries share the hourly notification limit", (
   runEveryMinute(T0 + 123 * MIN, 3);
   assert.equal(notifications().length, 2);
 });
+
+test("a new incident held back by failed checks uses the first free slot", () => {
+  const thresholds = { maxNotificationsPerHour: 1, renotifySeconds: 0 };
+  failFirstNotification();
+  writeConfig({ thresholds: { ...thresholds, unknown: 1 } });
+  assert.throws(() => runMonitor(T0));
+  writeConfig({ thresholds });
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0 + MIN, 4);
+  assert.match(incidents(), /OPEN app:store-missing .*rate limit/);
+  assert.deepEqual(notifications(), []);
+  runEveryMinute(T0 + 59 * MIN, 3);
+  assert.equal(notifications().length, 1);
+  assert.match(notifications()[0], /store not found/);
+  assert.equal(incidents().match(/rate limit/g).length, 1);
+});
+
+test("a pending retry gives an untried incident a turn and logs a wait only once", () => {
+  const second = path.join(dir, "second");
+  fs.mkdirSync(second);
+  writeConfig({
+    stores: [{ name: "a", indexPath: index }, { name: "b", indexPath: second }],
+    thresholds: { maxNotificationsPerHour: 1 },
+  });
+  failFirstNotification();
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  fs.rmdirSync(second);
+  runEveryMinute(T0 + 2 * MIN, 5);
+  assert.equal(incidents().match(/RETRY a:store-missing .*rate limit/g).length, 1);
+  runEveryMinute(T0 + 60 * MIN, 3);
+  assert.equal(notifications().length, 1);
+  assert.match(notifications()[0], /store not found \(b\)/);
+  runEveryMinute(T0 + 120 * MIN, 3);
+  assert.equal(notifications().length, 2);
+  assert.match(notifications()[1], /store not found \(a\)/);
+});
+
+test("disabled or unsafe notifiers pause retries without consuming attempts", () => {
+  failFirstNotification();
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0, 2);
+  writeConfig({ notifyScript: null });
+  runEveryMinute(T0 + 2 * MIN, 3);
+  writeConfig();
+  fs.chmodSync(path.join(dir, "notify.sh"), 0o777);
+  runEveryMinute(T0 + 5 * MIN, 2);
+  assert.doesNotMatch(incidents(), /RETRY/);
+  assert.deepEqual(JSON.parse(fs.readFileSync(path.join(state, "state.json"))).notifications, [T0 + MIN]);
+  fs.chmodSync(path.join(dir, "notify.sh"), 0o700);
+  runEveryMinute(T0 + 7 * MIN, 2);
+  assert.equal(notifications().length, 1);
+});
+
+test("only the first occurrence of a failed check writes to stderr in log-only mode", () => {
+  writeConfig({ notifyScript: null, thresholds: { unknown: 1 } });
+  assert.throws(() => runMonitor(T0), /unknown threshold/);
+  assert.throws(() => runMonitor(T0 + MIN), (error) => error.status === 1 && error.stderr === "");
+  assert.equal(incidents().match(/RUN-FAILED/g).length, 1);
+});

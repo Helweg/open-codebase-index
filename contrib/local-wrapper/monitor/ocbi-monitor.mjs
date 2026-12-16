@@ -596,8 +596,9 @@ export function safeText(text) {
 }
 
 /** Opens, re-notifies and resolves incidents; returns what to log and what to notify. */
-export function reconcile(config, state, conditions, nowMs) {
+export function reconcile(config, state, conditions, nowMs, notifierReady = config.notifyScript !== null) {
   const t = config.thresholds;
+  const canNotify = notifierReady && t.maxNotificationsPerHour > 0;
   const actions = [];
   const holding = new Map(conditions.map((c) => [c.key, c]));
   for (const [key, incident] of Object.entries(state.incidents)) {
@@ -605,7 +606,7 @@ export function reconcile(config, state, conditions, nowMs) {
     incident.misses = (incident.misses ?? 0) + 1;
     if (incident.misses >= t.clearAfterRuns) {
       delete state.incidents[key];
-      state.recent[key] = nowMs;
+      if (!incident.retry) state.recent[key] = nowMs;
       actions.push({ type: "resolved", key, title: incident.title });
     }
   }
@@ -615,7 +616,7 @@ export function reconcile(config, state, conditions, nowMs) {
       incident.misses = 0;
       incident.lastSeenMs = nowMs;
       if (incident.retry) {
-        actions.push({ type: "retry", ...condition });
+        if (canNotify) actions.push({ type: "retry", ...condition });
       } else if (t.renotifySeconds > 0 && nowMs - incident.notifiedMs >= t.renotifySeconds * 1000) {
         incident.notifiedMs = nowMs;
         actions.push({ type: "renotify", ...condition });
@@ -631,16 +632,30 @@ export function reconcile(config, state, conditions, nowMs) {
     if (nowMs - closedMs > Math.max(t.reopenCooldownSeconds, 3600) * 1000) delete state.recent[key];
   }
   state.notifications = recentAttempts(state.notifications, nowMs);
-  for (const action of actions) {
-    if (action.type !== "open" && action.type !== "renotify" && action.type !== "retry") continue;
+  // Give untried alerts a turn before retrying a failing notifier for the same store.
+  const pending = actions.filter((action) => ["open", "renotify", "retry"].includes(action.type));
+  const priority = (action) => state.incidents[action.key].lastAttemptMs ?? 0;
+  pending.sort((a, b) => priority(a) - priority(b));
+  for (const action of pending) {
+    const incident = state.incidents[action.key];
+    if (!canNotify) {
+      action.suppressed = notifierReady ? "rate limit" : "notifier unavailable";
+      incident.retry = config.notifyScript !== null && t.maxNotificationsPerHour > 0;
+      continue;
+    }
     if (state.notifications.length >= t.maxNotificationsPerHour) {
+      incident.retry = true;
+      if (incident.rateLimited) continue;
+      incident.rateLimited = true;
       action.suppressed = "rate limit";
       continue;
     }
+    incident.rateLimited = false;
+    incident.lastAttemptMs = nowMs;
     action.notify = true;
     state.notifications.push(nowMs);
   }
-  return actions;
+  return actions.filter((action) => action.type !== "retry" || action.notify || action.suppressed);
 }
 
 /** The notifier, when it is a regular executable file of this user that no one else can write. */
@@ -774,6 +789,7 @@ export function run(argv, env = process.env, out = process.stdout) {
           failure.delivered = notify(notifier.path, "OCBI monitor stopped checking", body, logFile, stamp, "monitor");
           fs.writeFileSync(marker, JSON.stringify(failure), { mode: 0o600 });
         }
+        if (repeated) return 1;
         break;
       } catch (reportError) {
         if (dir === fallback) throw reportError;
@@ -810,7 +826,7 @@ function runChecks(options, config, out) {
     const { conditions, next, notes, metrics } = evaluate(config, previous, { nowMs, processes });
     const failed = tryReadJson(path.join(config.stateDir, "run-failed.json"));
     next.notifications.push(...recentAttempts(failed?.attempts, nowMs));
-    const actions = reconcile(config, next, conditions, nowMs);
+    const actions = reconcile(config, next, conditions, nowMs, notifier.ok);
     const stamp = new Date(nowMs).toISOString();
     if (options.dryRun) {
       out.write(`${JSON.stringify({ at: stamp, metrics, conditions, actions, notes, notifier }, null, 2)}\n`);

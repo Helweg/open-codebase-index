@@ -40,7 +40,9 @@ condition does not keep notifying. An incident that is still open after `renotif
 `NOTIFY-FAILED` and retries on the next check that still sees the problem. A timeout can
 produce a duplicate if the desktop accepted the first attempt just before it timed out.
 At most `maxNotificationsPerHour` (6) attempts per state directory go out in an hour, including
-retries and failed checks. Over that limit the monitor keeps logging incidents.
+retries and failed checks. An alert held back by the limit stays pending while its condition
+persists. When a slot opens, untried alerts go first, then the least recently attempted ones.
+The monitor logs the wait once. A disabled or unsafe notifier pauses retries without using slots.
 
 Notifications go through `notifyScript` (default `$OCBI_HOME/ocbi-notify.sh`), which is run
 directly, without a shell, with exactly two arguments: a fixed title and a fixed body. Neither
