@@ -555,6 +555,46 @@ describe("resolution config invalidation", () => {
     expect((await indexRepo()).stats.reprocessedFiles).toBe(0);
   });
 
+  it("tracks a workspace re-export for each importer, including cached resolutions", async () => {
+    write(repo, "packages/app/src/barrel.ts", 'export * from "@fixture/lib";\n');
+    for (const caller of ["firstReader", "secondReader"]) {
+      write(repo, `packages/app/src/${caller}.ts`, `import { libFn } from "./barrel";
+export function ${caller}() { return libFn(); }
+`);
+    }
+    const initial = await indexRepo();
+    writeJson(repo, "packages/lib/package.json", {
+      ...readJson(repo, "packages/lib/package.json"),
+      exports: { ".": "./src/alt.ts" },
+    });
+    const { snapshot, stats } = await indexRepo();
+    for (const caller of ["firstReader", "secondReader"]) {
+      expect(calleeFile(initial.snapshot, caller, "libFn")).toBe("packages/lib/src/index.ts");
+      expect(calleeFile(snapshot, caller, "libFn")).toBe("packages/lib/src/alt.ts");
+    }
+    expect(stats.reprocessedFiles).toBeLessThan(FILLER_FILE_COUNT);
+    expect(snapshot).toEqual((await scratchSnapshot()).snapshot);
+  });
+
+  it("follows an alias across a re-export outside the caller's scope on an upgraded index", async () => {
+    write(repo, "packages/app/src/barrel.ts", 'export { helper } from "~/helpers";\n');
+    write(repo, "src/outside.ts", `import { helper } from "../packages/app/src/barrel";
+export function outsideReader() { return helper(); }
+`);
+    const initial = await indexRepo();
+    expect(calleeFile(initial.snapshot, "outsideReader", "helper")).toBe("packages/app/src/helpers.ts");
+    downgradeStoredState(rawTextConfigHash(repo));
+    expect((await indexRepo()).stats.reprocessedFiles).toBe(0);
+
+    writeJson(repo, "packages/app/tsconfig.json", {
+      compilerOptions: { baseUrl: ".", paths: { "~/*": ["src/alt/*"] } },
+    });
+    const { snapshot, stats } = await indexRepo();
+    expect(calleeFile(snapshot, "outsideReader", "helper")).toBe("packages/app/src/alt/helpers.ts");
+    expect(stats.reprocessedFiles).toBeLessThan(FILLER_FILE_COUNT);
+    expect(snapshot).toEqual((await scratchSnapshot()).snapshot);
+  });
+
   it("re-resolves only the files under a config whose alias changes", async () => {
     const initial = await indexRepo();
     write(repo, "packages/app/tsconfig.json", `{
