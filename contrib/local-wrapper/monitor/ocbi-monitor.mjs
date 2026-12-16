@@ -2,8 +2,9 @@
 // Usage: ocbi-monitor.mjs [--config PATH] [--state-dir PATH] [--dry-run] [--check-config]
 //
 // A read-only health monitor for local open-codebase-index stores, meant to run every minute from
-// launchd (or a systemd timer, or cron). Each run reads a few small files per configured store and
-// one `ps` listing, compares them with what the previous run saw, and flags:
+// launchd (or a systemd timer, or cron). Each run reads a few small files per configured store,
+// one `ps` listing and, on macOS, the footprint of the package processes, compares them with what
+// the previous run saw, and flags:
 //   writer-long       the shared writer (`<index>/indexing.lock`) is held past the follower limit
 //   writer-stalled    ... and its process neither uses CPU nor writes to the store
 //   worker-stalled    a background worker lease whose live process stopped its heartbeat
@@ -11,7 +12,8 @@
 //   hook-errors       the post-checkout refresh failed repeatedly in a window
 //   integrity         a live `vectors.integrity.json`, a published generation that is gone, or a
 //                     refresh that reported a broken vector index
-//   cpu, rss          sustained CPU or memory across all package processes
+//   cpu, memory       sustained CPU or memory across all package processes (memory is the
+//                     macOS physical footprint when it can be read, resident memory otherwise)
 //   store-missing     a configured index path is not there
 // It never repairs, never runs `ocbi status` or an index, and never writes outside its state dir.
 // Each incident notifies once through ocbi-notify.sh with a fixed title and body (no action
@@ -19,7 +21,9 @@
 //
 // --dry-run       evaluate and print the verdict as JSON; no state, log or notification is written
 // --check-config  print the resolved configuration and exit
-// Test seams: --now ISO, --ps-file PATH (ps output to read instead of running ps).
+// Test seams: --now ISO, --ps-file PATH (ps output to read instead of running ps) and
+// --footprint-file PATH (footprint helper output to read instead of running it; without it, a
+// --ps-file run measures resident memory).
 
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -56,6 +60,9 @@ export const DEFAULT_THRESHOLDS = Object.freeze({
 });
 
 const DEFAULT_PROCESS_MATCH = ["/node_modules/open-codebase-index/dist/", "/node_modules/opencode-codebase-index/dist/"];
+const MEMORY_METRICS = ["auto", "rss"];
+const MAX_FOOTPRINT_PIDS = 512;
+const PERL = "/usr/bin/perl";
 
 // ---------------------------------------------------------------------------------------------
 // Configuration
@@ -112,6 +119,8 @@ export function loadConfig(configPath, env = process.env, overrides = {}) {
   if (!Array.isArray(processMatch) || processMatch.some((m) => typeof m !== "string" || m.length < 4)) {
     throw new Error("processMatch must be a list of substrings of at least 4 characters");
   }
+  const memoryMetric = raw.memoryMetric ?? "auto";
+  if (!MEMORY_METRICS.includes(memoryMetric)) throw new Error(`memoryMetric must be one of ${MEMORY_METRICS.join(", ")}`);
   if (!Array.isArray(raw.stores) || raw.stores.length === 0) throw new Error("stores must list at least one store");
   const names = new Set();
   const stores = raw.stores.map((entry, i) => {
@@ -151,7 +160,7 @@ export function loadConfig(configPath, env = process.env, overrides = {}) {
   const notifyScript = raw.notifyScript === null ? null : expandHome(raw.notifyScript ?? path.join(home, "ocbi-notify.sh"));
   if (!path.isAbsolute(stateDir)) throw new Error("stateDir must be an absolute path");
   if (notifyScript !== null && !path.isAbsolute(notifyScript)) throw new Error("notifyScript must be an absolute path or null");
-  return { configPath, intervalSeconds, thresholds, processMatch, stores, stateDir, notifyScript };
+  return { configPath, intervalSeconds, thresholds, processMatch, memoryMetric, stores, stateDir, notifyScript };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -207,6 +216,153 @@ function liveOwner(byPid, pid, startedAtMs) {
   if (!row) return null;
   if (Number.isFinite(startedAtMs) && row.startMs > startedAtMs + 5_000) return null;
   return row;
+}
+
+const NODE_EXECUTABLE = /^(?:node|nodejs)(?:-?\d+(?:\.\d+)*)?$/;
+const NODE_OPTIONS_WITH_VALUE = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "-C", "--title"]);
+
+/**
+ * The script a Node.js command line runs: the text from its first argument that is not an
+ * option up to the first `.js`, `.mjs` or `.cjs` that ends an argument (an install path may
+ * contain spaces). Null when the command is not Node.js running a script by absolute path, such
+ * as `grep`, `tail` or an editor naming a package file, or Node.js running another script that
+ * only mentions one.
+ */
+export function nodeScript(command) {
+  // The executable runs up to the first argument that is an option or an absolute path, so a
+  // Node.js installed under a path with spaces is still recognized.
+  const first = /^(.+?)\s+(?=[/-])/.exec(command);
+  if (!first || !NODE_EXECUTABLE.test(path.posix.basename(first[1]))) return null;
+  let rest = command.slice(first[0].length);
+  while (rest.startsWith("-")) {
+    const option = /^(\S+)\s*/.exec(rest);
+    if (["-e", "--eval", "-p", "--print", "-"].includes(option[1])) return null;
+    rest = rest.slice(option[0].length);
+    if (NODE_OPTIONS_WITH_VALUE.has(option[1])) rest = rest.replace(/^\S+\s*/, "");
+  }
+  const end = /\.[cm]?js(?=\s|$)/.exec(rest);
+  if (!rest.startsWith("/") || !end) return null;
+  const script = rest.slice(0, end.index + end[0].length);
+  // A second absolute path or an option before the end means another script came first.
+  return /\s[/-]/.test(script) ? null : script;
+}
+
+/** Whether a ps row is a package process: Node.js running a script inside a processMatch path. */
+export function isPackageProcess(row, processMatch) {
+  const script = nodeScript(row.command);
+  return script !== null && processMatch.some((m) => script.includes(m));
+}
+
+// Reads the macOS physical footprint (`ri_phys_footprint`, what Activity Monitor calls Memory)
+// of each pid with proc_pid_rusage, and the process start time with PROC_PIDTBSDINFO, through
+// the `proc_info` system call (336). It needs no build step, no privileges and no download:
+// /usr/bin/perl ships with macOS. Offsets are those of struct rusage_info_v0 (96 bytes,
+// ri_phys_footprint at 72) and struct proc_bsdinfo (136 bytes, pbi_start_tvsec at 120).
+// The footprint counts compressed and swapped pages once and excludes shared file-backed pages,
+// so it stays accurate when resident memory drops because the system compressed a process.
+// Output per pid: `<pid> ok <footprint bytes> <start sec> <start usec>` or `<pid> err <errno>`.
+export const FOOTPRINT_HELPER = `
+use strict; use warnings;
+for my $p (@ARGV) {
+  next unless $p =~ /\\A[1-9][0-9]{0,9}\\z/;
+  my $u = "\\0" x 96;
+  if (syscall(336, 9, $p + 0, 0, 0, $u, 0) != 0) { print "$p err ", $! + 0, "\\n"; next; }
+  my $b = "\\0" x 136;
+  my $n = syscall(336, 2, $p + 0, 3, 0, $b, 136);
+  my ($s, $us) = $n == 136 ? unpack("Q< Q<", substr($b, 120, 16)) : (0, 0);
+  print "$p ok ", unpack("Q<", substr($u, 72, 8)), " $s $us\\n";
+}
+`;
+const ESRCH = 3;
+
+/** Lines of the footprint helper, by pid: { footprintBytes, startMs } or { errno }. */
+export function parseFootprint(text) {
+  const byPid = new Map();
+  for (const line of text.split("\n")) {
+    const ok = /^(\d+) ok (\d+) (\d+) (\d+)$/.exec(line.trim());
+    if (ok) {
+      const footprintBytes = Number(ok[2]);
+      const startMs = Number(ok[3]) * 1000 + Math.floor(Number(ok[4]) / 1000);
+      if (Number.isSafeInteger(footprintBytes)) byPid.set(Number(ok[1]), { footprintBytes, startMs: Number(ok[3]) > 0 ? startMs : null });
+      continue;
+    }
+    const err = /^(\d+) err (\d+)$/.exec(line.trim());
+    if (err) byPid.set(Number(err[1]), { errno: Number(err[2]) });
+  }
+  return byPid;
+}
+
+/**
+ * The footprints of `pids`, or `{ error }` naming why they cannot be read. The reason is stable
+ * across runs, so a log line about it is written once.
+ */
+function readFootprints(config, options, pids) {
+  if (config.memoryMetric === "rss") return { error: "memoryMetric is rss", expected: true };
+  if (options.footprintFile) {
+    try {
+      return { byPid: parseFootprint(fs.readFileSync(options.footprintFile, "utf-8")) };
+    } catch (error) {
+      return { error: `footprint helper failed: ${error.code ?? "error"}` };
+    }
+  }
+  if (options.psFile) return { error: "injected process listing", expected: true };
+  if (process.platform !== "darwin") return { error: `not available on ${process.platform}`, expected: true };
+  if (pids.length === 0) return { byPid: new Map() };
+  if (!fs.existsSync(PERL)) return { error: `${PERL} is not installed` };
+  try {
+    const text = execFileSync(PERL, ["-e", FOOTPRINT_HELPER, ...pids.slice(0, MAX_FOOTPRINT_PIDS).map(String)], {
+      encoding: "utf-8",
+      env: { PATH: "/usr/bin:/bin", LC_ALL: "C" },
+      timeout: 10_000,
+      maxBuffer: 1024 * 1024,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return { byPid: parseFootprint(text) };
+  } catch (error) {
+    return { error: `footprint helper failed: ${error?.code ?? (error?.status !== undefined ? `exit ${error.status}` : "error")}` };
+  }
+}
+
+/**
+ * The memory of package processes: their physical footprint where it can be read, resident
+ * memory where it cannot. A pid that exited or now names another process (its start time differs
+ * from the listing's) is left out: the process the listing saw is gone.
+ */
+export function measureMemory(rows, footprints) {
+  let rssKiB = 0;
+  let totalBytes = 0;
+  let measured = 0;
+  let fallback = 0;
+  let gone = 0;
+  const errnos = new Set();
+  for (const row of rows) {
+    const reading = footprints.byPid?.get(row.pid);
+    if (reading && (reading.errno === ESRCH || (Number.isFinite(reading.startMs) && Math.abs(reading.startMs - row.startMs) > 5_000))) {
+      gone += 1;
+      continue;
+    }
+    rssKiB += row.rssKiB;
+    if (reading && reading.errno === undefined && reading.startMs !== null) {
+      measured += 1;
+      totalBytes += reading.footprintBytes;
+      continue;
+    }
+    if (footprints.byPid) errnos.add(reading ? reading.errno ?? "no start time" : "no reply");
+    fallback += 1;
+    totalBytes += row.rssKiB * 1024;
+  }
+  const metric = footprints.byPid && (measured > 0 || fallback === 0) ? "footprint" : "rss";
+  const reason = footprints.error ?? (metric === "rss" ? `footprint unreadable (${[...errnos].sort().join(", ")})` : null);
+  return {
+    metric,
+    reason,
+    expected: Boolean(footprints.expected),
+    totalMiB: Math.round(totalBytes / 1024 / 1024),
+    rssMiB: Math.round(rssKiB / 1024),
+    footprintProcesses: measured,
+    rssProcesses: fallback,
+    goneProcesses: gone,
+  };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -420,11 +576,9 @@ export function evaluate(config, previous, inputs) {
   };
 
   // Per-process CPU since the previous run, from cumulative cpu time.
-  const ours = processes.filter((row) => config.processMatch.some((m) => row.command.includes(m)));
+  const ours = processes.filter((row) => isPackageProcess(row, config.processMatch));
   let cpuDelta = 0;
-  let rssKiB = 0;
   for (const row of ours) {
-    rssKiB += row.rssKiB;
     const key = String(row.pid);
     const seen = prev.procs?.[key];
     next.procs[key] = { startMs: row.startMs, cpuSeconds: row.cpuSeconds };
@@ -446,13 +600,19 @@ export function evaluate(config, previous, inputs) {
       });
     }
   }
-  const rssMiB = Math.round(rssKiB / 1024);
-  const rssStreak = streak("rss", t.rssTotalMiB > 0 && rssMiB >= t.rssTotalMiB);
-  if (t.rssSustainSeconds > 0 && rssStreak && rssStreak.ms >= t.rssSustainSeconds * 1000) {
+
+  // Memory: the macOS physical footprint when it can be read, resident memory otherwise. The
+  // streak belongs to one metric, so a switch between them starts the sustain time again.
+  const memory = measureMemory(ours, inputs.footprints ?? { error: "not measured", expected: true });
+  const memoryStreak = streak(`memory:${memory.metric}`, t.rssTotalMiB > 0 && memory.totalMiB >= t.rssTotalMiB);
+  if (t.rssSustainSeconds > 0 && memoryStreak && memoryStreak.ms >= t.rssSustainSeconds * 1000) {
+    const what = memory.metric === "footprint"
+      ? `of memory (physical footprint, compressed memory included${memory.rssProcesses > 0 ? `; resident memory for ${memory.rssProcesses} process${memory.rssProcesses === 1 ? "" : "es"}` : ""})`
+      : "of resident memory";
     conditions.push({
-      key: "rss",
+      key: "memory",
       title: "OCBI: high memory",
-      body: `Codebase index processes have used about ${(rssMiB / 1024).toFixed(1)} GiB of memory for ${minutes(rssStreak.ms)} minutes.`,
+      body: `Codebase index processes have used about ${(memory.totalMiB / 1024).toFixed(1)} GiB ${what} for ${minutes(memoryStreak.ms)} minutes.`,
     });
   }
 
@@ -584,7 +744,7 @@ export function evaluate(config, previous, inputs) {
     }
   }
 
-  return { conditions, next, notes, metrics: { cpuPercent: cpuPercent === null ? null : Math.round(cpuPercent), rssMiB, processes: ours.length, gap } };
+  return { conditions, next, notes, metrics: { cpuPercent: cpuPercent === null ? null : Math.round(cpuPercent), memory, rssMiB: memory.rssMiB, processes: ours.length, gap } };
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -738,6 +898,7 @@ export function run(argv, env = process.env, out = process.stdout) {
     else if (arg === "--check-config") options.checkConfig = true;
     else if (arg === "--now") options.now = argv[++i];
     else if (arg === "--ps-file") options.psFile = argv[++i];
+    else if (arg === "--footprint-file") options.footprintFile = argv[++i];
     else if (arg === "--help" || arg === "-h") {
       out.write("Usage: ocbi-monitor.mjs [--config PATH] [--state-dir PATH] [--dry-run] [--check-config]\n");
       return 0;
@@ -807,7 +968,10 @@ function runChecks(options, config, out) {
       indexPathExists: s.indexPath !== null && fs.existsSync(s.indexPath),
       hookLogDirExists: s.hookLogDir ? fs.existsSync(s.hookLogDir) : null,
     }));
-    out.write(`${JSON.stringify({ ...config, stores, notifier }, null, 2)}\n`);
+    // A read of the monitor's own footprint shows whether the metric is available here.
+    const probe = measureMemory([{ pid: process.pid, startMs: Date.now() - process.uptime() * 1000, rssKiB: 0 }], readFootprints(config, options, [process.pid]));
+    const memory = { configured: config.memoryMetric, metric: probe.metric, ...(probe.reason ? { reason: probe.reason } : {}) };
+    out.write(`${JSON.stringify({ ...config, stores, memory, notifier }, null, 2)}\n`);
     return 0;
   }
   const nowMs = options.now ? Date.parse(options.now) : Date.now();
@@ -823,7 +987,9 @@ function runChecks(options, config, out) {
   try {
     const previous = readState(config.stateDir);
     const processes = readProcesses(options, nowMs);
-    const { conditions, next, notes, metrics } = evaluate(config, previous, { nowMs, processes });
+    const pids = processes.filter((row) => isPackageProcess(row, config.processMatch)).map((row) => row.pid);
+    const footprints = readFootprints(config, options, pids);
+    const { conditions, next, notes, metrics } = evaluate(config, previous, { nowMs, processes, footprints });
     const failed = tryReadJson(path.join(config.stateDir, "run-failed.json"));
     next.notifications.push(...recentAttempts(failed?.attempts, nowMs));
     const actions = reconcile(config, next, conditions, nowMs, notifier.ok);
@@ -837,6 +1003,14 @@ function runChecks(options, config, out) {
       appendLog(logFile, `${stamp} NOTIFIER-UNAVAILABLE ${notifier.reason}`);
     }
     next.notifierProblem = notifier.ok ? undefined : notifier.reason;
+    // An unexpected fallback to resident memory is logged once per reason, and so is recovery.
+    const memoryProblem = metrics.memory.metric === "rss" && !metrics.memory.expected ? metrics.memory.reason : undefined;
+    if (memoryProblem !== previous?.memoryProblem && (memoryProblem || previous?.memoryProblem)) {
+      appendLog(logFile, memoryProblem
+        ? `${stamp} MEMORY-METRIC rss (physical footprint unavailable: ${memoryProblem})`
+        : `${stamp} MEMORY-METRIC ${metrics.memory.metric}`);
+    }
+    next.memoryProblem = memoryProblem;
     for (const action of actions) {
       const detail = action.body ? ` ${action.title} | ${action.body}` : ` ${action.title}`;
       const suffix = action.suppressed ? ` (not notified: ${action.suppressed})` : action.type === "reopened" ? " (not notified: reopened within cooldown)" : "";
