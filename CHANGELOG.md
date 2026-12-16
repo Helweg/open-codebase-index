@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.2-gd.16] - 2026-12-16
+
+Fork release on top of 0.38.2-gd.15. Existing stores stay readable. No forced rebuild is needed.
+
+### Fixed
+
+- When the shared knowledge-base cache has no matching record, refreshing an unchanged file keeps the current branch's chunk IDs. This prevents a refresh or a newly seeded branch from picking up older versions stored at the same path for other branches. Previously added entries remain until the file is reprocessed.
+
 ## [0.38.2-gd.15] - 2026-12-16
 
 Fork release on top of 0.38.2-gd.14. Existing stores stay readable. No forced rebuild is needed.
