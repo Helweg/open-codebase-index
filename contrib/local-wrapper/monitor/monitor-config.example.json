@@ -1,0 +1,11 @@
+{
+  "stores": [
+    { "name": "app", "repositoryConfig": "/path/to/app/.git/codebase-index/config.json" },
+    { "name": "lib", "indexPath": "/path/to/lib-index", "hookLogDir": "/path/to/lib/.git/codebase-index/logs/post-checkout" }
+  ],
+  "thresholds": {
+    "writerLimitSeconds": 360,
+    "hookBusyCount": 10,
+    "hookErrorCount": 3
+  }
+}
