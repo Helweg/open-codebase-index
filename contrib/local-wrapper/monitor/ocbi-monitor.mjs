@@ -228,6 +228,7 @@ const NODE_EXECUTABLE = /^(?:node|nodejs)(?:-?\d+(?:\.\d+)*)?$/;
 const NODE_OPTIONS_WITH_VALUE = new Set([
   "-r", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "-C", "--title",
   "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port",
+  "--disable-warning", "--unhandled-rejections", "--report-dir", "--watch-path",
 ]);
 
 /**
@@ -577,11 +578,12 @@ export function evaluate(config, previous, inputs) {
 
   // A streak is the awake time a condition has held: it grows by the time between runs and is
   // dropped by any run where the condition does not hold and by a gap (sleep, a missed run).
-  const streak = (key, holds) => {
+  const streak = (key, holds, firstIntervalMs = elapsedMs) => {
     if (!holds) return null;
-    const since = gap ? 0 : (prev.streaks?.[key] ?? 0) + elapsedMs;
+    const continued = !gap && prev.streaks?.[key] !== undefined;
+    const since = continued ? prev.streaks[key] + elapsedMs : firstIntervalMs;
     next.streaks[key] = since;
-    return { ms: since, runs: gap || prev.streaks?.[key] === undefined ? 1 : 2 };
+    return { ms: since, runs: continued ? 2 : 1 };
   };
 
   // Per-process CPU since the previous run, from cumulative cpu time.
@@ -613,7 +615,8 @@ export function evaluate(config, previous, inputs) {
   // Memory: the macOS physical footprint when it can be read, resident memory otherwise. The
   // streak belongs to one metric, so a switch between them starts the sustain time again.
   const memory = measureMemory(ours, inputs.footprints ?? { error: "not measured", expected: true });
-  const memoryStreak = streak(`memory:${memory.metric}`, t.rssTotalMiB > 0 && memory.totalMiB >= t.rssTotalMiB);
+  // Memory is a point reading. The interval before the first high sample is unknown.
+  const memoryStreak = streak(`memory:${memory.metric}`, t.rssTotalMiB > 0 && memory.totalMiB >= t.rssTotalMiB, 0);
   if (t.rssSustainSeconds > 0 && memoryStreak && memoryStreak.ms >= t.rssSustainSeconds * 1000) {
     const what = memory.metric === "footprint"
       ? `of memory (physical footprint, compressed memory included${memory.rssProcesses > 0 ? `; resident memory for ${memory.rssProcesses} process${memory.rssProcesses === 1 ? "" : "es"}` : ""})`

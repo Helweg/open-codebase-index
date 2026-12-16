@@ -1,6 +1,5 @@
-// Synthetic tests for ocbi-monitor.mjs: run with `node --test contrib/local-wrapper/monitor/test/`.
-// Every test builds a fake store, hook log directory, ps listing and notifier in a temporary
-// directory and drives the monitor through its CLI with --now and --ps-file.
+// Run with `node --test contrib/local-wrapper/monitor/test/ocbi-monitor.test.mjs`.
+// Each test uses a temporary store and notifier. Most supply synthetic process listings.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import * as fs from "node:fs";
@@ -115,6 +114,21 @@ afterEach(() => {
 });
 
 describe("parsing", () => {
+  test("the system process listing recognizes the test process as a live writer", {
+    skip: !["darwin", "linux"].includes(process.platform) && "requires /bin/ps",
+  }, () => {
+    writeConfig({ memoryMetric: "rss" });
+    writeLock(process.pid, Date.now());
+    const live = JSON.parse(execFileSync(process.execPath, [MONITOR, "--config", configPath, "--dry-run"], {
+      encoding: "utf-8",
+      env: { ...process.env, TZ: "Pacific/Honolulu", OCBI_HOME: path.join(dir, "ocbi-home") },
+    }));
+    assert.ok(!live.notes.some((note) => note.includes("process that is gone")));
+    const absent = JSON.parse(runMonitor(Date.now(), [], ["--dry-run"]));
+    assert.ok(absent.notes.some((note) => note.includes("process that is gone")));
+    assert.deepEqual(notifications(), []);
+  });
+
   test("ps clocks", () => {
     assert.equal(parseClock("02:05"), 125);
     assert.equal(parseClock("1:02:03"), 3723);
@@ -676,7 +690,11 @@ describe("memory metric", () => {
 
   test("Node options with separate values do not hide package workers", () => {
     const script = "/opt/node_modules/open-codebase-index/dist/mcp-worker.js";
-    for (const flags of ["--env-file /tmp/profile", "--env-file-if-exists .env", "--input-type module", "--inspect-port 9131", "--env-file=.env --require /opt/preload.cjs"]) {
+    for (const flags of [
+      "--env-file /tmp/profile", "--env-file-if-exists .env", "--input-type module", "--inspect-port 9131",
+      "--env-file=.env --require /opt/preload.cjs", "--disable-warning ExperimentalWarning",
+      "--unhandled-rejections strict", "--report-dir /tmp/reports", "--watch-path /tmp/source",
+    ]) {
       assert.equal(nodeScript(`node ${flags} ${script}`), script);
       assert.equal(nodeScript(`node ${flags} /tmp/other.js ${script}`), "/tmp/other.js");
     }
@@ -733,6 +751,14 @@ describe("memory metric", () => {
     assert.doesNotMatch(incidents(), /MEMORY-METRIC/);
   });
 
+  test("a high memory reading starts the timer at that observation", () => {
+    runWithFootprint(T0, compressed, compressedFootprints.map(([pid, , start]) => [pid, GiB, start]));
+    for (let i = 1; i <= 5; i += 1) runWithFootprint(T0 + i * MIN, compressed, compressedFootprints);
+    assert.deepEqual(notifications(), [], "only four minutes since the first high reading");
+    runWithFootprint(T0 + 6 * MIN, compressed, compressedFootprints);
+    assert.equal(notifications().length, 1);
+  });
+
   test("the same processes measured by resident memory alone never alert", () => {
     writeConfig({ memoryMetric: "rss" });
     for (let i = 0; i < 10; i += 1) runWithFootprint(T0 + i * MIN, compressed, compressedFootprints);
@@ -763,9 +789,9 @@ describe("memory metric", () => {
   test("a switch of metric restarts the sustain time instead of mixing metrics", () => {
     const rows = [[801, START, 1, 9 * 1024 * 1024, CBI]];
     for (let i = 0; i < 4; i += 1) runWithFootprint(T0 + i * MIN, rows, [[801, 9 * GiB, START]]);
-    for (let i = 4; i < 8; i += 1) runWithFootprint(T0 + i * MIN, rows, null);
+    for (let i = 4; i < 9; i += 1) runWithFootprint(T0 + i * MIN, rows, null);
     assert.deepEqual(notifications(), [], "neither metric held for 5 minutes");
-    for (let i = 8; i < 10; i += 1) runWithFootprint(T0 + i * MIN, rows, null);
+    runWithFootprint(T0 + 9 * MIN, rows, null);
     assert.equal(notifications().length, 1);
   });
 
