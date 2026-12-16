@@ -674,6 +674,33 @@ describe("memory metric", () => {
     ]) assert.equal(is(command), false, command);
   });
 
+  test("Node options with separate values do not hide package workers", () => {
+    const script = "/opt/node_modules/open-codebase-index/dist/mcp-worker.js";
+    for (const flags of ["--env-file /tmp/profile", "--env-file-if-exists .env", "--input-type module", "--inspect-port 9131", "--env-file=.env --require /opt/preload.cjs"]) {
+      assert.equal(nodeScript(`node ${flags} ${script}`), script);
+      assert.equal(nodeScript(`node ${flags} /tmp/other.js ${script}`), "/tmp/other.js");
+    }
+  });
+
+  test("a delayed ps listing still identifies live processes and rejects reused pids", () => {
+    // The sample is 20 seconds late. The kernel reports start times with subsecond precision.
+    const listing = [
+      ` 801 Wed Dec 16 09:00:00 2026  3:12.45 50176 ${CBI}`,
+      ` 802 Wed Dec  2 09:00:00 2026  1-06:10:33 2048 ${OCBI}`,
+    ].join("\n");
+    const rows = parsePs(listing, T0 - 20_000);
+    assert.deepEqual(rows.map((row) => row.startMs), [START, START - 14 * 86400_000]);
+    assert.deepEqual(rows, parsePs(listing, T0));
+    const byPid = new Map([
+      [801, { startMs: START + 900, footprintBytes: 9 * GiB }],
+      [802, { startMs: T0, footprintBytes: 2 * GiB }],
+    ]);
+    const memory = measureMemory(rows, { byPid });
+    assert.equal(memory.footprintProcesses, 1);
+    assert.equal(memory.goneProcesses, 1);
+    assert.equal(memory.totalMiB, 9 * 1024);
+  });
+
   test("helper output parses; a gone or reused pid is left out and an unreadable one falls back", () => {
     const byPid = parseFootprint("10 ok 2147483648 1797400000 250000\n11 err 3\n12 err 1\n13 ok 1048576 1797400000 0\nnoise\n");
     assert.deepEqual(byPid.get(10), { footprintBytes: 2 * GiB, startMs: 1797400000250 });
@@ -776,7 +803,9 @@ describe("memory metric on this machine", { skip: process.platform !== "darwin" 
         child.once("exit", () => reject(new Error("fixture exited")));
       });
       writeConfig({ processMatch: [path.join(dir, "ocbi-fixture") + "/"], notifyScript: null });
-      const out = JSON.parse(execFileSync(process.execPath, [MONITOR, "--config", configPath, "--dry-run"], { encoding: "utf-8", env: { ...process.env, OCBI_HOME: path.join(dir, "ocbi-home") } }));
+      // Simulate the LaunchAgent being delayed between taking the run time and sampling ps.
+      const args = [MONITOR, "--config", configPath, "--dry-run", "--now", iso(Date.now() - 20_000)];
+      const out = JSON.parse(execFileSync(process.execPath, args, { encoding: "utf-8", env: { ...process.env, OCBI_HOME: path.join(dir, "ocbi-home") } }));
       assert.equal(out.metrics.processes, 1);
       assert.equal(out.metrics.memory.metric, "footprint");
       assert.equal(out.metrics.memory.footprintProcesses, 1);

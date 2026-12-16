@@ -40,8 +40,8 @@ from `proc_pid_rusage`, the Memory column of Activity Monitor and `top`). It cou
 and swapped pages once and leaves out shared file-backed pages such as mapped index files. It is
 read for the listed package pids only, through `/usr/bin/perl` calling the `proc_info` system
 call: no build step, download or privileges, and about 50 ms per run however many processes
-there are. The same call returns each process's start time, and a pid whose start time differs
-from the listing's is left out, because the listed process is gone.
+there are. The monitor compares process start times with the absolute UTC timestamps from
+`ps`. This lets it ignore a reused process ID even when a busy machine delays the listing.
 
 The threshold keys keep their names: `rssTotalMiB` and `rssSustainSeconds` apply to the measured
 metric. A footprint is usually close to resident memory for a process that is not compressed,

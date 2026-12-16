@@ -174,18 +174,19 @@ export function parseClock(value) {
   return Number(days ?? 0) * 86400 + Number(hours ?? 0) * 3600 + Number(minutes) * 60 + Number(seconds);
 }
 
-/** Rows of `ps -axww -o pid=,etime=,time=,rss=,command=`. */
+/** Rows of `ps -axww -o pid=,lstart=,time=,rss=,command=` in UTC. Also accepts elapsed times in fixtures. */
 export function parsePs(text, nowMs) {
   const rows = [];
   for (const line of text.split("\n")) {
-    const match = /^\s*(\d+)\s+(\S+)\s+(\S+)\s+(\d+)\s+(.*)$/.exec(line);
+    const match = /^\s*(\d+)\s+([A-Za-z]{3}\s+[A-Za-z]{3}\s+\d+\s+\d+:\d+:\d+\s+\d{4}|\S+)\s+(\S+)\s+(\d+)\s+(.*)$/.exec(line);
     if (!match) continue;
     const elapsed = parseClock(match[2]);
+    const startMs = elapsed === null ? Date.parse(`${match[2]} GMT`) : nowMs - elapsed * 1000;
     const cpu = parseClock(match[3]);
-    if (elapsed === null || cpu === null) continue;
+    if (!Number.isFinite(startMs) || cpu === null) continue;
     rows.push({
       pid: Number(match[1]),
-      startMs: nowMs - elapsed * 1000,
+      startMs,
       cpuSeconds: cpu,
       rssKiB: Number(match[4]),
       command: match[5],
@@ -197,14 +198,19 @@ export function parsePs(text, nowMs) {
 function readProcesses(options, nowMs) {
   const text = options.psFile
     ? fs.readFileSync(options.psFile, "utf-8")
-    : execFileSync("/bin/ps", ["-axww", "-o", "pid=,etime=,time=,rss=,command="], {
+    : execFileSync("/bin/ps", ["-axww", "-o", "pid=,lstart=,time=,rss=,command="], {
       encoding: "utf-8",
+      // The background job can wait seconds to start ps. An absolute start time keeps
+      // that delay out of the identity check, even across a daylight-saving transition.
+      env: { LC_ALL: "C", TZ: "UTC0", PATH: "/usr/bin:/bin" },
       // Background jobs can be throttled while the machine is under load.
       timeout: 30_000,
       maxBuffer: 16 * 1024 * 1024,
       stdio: ["ignore", "pipe", "ignore"],
     });
-  return parsePs(text, nowMs);
+  const rows = parsePs(text, nowMs);
+  if (!options.psFile && !rows.length) throw new Error("ps returned no readable process rows");
+  return rows;
 }
 
 /**
@@ -219,7 +225,10 @@ function liveOwner(byPid, pid, startedAtMs) {
 }
 
 const NODE_EXECUTABLE = /^(?:node|nodejs)(?:-?\d+(?:\.\d+)*)?$/;
-const NODE_OPTIONS_WITH_VALUE = new Set(["-r", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "-C", "--title"]);
+const NODE_OPTIONS_WITH_VALUE = new Set([
+  "-r", "--require", "--import", "--loader", "--experimental-loader", "--conditions", "-C", "--title",
+  "--env-file", "--env-file-if-exists", "--input-type", "--inspect-port",
+]);
 
 /**
  * The script a Node.js command line runs: the text from its first argument that is not an
