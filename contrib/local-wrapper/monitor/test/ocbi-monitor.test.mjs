@@ -532,7 +532,7 @@ test("an incident retries a failed notification only while the condition persist
   assert.equal(incidents().match(/OPEN app:store-missing/g).length, 1);
 });
 
-test("an incident that clears before the retry sends no obsolete notification", () => {
+test("a missed alert clears without a late notification and can recur during cooldown", () => {
   failFirstNotification();
   fs.rmSync(index, { recursive: true });
   runEveryMinute(T0, 2);
@@ -540,6 +540,11 @@ test("an incident that clears before the retry sends no obsolete notification", 
   runEveryMinute(T0 + 2 * MIN, 3);
   assert.match(incidents(), /RESOLVED app:store-missing/);
   assert.deepEqual(notifications(), []);
+
+  fs.rmSync(index, { recursive: true });
+  runEveryMinute(T0 + 5 * MIN, 3);
+  assert.equal(notifications().length, 1);
+  assert.match(notifications()[0], /store not found \(app\)/);
 });
 
 test("failed checks and incident retries share the hourly notification limit", () => {
