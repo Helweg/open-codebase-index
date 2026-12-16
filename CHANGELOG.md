@@ -7,6 +7,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.38.2-gd.15] - 2026-12-16
+
+Fork release on top of 0.38.2-gd.14. Existing stores stay readable. No forced rebuild is needed.
+
+### Changed
+
+- JavaScript and TypeScript refreshes compare the inputs used to resolve imports. Version bumps, dependency ranges, scripts, formatting and new directories with no config no longer invalidate the whole project. With a trusted dependency record, changes to aliases, workspace exports or module formats refresh affected callers, including callers using re-exports.
+- An explicit index run adopts the new digest without reprocessing files when the legacy config still matches. If it has already changed, the first refresh conservatively re-resolves JavaScript and TypeScript files. The first change to workspace package resolution also refreshes files that lack package lookup records.
+
+### Fixed
+
+- On macOS, the optional local monitor now uses physical footprint to count compressed memory. It falls back to resident memory if the system measurement is unavailable. Delayed process listings no longer discard live workers, and the sustained memory timer starts at the first high reading.
+
 ## [0.38.2-gd.14] - 2026-12-16
 
 Fork release on top of 0.38.2-gd.13. Existing stores need no migration or rebuild.
