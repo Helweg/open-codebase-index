@@ -903,12 +903,8 @@ export class FileWatcher {
     this.trackNativeTask(start, this.fallbackFromNativeWatcher(start, watcher, error));
   }
 
-  private async fallbackFromNativeWatcher(
-    start: WatcherStart, watcher: NativeRecursiveWatcher, error: unknown,
-  ): Promise<void> {
-    const externalWatcher = this.watcher;
+  private clearNativeWatcherState(): void {
     this.nativeWatcher = null;
-    this.watcher = null;
     this.nativeReconciler = null;
     this.nativeStarting = false;
     this.nativeInitializing = false;
@@ -917,6 +913,14 @@ export class FileWatcher {
       this.nativeReconcileTimer = null;
     }
     this.nativeInvalidatedPaths.clear();
+  }
+
+  private async fallbackFromNativeWatcher(
+    start: WatcherStart, watcher: NativeRecursiveWatcher, error: unknown,
+  ): Promise<void> {
+    const externalWatcher = this.watcher;
+    this.watcher = null;
+    this.clearNativeWatcherState();
     if (start.readySignals === 0) this.resetReady(start);
     else start.readySignals = 1;
 
@@ -1191,11 +1195,6 @@ export class FileWatcher {
       clearTimeout(this.debounceTimer);
       this.debounceTimer = null;
     }
-    if (this.nativeReconcileTimer) {
-      clearTimeout(this.nativeReconcileTimer);
-      this.nativeReconcileTimer = null;
-    }
-    this.nativeInvalidatedPaths.clear();
 
     const watcher = this.watcher;
     const nativeWatcher = this.nativeWatcher;
@@ -1207,10 +1206,7 @@ export class FileWatcher {
     this.chokidarRecovery = null;
     this.recoveryTask = null;
     this.watcher = null;
-    this.nativeWatcher = null;
-    this.nativeReconciler = null;
-    this.nativeStarting = false;
-    this.nativeInitializing = false;
+    this.clearNativeWatcherState();
     this.pendingClose = null;
     this.pendingChanges.clear();
     const results = await Promise.allSettled([

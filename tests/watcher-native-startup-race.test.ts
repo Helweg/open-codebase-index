@@ -385,6 +385,39 @@ describe("native FileWatcher fallback ownership", () => {
     }
   });
 
+  it("retires a pending native invalidation before restarting", async () => {
+    const oldHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
+    const newHandler = vi.fn<(_: FileChange[]) => Promise<void>>().mockResolvedValue(undefined);
+    watcher.start(oldHandler);
+    await waitForMilestone(watcher.waitUntilReady(), "initial native readiness");
+    expect(watcher.isBusy()).toBe(false);
+
+    const retired = path.join(projectRoot, "retired.ts");
+    fs.writeFileSync(retired, "export const retired = true;");
+    nativeWatcherStates[0].onChange(retired);
+    expect(watcher.isBusy()).toBe(true);
+    const stop = watcher.stop();
+    // Observe retirement in the same turn, before the queued timer could expire.
+    const busyAfterStop = watcher.isBusy();
+    await waitForMilestone(stop, "native stop with a pending invalidation");
+    expect(busyAfterStop).toBe(false);
+
+    watcher.start(newHandler);
+    await waitForMilestone(watcher.waitUntilReady(), "replacement native readiness");
+    expect(watcher.isBusy()).toBe(false);
+    expect(newHandler).not.toHaveBeenCalled();
+
+    const added = path.join(projectRoot, "replacement.ts");
+    fs.writeFileSync(added, "export const replacement = true;");
+    nativeWatcherStates[1].onChange(added);
+    expect(watcher.isBusy()).toBe(true);
+    await vi.waitFor(() => {
+      expect(newHandler).toHaveBeenCalledExactlyOnceWith([{ path: added, type: "add" }]);
+      expect(watcher.isBusy()).toBe(false);
+    }, { timeout: 4000 });
+    expect(oldHandler).not.toHaveBeenCalled();
+  });
+
   it("reports replacement setup failure, closes the failed watcher and allows a restart", async () => {
     const add = FSWatcher.prototype.add;
     const setupError = new Error("injected replacement setup failure");
