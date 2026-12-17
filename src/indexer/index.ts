@@ -138,7 +138,7 @@ import {
   prepareCallGraphRefresh,
   readLocalModuleResolutionState,
 } from "./call-graph-refresh.js";
-import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments } from "../documents/prepare.js";
+import { generatePreparedChunkId, PDF_EXTRACTION_VERSION, prepareDocument, prepareDocuments, type PreparedDocument } from "../documents/prepare.js";
 import { PdfExtractionError } from "../documents/pdf.js";
 import { enrolledFreshness, publishEnrolledSelection, validateEnrolledScope, type EnrolledChunk } from "./enrolled-evidence.js";
 import { evidenceDigest, EnrolledPublicationError, type EnrolledStore } from "./enrolled-store.js";
@@ -4810,6 +4810,24 @@ export class Indexer {
     return createCostEstimate(files, requireLoadedCapability(configuredProviderInfo, "embedding provider configuration"));
   }
 
+  private selectPreparedChunks(
+    filePath: string,
+    prepared: PreparedDocument,
+    getSourceContent: () => string,
+  ): PreparedDocument["chunks"] {
+    const { linesPerChunk, maxChunksPerFile, fallbackToTextOnMaxChunks, semanticOnly } = this.config.indexing;
+    let chunks = prepared.chunks;
+    if (
+      prepared.kind === "source" &&
+      fallbackToTextOnMaxChunks &&
+      !isMarkupFilePath(filePath) &&
+      chunks.length > maxChunksPerFile
+    ) {
+      chunks = parseFileAsText(filePath, getSourceContent(), linesPerChunk);
+    }
+    return selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly);
+  }
+
   // Dry-run counterpart to index()/forceIndex(): parse the real file set and sum
   // estimateTokens over the embedding text of every indexable chunk, without
   // calling the embedding provider or writing to the index. Read-only and
@@ -4829,7 +4847,7 @@ export class Indexer {
     let tokensToEmbed = 0;
     // Parse in the same ordered batches as index() (fileBatchLimits) so the
     // memory profile matches a real run. For each file: read, parse, apply the
-    // same fallback-to-text + maxChunksPerFile cap + selectIndexableChunks path,
+    // same post-preparation selection,
     // then sum estimateTokens over the embedding text (createEmbeddingTexts)
     // — the identical basis the provider reports as "Tokens used".
     for (const batch of iterateOrderedFileBatches(files, (f) => f.size, this.fileBatchLimits)) {
@@ -4873,23 +4891,8 @@ export class Indexer {
       const preparedFiles = [...preparedSources, ...preparedPdfs];
       filesCount += preparedFiles.length;
       for (const parsed of preparedFiles) {
-        let chunksToProcess = parsed.chunks;
-        if (
-          parsed.kind === "source" &&
-          this.config.indexing.fallbackToTextOnMaxChunks &&
-          !isMarkupFilePath(parsed.path) &&
-          chunksToProcess.length > this.config.indexing.maxChunksPerFile
-        ) {
-          chunksToProcess = parseFileAsText(
-            parsed.path,
-            sourceContentByPath.get(parsed.path) ?? "",
-            this.config.indexing.linesPerChunk,
-          );
-        }
-        chunksToProcess = selectIndexableChunks(
-          chunksToProcess,
-          this.config.indexing.maxChunksPerFile,
-          this.config.indexing.semanticOnly,
+        const chunksToProcess = this.selectPreparedChunks(
+          parsed.path, parsed, () => sourceContentByPath.get(parsed.path) ?? "",
         );
         for (const chunk of chunksToProcess) {
           const texts = createEmbeddingTexts(chunk, parsed.path, maxChunkTokens);
@@ -4960,7 +4963,7 @@ export class Indexer {
     if (!info) throw new EnrolledPublicationError("missing_enrolled_provider", null);
     const provider = createEmbeddingProvider(info, false);
     const maxTokens = getSafeEmbeddingChunkTokenLimit(info);
-    const { linesPerChunk, maxChunksPerFile, fallbackToTextOnMaxChunks, semanticOnly } = this.config.indexing;
+    const { linesPerChunk, maxChunksPerFile } = this.config.indexing;
     const policy = this.enrolledSelectionPolicy();
     return enrolled.write(owner, catalog, async (publication) => {
       const { database } = publication;
@@ -4985,11 +4988,8 @@ export class Indexer {
             throw error;
           }
           if (prepared.parseFailed) throw new Error("Source preparation failed");
-          const chunks = prepared.kind === "source" && fallbackToTextOnMaxChunks &&
-              !isMarkupFilePath(file) && prepared.chunks.length > maxChunksPerFile
-            ? parseFileAsText(file, bytes.toString("utf8"), linesPerChunk)
-            : prepared.chunks;
-          const result = selectIndexableChunks(chunks, maxChunksPerFile, semanticOnly).map((chunk) => {
+          const chunks = this.selectPreparedChunks(file, prepared, () => bytes.toString("utf8"));
+          const result = chunks.map((chunk) => {
             const chunkId = chunk.documentLocation
               ? generatePreparedChunkId(file, chunk, hashContent)
               : generateChunkId(file, chunk);
@@ -5683,20 +5683,7 @@ export class Indexer {
               : parsed.path);
           }
 
-          let chunksToProcess = parsed.chunks;
-          if (
-            parsed.kind === "source" &&
-            this.config.indexing.fallbackToTextOnMaxChunks &&
-            !isMarkupFilePath(parsed.path) &&
-            chunksToProcess.length > this.config.indexing.maxChunksPerFile
-          ) {
-            chunksToProcess = parseFileAsText(parsed.path, sourceContent, this.config.indexing.linesPerChunk);
-          }
-          chunksToProcess = selectIndexableChunks(
-            chunksToProcess,
-            this.config.indexing.maxChunksPerFile,
-            this.config.indexing.semanticOnly,
-          );
+          const chunksToProcess = this.selectPreparedChunks(parsed.path, parsed, () => sourceContent);
 
           const chunksWithIds = deduplicateLastById(chunksToProcess.map((chunk) => ({
             id: this.getPreparedChunkId(chunk.documentLocation
