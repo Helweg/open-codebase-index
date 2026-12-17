@@ -220,6 +220,8 @@ describe("native FileWatcher startup buffering", () => {
 });
 
 describe("native FileWatcher fallback ownership", () => {
+  // Keep the two-poll gate independent of the caller's polling interval.
+  const auxiliaryPollingInterval = "100";
   let fixtureRoot: string;
   let projectRoot: string;
   let configPath: string;
@@ -240,6 +242,7 @@ describe("native FileWatcher fallback ownership", () => {
     try {
       await waitForMilestone(watcher.stop(), "fixture shutdown");
     } finally {
+      vi.unstubAllEnvs();
       vi.restoreAllMocks();
       fs.rmSync(fixtureRoot, { recursive: true, force: true });
     }
@@ -357,6 +360,7 @@ describe("native FileWatcher fallback ownership", () => {
     let close: AuxiliaryCloseGate | undefined;
     let stop: Promise<void> | undefined;
     try {
+      vi.stubEnv("CHOKIDAR_INTERVAL", auxiliaryPollingInterval);
       watcher.start(oldHandler);
       const oldReady = watcher.waitUntilReady().then(() => "ready", (error: Error) => error.name);
       // A deliberately ignored direct wait must not produce an unhandled rejection on stop.
@@ -581,6 +585,7 @@ describe("native FileWatcher fallback ownership", () => {
       const replacementReady = gate();
       const emit = FSWatcher.prototype.emit;
       try {
+        vi.stubEnv("CHOKIDAR_INTERVAL", auxiliaryPollingInterval);
         watcher.start(handler);
         const auxiliary = add.mock.contexts[0] as FSWatcher;
         close = gateAuxiliaryClose(auxiliary);
