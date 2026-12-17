@@ -152,8 +152,11 @@ function isCurrentIdentity() {
   return selectedIdentity.packageName === catalog.product.current.packageName;
 }
 
-function prepareManifest(manifestPath, host) {
-  if (!existsSync(manifestPath)) fail(`Missing host manifest at ${manifestPath}`);
+function prepareHostMcpManifest(manifestPath, host) {
+  if (!existsSync(manifestPath)) {
+    const manifestType = host === "claude" ? "Claude plugin manifest" : "host manifest";
+    fail(`Missing ${manifestType} at ${manifestPath}`);
+  }
   const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
   const server = manifest.mcpServers?.["codebase-index"];
   if (!server?.command || !Array.isArray(server.args)) {
@@ -169,28 +172,6 @@ function prepareManifest(manifestPath, host) {
   if (manifest.repository) {
     manifest.repository = appliedRepositoryUrl;
   }
-  writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
-}
-
-function prepareClaudePluginManifest(manifestPath) {
-  if (!existsSync(manifestPath)) fail(`Missing Claude plugin manifest at ${manifestPath}`);
-  const manifest = JSON.parse(readFileSync(manifestPath, "utf-8"));
-  const server = manifest.mcpServers?.["codebase-index"];
-  if (!server?.command || !Array.isArray(server.args)) {
-    fail(`Missing codebase-index MCP server in ${manifestPath}`);
-  }
-  server.args = ["-y", "--package", selectedIdentity.packageName, selectedIdentity.mcpBinary, "--host", "claude"];
-
-  if (manifest.homepage) {
-    manifest.homepage = appliedRepositoryUrl;
-  }
-  if (manifest.repository) {
-    manifest.repository = appliedRepositoryUrl;
-  }
-  if (manifest.author?.url) {
-    manifest.author.url = appliedRepositoryUrl;
-  }
-
   writeFileSync(manifestPath, `${JSON.stringify(manifest, null, 2)}\n`, "utf-8");
 }
 
@@ -277,8 +258,8 @@ if (shouldWritePackageJson || shouldWritePackageLock) {
 }
 
 if (!isCurrentIdentity() || repositoryUrl) {
-  prepareManifest(path.join(outputDir, ".mcp.json"), "codex");
-  prepareClaudePluginManifest(path.join(outputDir, ".claude-plugin", "plugin.json"));
+  prepareHostMcpManifest(path.join(outputDir, ".mcp.json"), "codex");
+  prepareHostMcpManifest(path.join(outputDir, ".claude-plugin", "plugin.json"), "claude");
   prepareCodexManifest(path.join(outputDir, ".codex-plugin", "plugin.json"));
   prepareClaudeMarketplace(path.join(outputDir, ".claude-plugin", "marketplace.json"));
 }
