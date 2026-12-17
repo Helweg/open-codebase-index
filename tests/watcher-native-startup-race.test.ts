@@ -1,6 +1,8 @@
 import { FSWatcher } from "chokidar";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import * as fs from "node:fs";
+import fsPromises from "node:fs/promises";
+import { syncBuiltinESMExports } from "node:module";
 import * as os from "node:os";
 import * as path from "node:path";
 import { setImmediate as nextTurn, setTimeout as delay } from "node:timers/promises";
@@ -220,6 +222,7 @@ describe("native FileWatcher startup buffering", () => {
 describe("native FileWatcher fallback ownership", () => {
   let fixtureRoot: string;
   let projectRoot: string;
+  let configPath: string;
   let watcher: FileWatcher;
 
   beforeEach(() => {
@@ -227,7 +230,7 @@ describe("native FileWatcher fallback ownership", () => {
     fixtureRoot = fs.mkdtempSync(path.join(os.tmpdir(), "native-fallback-race-"));
     projectRoot = path.join(fixtureRoot, "project");
     fs.mkdirSync(projectRoot);
-    const configPath = path.join(fixtureRoot, "external-config.json");
+    configPath = path.join(fixtureRoot, "external-config.json");
     fs.writeFileSync(configPath, "{}");
     watcher = new FileWatcher(projectRoot, parseConfig({ include: ["**/*.ts"] }), "codex", { configPath });
     vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -263,6 +266,35 @@ describe("native FileWatcher fallback ownership", () => {
       }
     });
     return { entered: entered.promise, closed: closed.promise, release: closing.release };
+  }
+
+  async function waitForAuxiliaryPolling(auxiliary: FSWatcher, nativeReady?: Promise<void>): Promise<void> {
+    const polling = auxiliary.options.usePolling;
+    if (polling) {
+      const auxiliaryReady = gate();
+      auxiliary.once("ready", auxiliaryReady.release);
+      await waitForMilestone(auxiliaryReady.promise, "real auxiliary readiness");
+    }
+    if (nativeReady) await waitForMilestone(nativeReady, "native runtime coverage");
+    if (!polling) return;
+
+    // Initial registration is finished, and native initialization is either gated or finished.
+    // Wait for repeated real filesystem observations of the unchanged external config.
+    const polled = gate();
+    const originalStat = fsPromises.stat;
+    let observations = 0;
+    const stat = vi.spyOn(fsPromises, "stat").mockImplementation(async (...args) => {
+      const result = await originalStat(...args);
+      if (args[0] === configPath && result.isFile() && ++observations === 2) polled.release();
+      return result;
+    });
+    try {
+      syncBuiltinESMExports();
+      await waitForMilestone(polled.promise, "auxiliary polling to observe the external config twice");
+    } finally {
+      stat.mockRestore();
+      syncBuiltinESMExports();
+    }
   }
 
   async function drainFixture(...tasks: (Promise<void> | undefined)[]): Promise<void> {
@@ -336,6 +368,7 @@ describe("native FileWatcher fallback ownership", () => {
         nativeStopEntered.release();
         await nativeStop.promise;
       });
+      await waitForAuxiliaryPolling(auxiliary);
       oldNative.onError?.(new Error("injected native startup failure"));
       await waitForMilestone(nativeStopEntered.promise, "fallback to reach native teardown");
       expect(await Promise.race([close.entered.then(() => "entered"), nextTurn("pending")])).toBe("pending");
@@ -394,13 +427,21 @@ describe("native FileWatcher fallback ownership", () => {
 
     const retired = path.join(projectRoot, "retired.ts");
     fs.writeFileSync(retired, "export const retired = true;");
-    nativeWatcherStates[0].onChange(retired);
-    expect(watcher.isBusy()).toBe(true);
-    const stop = watcher.stop();
-    // Observe retirement in the same turn, before the queued timer could expire.
-    const busyAfterStop = watcher.isBusy();
-    await waitForMilestone(stop, "native stop with a pending invalidation");
-    expect(busyAfterStop).toBe(false);
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    let stop: Promise<void> | undefined;
+    try {
+      nativeWatcherStates[0].onChange(retired);
+      expect(watcher.isBusy()).toBe(true);
+      expect(vi.getTimerCount()).toBe(1);
+
+      stop = watcher.stop();
+      expect(watcher.isBusy()).toBe(false);
+      // The clock has not advanced: dropping the timer handle without cancelling it leaves a job.
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+      if (stop) await waitForMilestone(stop, "native stop with a pending invalidation");
+    }
 
     watcher.start(newHandler);
     await waitForMilestone(watcher.waitUntilReady(), "replacement native readiness");
@@ -550,6 +591,7 @@ describe("native FileWatcher fallback ownership", () => {
           return true;
         });
 
+        await waitForAuxiliaryPolling(auxiliary, phase === "runtime" ? watcher.waitUntilReady() : undefined);
         const native = nativeWatcherStates[0];
         if (phase === "startup reconciliation") {
           native.onChange(path.join(projectRoot, "startup.ts"));
@@ -557,7 +599,6 @@ describe("native FileWatcher fallback ownership", () => {
           await waitForMilestone(reconcileEntered.promise, "startup reconciliation to reach its fault gate");
           failReconcile.release();
         } else {
-          await waitForMilestone(watcher.waitUntilReady(), "native runtime coverage");
           native.onError?.(new Error("injected native runtime failure"));
         }
         await waitForMilestone(close.entered, "fallback to reach the auxiliary close");
