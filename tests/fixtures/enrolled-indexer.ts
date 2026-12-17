@@ -1,3 +1,5 @@
+import type { IndexingConfig } from "../../src/config/schema.js";
+
 import assert from "node:assert/strict";
 import { mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
@@ -7,7 +9,7 @@ import * as path from "node:path";
 import { parseConfig } from "../../src/config/schema.js";
 import { Indexer } from "../../src/indexer/index.js";
 import { EnrolledStore } from "../../src/indexer/enrolled-store.js";
-import { Database, hashContent } from "../../src/native/index.js";
+import { Database, hashContent, parseFiles } from "../../src/native/index.js";
 
 process.umask(0o077);
 const root = realpathSync(process.argv[2]);
@@ -15,8 +17,6 @@ const project = path.join(root, "project");
 const backing = path.join(root, "indexer-store");
 mkdirSync(project);
 mkdirSync(backing);
-const file = path.join(project, "beacon.ts");
-writeFileSync(file, 'export const originalBeacon = "old indexed evidence";\n');
 let providerCalls = 0;
 
 function pdf(marker: string, label = "Equal PDF evidence"): string {
@@ -49,30 +49,38 @@ const service = createServer(async (req, res) => {
 });
 service.listen(0, "127.0.0.1");
 await once(service, "listening");
-try {
-  const address = service.address();
-  const config = (model: string) => parseConfig({
-    customProvider: { baseUrl: `http://127.0.0.1:${address.port}/v1`, model, dimensions: 3 },
+const address = service.address();
+assert.ok(address && typeof address !== "string");
+const { port } = address;
+const baseModel = "local-indexer-control";
+
+function makeIndexer(branch: string, {
+  model = baseModel, source = project, store = backing, indexing,
+}: { model?: string; source?: string; store?: string; indexing?: Partial<IndexingConfig> } = {}): Indexer {
+  const config = parseConfig({
+    customProvider: { baseUrl: `http://127.0.0.1:${port}/v1`, model, dimensions: 3 },
     scope: "global",
     additionalInclude: ["**/*.{pdf,PDF,pDf}"],
     embeddingProvider: "custom", embeddingFallback: false,
-    indexing: { autoGc: false, watchFiles: false, retries: 0, maxChunksPerFile: 40 },
+    indexing: { autoGc: false, watchFiles: false, retries: 0, maxChunksPerFile: 40, ...indexing },
     search: { contextLines: 0 },
   });
-  const baseModel = "local-indexer-control";
-  const makeIndexer = (branch: string, model = baseModel, source = project, store = backing) =>
-    new Indexer(source, config(model), "codex", {
-      indexPath: store, isolatedGit: { branch, baseBranch: "main", commit: null }, enrolledStore: new EnrolledStore(store, 3),
-    });
+  return new Indexer(source, config, "codex", {
+    indexPath: store, isolatedGit: { branch, baseBranch: "main", commit: null }, enrolledStore: new EnrolledStore(store, 3),
+  });
+}
 
-  async function withIndexer<T>(indexer: Indexer, run: (indexer: Indexer) => Promise<T>): Promise<T> {
-    try {
-      return await run(indexer);
-    } finally {
-      await indexer.close();
-    }
+async function withIndexer<T>(indexer: Indexer, run: (indexer: Indexer) => Promise<T>): Promise<T> {
+  try {
+    return await run(indexer);
+  } finally {
+    await indexer.close();
   }
+}
 
+async function checkReopen(): Promise<void> {
+  const file = path.join(project, "beacon.ts");
+  writeFileSync(file, 'export const originalBeacon = "old indexed evidence";\n');
   const first = makeIndexer("main");
   try {
     assert.equal((await first.withEnrolledRead(() => first.getStatus())).branchReadiness?.state, "missing");
@@ -130,7 +138,7 @@ try {
   const malformedPdf = path.join(modelProject, "document.pdf");
   writeFileSync(malformedPdf, "not a PDF");
   const runModel = <T>(run: (indexer: Indexer) => Promise<T>, model = baseModel, source = modelProject) =>
-    withIndexer(makeIndexer("main", model, source, modelStore), run);
+    withIndexer(makeIndexer("main", { model, source, store: modelStore }), run);
   const modelSnapshot = () => {
     const database = Database.openEnrolled(path.join(modelStore, "codebase.db"), true);
     const identity = hashContent(modelProject).slice(0, 16);
@@ -189,6 +197,79 @@ try {
   assert.equal(adopted.finalized, empty.finalized);
   assert.deepEqual(adopted.evidence, empty.evidence);
   assert.equal(providerCalls, calls);
+}
+
+async function checkSourceFallback(): Promise<void> {
+  const source = path.join(project, "over-cap.ts");
+  const branch = "source-fallback";
+  const query = "shared fallback evidence";
+  const lines = [
+    'export function first() { return "shared fallback evidence from the first stage of a synthetic indexing pipeline"; }',
+    'export function second() { return "shared fallback evidence from the second stage of a synthetic indexing pipeline"; }',
+    'export function third() { return "shared fallback evidence from the third stage of a synthetic indexing pipeline"; }',
+    'export function fourth() { return "shared fallback evidence from the fourth stage of a synthetic indexing pipeline"; }',
+    'export function fifth() { return "shared fallback evidence from the fifth stage of a synthetic indexing pipeline"; }',
+    'export function sixth() { return "shared fallback evidence from the sixth stage of a synthetic indexing pipeline"; }',
+  ];
+  const content = `${lines.join("\n")}\n`;
+  const maxChunksPerFile = 2;
+  const linesPerChunk = 3;
+  writeFileSync(source, content);
+  const [semantic] = parseFiles([{ path: source, content }], linesPerChunk, maxChunksPerFile);
+  assert.ok(!semantic.parseFailed && semantic.chunks.length > maxChunksPerFile,
+    `Expected over-cap semantic chunks, got ${semantic.chunks.length}`);
+
+  const disabledStore = path.join(root, "no-fallback-store");
+  mkdirSync(disabledStore);
+  const open = (fallbackToTextOnMaxChunks: boolean) => makeIndexer(branch, {
+    store: fallbackToTextOnMaxChunks ? backing : disabledStore,
+    indexing: { maxChunksPerFile, linesPerChunk, fallbackToTextOnMaxChunks },
+  });
+  const observe = (fallbackToTextOnMaxChunks: boolean) =>
+    withIndexer(open(fallbackToTextOnMaxChunks), async (indexer) => {
+      const freshness = await indexer.getIndexFreshness();
+      return indexer.withEnrolledRead(async () => {
+        const { currentBranch, branchReadiness } = await indexer.getStatus();
+        const snippets = (await indexer.search(query, 4))
+          .map(({ filePath, startLine, endLine, content }) => ({ filePath, startLine, endLine, content }))
+          .sort((a, b) => a.startLine - b.startLine || a.endLine - b.endLine);
+        return { currentBranch, branchReadiness, freshness, snippets };
+      });
+    });
+  const expectedSnippet = (startLine: number, endLine: number) => ({
+    filePath: source, startLine, endLine, content: lines.slice(startLine - 1, endLine).join("\n"),
+  });
+  const textWindows = [expectedSnippet(1, 3), expectedSnippet(4, 6)];
+  const catalog = {
+    currentBranch: branch,
+    branchReadiness: { state: "ready", activeCatalogChunkCount: 2, registeredCatalog: true },
+    freshness: { readable: true, current: true, reason: "current" },
+  };
+
+  assert.equal((await withIndexer(open(true), (indexer) => indexer.index())).indexedChunks, 2);
+  const enabled = await observe(true);
+  assert.deepEqual(enabled, { ...catalog, snippets: textWindows });
+
+  assert.equal((await withIndexer(open(false), (indexer) => indexer.index())).indexedChunks, 2);
+  const disabled = await observe(false);
+  assert.deepEqual(disabled, { ...catalog, snippets: [expectedSnippet(1, 1), expectedSnippet(6, 6)] });
+  assert.throws(() => assert.deepEqual(disabled.snippets, textWindows), { code: "ERR_ASSERTION" });
+
+  assert.equal((await withIndexer(open(true), (indexer) => indexer.index())).indexedChunks, 0);
+  assert.deepEqual(await observe(true), enabled);
+}
+
+try {
+  switch (process.argv[3]) {
+    case "reopen":
+      await checkReopen();
+      break;
+    case "source-fallback":
+      await checkSourceFallback();
+      break;
+    default:
+      throw new Error(`Unknown enrolled indexer scenario: ${process.argv[3]}`);
+  }
 } finally {
   service.close();
   await once(service, "close");
