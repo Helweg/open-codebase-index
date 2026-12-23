@@ -11,7 +11,6 @@ import {
   getCallGraphDataForIndexer,
   getArchitectureContextForIndexer,
   implementationLookupForIndexer,
-  type CallGraphDataResult,
 } from "../tools/operations.js";
 import { DEFAULT_CONTEXT_PACK_TOKEN_BUDGET } from "../tools/utils.js";
 
@@ -215,7 +214,6 @@ async function runEditContextQuery(
   start: number,
 ): Promise<RetrievalOutcome> {
   let selectedEvidence: CodebaseEditContextEvidence = { sources: [], callers: [], callees: [], testReferences: [] };
-  let callers: CallGraphDataResult | undefined;
 
   const editContext = await resolveCodebaseEditContextWithDependencies({
     query: query.query,
@@ -232,14 +230,9 @@ async function runEditContextQuery(
     }),
     implementationLookup: (symbol, options, control) =>
       implementationLookupForIndexer(indexer, projectRoot, symbol, options, control),
-    getCallGraphData: async (params) => {
-      const result = await getCallGraphDataForIndexer(indexer, projectRoot, params);
-      if (params.direction === "callers") callers = result;
-      return result;
-    },
+    getCallGraphData: (params) => getCallGraphDataForIndexer(indexer, projectRoot, params),
   });
 
-  const resolution = callers?.resolution;
   const results = selectedEvidence.sources.map(toEvalSearchResult);
 
   if (query.expected.graphNeighbor) {
@@ -252,7 +245,7 @@ async function runEditContextQuery(
 
   return {
     results,
-    resolvedRoute: resolution?.status === "resolved" ? "definition" : "search",
+    resolvedRoute: editContext.details.resolution === "resolved" ? "definition" : "search",
     routedQuery: query.args?.symbol ?? query.query,
     context: {
       tokenBudget: editContext.details.tokenBudget,
