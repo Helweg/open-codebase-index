@@ -43,6 +43,33 @@ OpenCode uses:
 - global config: `~/.config/opencode/codebase-index.json`
 - global index: `~/.opencode/global-index/`
 
+### Tool availability in OpenCode v2
+
+OpenCode v2 exposes this plugin's tools through Code Mode. Agents call them inside the `execute` tool, as `tools.<name>({ ... })`.
+
+OpenCode denies these tools to restricted subagents by default. The built-in `explore` agent is one such subagent. Its Code Mode catalog stays empty until the tools are allowed.
+
+To let the `explore` agent use the plugin, add the following `allow` rules to `~/.config/opencode/opencode.json`. OpenCode will append these rules to its built-in deny rules, and since the last matching rule wins, the `allows` will override the deny.
+
+```json
+{
+  "agents": {
+    "explore": {
+      "permissions": [
+        { "action": "execute", "resource": "*", "effect": "allow" },
+        { "action": "codebase_peek", "resource": "*", "effect": "allow" },
+        { "action": "codebase_search", "resource": "*", "effect": "allow" },
+        { "action": "index_status", "resource": "*", "effect": "allow" }
+      ]
+    }
+  }
+}
+```
+
+The `full_codemode` flag is off by default in release builds. When it is enabled, OpenCode allows `execute` automatically. The manual `execute` rule is therefore only needed on release defaults.
+
+You can add more tool names to the list in the same way. Correct as of OpenCode 2.6.6.
+
 ## Migrate from the legacy npm package
 
 The final dual-release notice supersedes the earlier plan for `opencode-codebase-index`: the final dual release is the last to ship under the old name, and all later releases, including fixes, ship only as `open-codebase-index`.
