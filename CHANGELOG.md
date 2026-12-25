@@ -13,6 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **OpenCode 1.x startup**: The interactive interface no longer prints "Failed to initialize plugin" when it calls the OpenCode 2.x `setup` entry point without a location.
 - **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.
 - **Claude Code and Codex plugins**: Removed the placeholder contact email from the plugin manifests and Claude marketplace listing. The Codex privacy link now points directly to Data Privacy, and the MIT license is no longer listed as terms of service.
 

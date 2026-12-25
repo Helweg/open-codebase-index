@@ -45,6 +45,10 @@ export const v2Definition = {
     let workerConfigured = false;
     const registrations: Registration[] = [];
 
+    // OpenCode 1.x also calls setup() on the default export, without a location.
+    // It loads the plugin through the v1 `server` entry point, so there is nothing to do.
+    if (!(ctx as Partial<V2Context>).location) return;
+
     try {
       const projectRoot = resolveOpenCodeProjectRoot(ctx.location.directory, ctx.location.project.directory);
       configuredProjectRoot = projectRoot;
