@@ -1,13 +1,14 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { lstatSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import * as path from "node:path";
+import { archiveIntegrity, nodeVersion, overBudget, runtimes } from "./linux-x64-package.mjs";
 import { packedSdkFixtures } from "./packed-sdk-fixtures.mjs";
 
-const [manifestArg, checkOnly] = process.argv.slice(2);
-assert.ok(manifestArg && (checkOnly === undefined || checkOnly === "--check-only"),
-  "Usage: node scripts/publish-validated-packages.mjs <validation-manifest> [--check-only]");
+const [manifestArg, checkOnly, ...extra] = process.argv.slice(2);
+assert.ok(!extra.length && manifestArg && [undefined, "--check-only", "--check-release"].includes(checkOnly),
+  "Usage: node scripts/publish-validated-packages.mjs <validation-manifest> [--check-only | --check-release]");
+const requireRelease = checkOnly !== "--check-only";
 const manifestPath = path.resolve(manifestArg);
 const artifactRoot = realpathSync(path.dirname(manifestPath));
 const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
@@ -20,6 +21,18 @@ const expectedNames = [catalog.product.current.packageName, catalog.product.futu
 assert.equal(manifest.schemaVersion, 1);
 assert.equal(manifest.version, expectedVersion);
 assert.deepEqual(manifest.packages.map((entry) => entry.name).sort(), expectedNames);
+const validationRoot = requireRelease ? manifest.release?.validationRoot : artifactRoot;
+assert.ok(typeof validationRoot === "string" && path.isAbsolute(validationRoot),
+  "Publication requires the ABI-validated release manifest");
+
+const packages = manifest.packages.map((entry) => {
+  if (!requireRelease) return entry;
+  // Release artifacts can be downloaded on a different runner. The manifest
+  // still records the original consumer paths and the one allowed pack path.
+  const relative = path.join(`stage-${entry.name}`, `${entry.name}-${entry.version}.tgz`);
+  assert.equal(entry.tarball, path.join(validationRoot, relative), `Invalid packed path: ${entry.name}`);
+  return { ...entry, tarball: path.join(artifactRoot, relative) };
+});
 
 function verifyTypes(types) {
   assert.equal(types.compiler, "5.9.3");
@@ -33,12 +46,19 @@ function verifyArchive(entry) {
   assert.equal(entry.version, expectedVersion);
   assert.ok(lstatSync(entry.tarball).isFile(), "Validated tarball must be a regular file");
   assert.ok(realpathSync(entry.tarball).startsWith(`${artifactRoot}${path.sep}`), "Tarball escaped validation directory");
-  const integrity = `sha512-${createHash("sha512").update(readFileSync(entry.tarball)).digest("base64")}`;
-  assert.equal(integrity, entry.integrity, `Validated tarball changed: ${entry.name}`);
+  assert.equal(archiveIntegrity(entry.tarball), entry.integrity, `Validated tarball changed: ${entry.name}`);
   assert.equal(entry.validation.runtime, true);
+  if (requireRelease) {
+    const abi = entry.validation.linuxX64Abi;
+    assert.equal(abi?.integrity, entry.integrity, `Publication requires archive-bound Linux x64 ABI evidence: ${entry.name}`);
+    assert.match(abi.bindingSha256, /^[0-9a-f]{64}$/);
+    assert.deepEqual(overBudget(abi.versions), [], `Linux x64 ABI budget exceeded: ${entry.name}`);
+    assert.equal(abi.nodeVersion, nodeVersion);
+    assert.deepEqual(abi.images, runtimes.map(({ image }) => image));
+  }
   assert.deepEqual(entry.validation.dependencyIsolation?.standaloneExternal, {}, "Publication requires packed dependency isolation checks");
   const { types, sdkInteropTypes } = entry.validation;
-  const fixtures = packedSdkFixtures(artifactRoot, entry.name, hostSdkVersion);
+  const fixtures = packedSdkFixtures(validationRoot, entry.name, hostSdkVersion);
   assert.deepEqual(sdkInteropTypes.map((result) => result.hostSdkLayout).sort(),
     fixtures.map(({ expectedLayout }) => expectedLayout),
     `${entry.name}: publication requires both deduplicated and nested host SDK interoperability checks`);
@@ -58,12 +78,13 @@ function verifyArchive(entry) {
 }
 
 // Validate BOTH identities before any registry request or publication.
-for (const entry of manifest.packages) verifyArchive(entry);
-if (checkOnly === "--check-only") {
+for (const entry of packages) verifyArchive(entry);
+if (checkOnly) {
   console.log(`Verified both validated tarballs for ${expectedVersion}; no registry operations`);
+  if (requireRelease) for (const { name, integrity } of packages) console.log(`${name}@${expectedVersion}: ${integrity}`);
 } else {
   const pending = [];
-  for (const entry of manifest.packages) {
+  for (const entry of packages) {
     const started = new Date().toISOString();
     const lookupArgs = ["view", `${entry.name}@${entry.version}`, "--json", "--prefer-online"];
     const lookup = spawnSync("npm", lookupArgs, { encoding: "utf8" });

@@ -437,7 +437,26 @@ describe("Phase 1 product identity compatibility", () => {
     expect(nativeManifest.napi?.targets).toEqual(declared);
 
     const buildAll = rootManifest.scripts?.["build:native:all"] ?? "";
-    const workflow = readFileSync(".github/workflows/build.yml", "utf-8");
+    const workflow = readText(".github/workflows/build.yml");
+    function buildJob(id: string): string {
+      return workflow.split(new RegExp(`^  ${id}:\\r?$`, "m"))[1]?.split(/^  \S/m, 1)[0] ?? "";
+    }
+
+    const matrixBuild = buildJob("build");
+    expect(matrixBuild).toMatch(/^\s*run: npx napi build [^\r\n]*--target \$\{\{ matrix\.target \}\}/m);
+    const matrixTargets = [...matrixBuild.matchAll(/^\s*- target: (\S+)\r?$/gm)].map(([, target]) => target);
+
+    // The dedicated job takes its Rust target from the Docker build, not the
+    // NAPI matrix. Follow the workflow's build input to its Cargo invocation.
+    const jammyBuild = buildJob("build-linux-x64");
+    expect(jammyBuild).toMatch(/^\s*docker build --platform linux\/amd64\b/m);
+    const dockerfilePath = "scripts/linux-x64-native.Dockerfile";
+    expect(jammyBuild).toContain(`--file ${dockerfilePath} \\`);
+    const dockerfile = readText(dockerfilePath);
+    const jammyTarget = dockerfile.match(/^\s*cargo build [^\r\n]*--target (\S+) &&/m)?.[1];
+    expect(jammyTarget).toBe("x86_64-unknown-linux-gnu");
+    expect([...matrixTargets, jammyTarget].sort()).toEqual([...declared].sort());
+
     const resolvedNames = new Set<string>();
 
     for (const target of declared) {
@@ -446,9 +465,13 @@ describe("Phase 1 product identity compatibility", () => {
       if (!platformArch) continue;
 
       expect(buildAll).toContain(`--target ${target}`);
-      expect(workflow).toContain(`target: ${target}`);
 
       const filename = getNativeBindingFilename(platformArch[0], platformArch[1]);
+      if (target === jammyTarget) {
+        expect(dockerfile).toContain(`/out/${filename}`);
+        expect(jammyBuild).toContain(`name: bindings-${target}`);
+        expect(jammyBuild).toContain(`path: \${{ runner.temp }}/linux-x64-binding/${filename}`);
+      }
       expect(resolvedNames.has(filename), `duplicate binding filename ${filename}`).toBe(false);
       resolvedNames.add(filename);
     }

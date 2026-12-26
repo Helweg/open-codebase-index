@@ -21,10 +21,12 @@ const { values } = parseArgs({
 });
 const outputDir = values["output-dir"];
 const consumerOnly = values["consumer-only"];
-const scratchRoot = outputDir === undefined
+const outputRoot = outputDir === undefined
   ? mkdtempSync(path.join(os.tmpdir(), "packed-cli-smoke-"))
   : path.resolve(outputDir);
-if (outputDir !== undefined) mkdirSync(scratchRoot, { mode: 0o700 });
+if (outputDir !== undefined) mkdirSync(outputRoot, { mode: 0o700 });
+// Every path in the publication receipt must use the same physical root.
+const scratchRoot = realpathSync(outputRoot);
 const manifest = JSON.parse(readFileSync(path.join(repositoryRoot, "package.json"), "utf8"));
 const lock = JSON.parse(readFileSync(path.join(repositoryRoot, "package-lock.json"), "utf8"));
 let commandNumber = 0;
