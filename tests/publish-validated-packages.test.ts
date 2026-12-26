@@ -55,10 +55,10 @@ function receipt() {
   return { schemaVersion: 1, version, packages };
 }
 
-function checkOnly(proof: ReturnType<typeof receipt>) {
+function checkOnly(proof: ReturnType<typeof receipt>, mode = "--check-only") {
   const filename = path.join(scratch, "validated-packages.json");
   writeFileSync(filename, JSON.stringify(proof));
-  return spawnSync(process.execPath, [gate, filename, "--check-only"], {
+  return spawnSync(process.execPath, [gate, filename, mode], {
     cwd: scratch,
     env: { ...process.env, PATH: scratch, npm_config_offline: "true" },
     encoding: "utf8",
@@ -69,6 +69,12 @@ it("accepts a complete receipt for both identities without publishing", () => {
   const result = checkOnly(receipt());
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain("Verified both validated tarballs");
+});
+
+it("rejects a generic packed-consumer receipt for release", () => {
+  const result = checkOnly(receipt(), "--check-release");
+  expect(result.status).toBe(1);
+  expect(result.stderr).toContain("Publication requires the ABI-validated release manifest");
 });
 
 describe.each(names)("publication proof for %s", (name) => {

@@ -4,10 +4,11 @@ on:
   release:
     types: [published]
   workflow_dispatch:
+  pull_request:
+    branches: [main]
 
 permissions:
   contents: read
-  id-token: write
 
 jobs:
   package-metadata:
@@ -30,6 +31,25 @@ jobs:
               --repository-url "https://github.com/${GITHUB_REPOSITORY}"
           done
 
+  build-linux-x64:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Build Linux GNU x64 in pinned Jammy userspace
+        run: |
+          echo "Build commit $(git rev-parse HEAD), tree $(git rev-parse 'HEAD^{tree}')"
+          docker build --platform linux/amd64 --progress plain \
+            --file scripts/linux-x64-native.Dockerfile \
+            --output "type=local,dest=${RUNNER_TEMP}/linux-x64-binding" native
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: bindings-x86_64-unknown-linux-gnu
+          path: ${{ runner.temp }}/linux-x64-binding/codebase-index-native.linux-x64-gnu.node
+          if-no-files-found: error
+
   build:
     strategy:
       fail-fast: false
@@ -39,8 +59,6 @@ jobs:
             os: macos-latest
           - target: aarch64-apple-darwin
             os: macos-latest
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-latest
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-latest
           - target: x86_64-pc-windows-msvc
@@ -97,13 +115,12 @@ jobs:
           path: native/*.node
           if-no-files-found: error
 
-  publish:
-    needs: [package-metadata, build]
+  validate-packages:
+    name: Packed Linux GNU x64 ABI
+    needs: [package-metadata, build-linux-x64, build]
     runs-on: ubuntu-latest
-    if: github.event_name == 'release'
-    permissions:
-      contents: read
-      id-token: write
+    outputs:
+      artifact-id: ${{ steps.validated-archives.outputs.artifact-id }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -112,7 +129,6 @@ jobs:
         with:
           node-version: '24'
           cache: 'npm'
-          registry-url: 'https://registry.npmjs.org'
 
       - name: Install dependencies
         run: npm ci
@@ -121,6 +137,7 @@ jobs:
         uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
         with:
           path: native
+          pattern: bindings-*
           merge-multiple: true
 
       - name: Build TypeScript
@@ -161,8 +178,24 @@ jobs:
       - name: Validate both packed package identities
         run: npm run smoke:package -- --output-dir "${RUNNER_TEMP}/validated-packages"
 
-      - name: Publish exact validated tarballs to npm
-        run: node scripts/publish-validated-packages.mjs "${RUNNER_TEMP}/validated-packages/validated-packages.json"
+      - name: Validate Ubuntu LTS addon loading and ABI budgets
+        run: |
+          printf 'Packed commit %s, tree %s\n' "$(git rev-parse HEAD)" "$(git rev-parse 'HEAD^{tree}')" | tee -a "$GITHUB_STEP_SUMMARY"
+          node scripts/verify-linux-x64-package-abi.mjs \
+            --manifest "${RUNNER_TEMP}/validated-packages/validated-packages.json" \
+            --output-dir "${RUNNER_TEMP}/linux-x64-abi"
+
+      - name: Upload manifest-bound archives
+        id: validated-archives
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: release-archives-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/validated-packages/release-packages.json
+            ${{ runner.temp }}/validated-packages/stage-*/*.tgz
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 14
 
       - name: Retain package validation evidence
         if: always()
@@ -171,6 +204,78 @@ jobs:
           name: validated-packages-${{ github.run_id }}-${{ github.run_attempt }}
           path: |
             ${{ runner.temp }}/validated-packages/*.json
-            ${{ runner.temp }}/validated-packages/stage-*/*.tgz
+            ${{ runner.temp }}/linux-x64-abi/linux-x64-abi.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  rehearse-publication:
+    name: Packed archive publication rehearsal
+    needs: validate-packages
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+
+      - name: Download exact validated archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.validate-packages.outputs.artifact-id }}
+          path: ${{ runner.temp }}/release-archives
+          merge-multiple: true
+
+      - name: Rehearse exact publication preflight without registry operations
+        run: |
+          node scripts/rehearse-validated-packages.mjs \
+            "${RUNNER_TEMP}/release-archives/release-packages.json" \
+            "${RUNNER_TEMP}/publication-rehearsal.json" | tee -a "$GITHUB_STEP_SUMMARY"
+        shell: bash
+
+      - name: Retain publication rehearsal evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: publication-rehearsal-${{ github.run_id }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/publication-rehearsal.json
+          if-no-files-found: warn
+          retention-days: 14
+
+  publish:
+    needs: [validate-packages, rehearse-publication]
+    runs-on: ubuntu-latest
+    if: github.event_name == 'release'
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Setup Node.js
+        uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          registry-url: 'https://registry.npmjs.org'
+
+      - name: Download exact validated archives
+        uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          artifact-ids: ${{ needs.validate-packages.outputs.artifact-id }}
+          path: ${{ runner.temp }}/release-archives
+          merge-multiple: true
+
+      - name: Publish exact validated tarballs to npm
+        run: node scripts/publish-validated-packages.mjs "${RUNNER_TEMP}/release-archives/release-packages.json"
+
+      - name: Retain registry evidence
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: npm-publication-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/release-archives/registry-view-*.json
+            ${{ runner.temp }}/release-archives/publish-*.json
           if-no-files-found: warn
           retention-days: 14
