@@ -53,6 +53,7 @@ const report = {
     };
   }),
   candidateManifest: values.manifest ? plannedCase("packed candidate manifest") : undefined,
+  releaseManifest: values.manifest ? plannedCase("release manifest finalization") : undefined,
   packages: values.manifest ? names.map((name) => archiveCase(name)) : [],
   malformed: ["missing", "wrong-architecture", "unparseable"].map((label) => plannedCase(label, "failed-as-required")),
   passed: false,
@@ -179,8 +180,8 @@ async function malformedControls() {
   }
 }
 
-let release;
 try {
+  let release;
   await exercise(report.node, async () => {
     mkdirSync(probe, { recursive: true, mode: 0o755 });
     const nodeArchive = path.join(realpathSync(fixtures), nodeTar);
@@ -233,15 +234,19 @@ try {
   requireComplete([report.node, ...report.fixtures, ...report.malformed,
     ...(report.candidateManifest ? [report.candidateManifest] : []),
     ...[...report.controls, ...report.packages].flatMap((row) => [row, ...row.loads])]);
+  if (report.releaseManifest) {
+    await exercise(report.releaseManifest, () => {
+      const { manifest, validationRoot } = release;
+      const filename = path.join(validationRoot, "release-packages.json");
+      report.releaseManifest.path = filename;
+      writeFileSync(filename,
+        JSON.stringify({ ...manifest, release: { validationRoot } }, null, 2), { flag: "wx", mode: 0o600 });
+    });
+  }
   report.passed = true;
 } catch (error) {
   report.error = error.message;
   throw error;
 } finally {
   finishReceipt(path.join(output, "linux-x64-abi.json"), report, scratch);
-}
-if (release) {
-  const { manifest, validationRoot } = release;
-  writeFileSync(path.join(validationRoot, "release-packages.json"),
-    JSON.stringify({ ...manifest, release: { validationRoot } }, null, 2), { flag: "wx", mode: 0o600 });
 }

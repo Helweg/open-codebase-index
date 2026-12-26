@@ -160,6 +160,8 @@ it("reports every unexercised ABI case after the pinned Node archive fails integ
   expect(report.passed).toBe(false);
   expect(report.node).toMatchObject({ outcome: "failed", error: expect.stringContaining("Incorrect Node.js runtime integrity") });
   expect(report.candidateManifest.outcome).toBe("not-attempted");
+  expect(report.releaseManifest.outcome).toBe("not-attempted");
+  expect(readdirSync(scratch)).not.toContain("release-packages.json");
   expect(report.fixtures).toEqual(Array.from({ length: 2 }, () => expect.objectContaining({ outcome: "not-attempted" })));
   expect(report.malformed).toEqual(Array.from({ length: 3 }, () => expect.objectContaining({ outcome: "not-attempted" })));
   const archive = expect.objectContaining({
