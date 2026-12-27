@@ -33,7 +33,7 @@ As service UID, using the package's installed executable:
 /opt/ocbi/bin/open-codebase-index-mcp isolated-service --policy /etc/ocbi/project.json
 ```
 
-With the compatibility package, substitute `opencode-codebase-index-mcp`. Run a single listener per endpoint. Restart on changes to the fixed service policy; after an abnormal exit, the administrator must verify no listener owns a stale socket before removing it. Service receipts distinguish peer denial, malformed requests, layout rejection, and dispatched outcomes. Relay stderr distinguishes endpoint outage from a rejected request without exposing policy or credentials. A lost response after submitting indexing may mean an unknown outcome, not a cancellation or a safe retry.
+The `open-codebase-index` package also accepts the `opencode-codebase-index-mcp` executable name. Run a single listener per endpoint. Restart on changes to the fixed service policy; after an abnormal exit, the administrator must verify no listener owns a stale socket before removing it. Service receipts distinguish peer denial, malformed requests, layout rejection, and dispatched outcomes. Relay stderr distinguishes endpoint outage from a rejected request without exposing policy or credentials. A lost response after submitting indexing may mean an unknown outcome, not a cancellation or a safe retry.
 
 ## Enroll a separate schema-10 store
 

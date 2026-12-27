@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **npm releases**: Publish only `open-codebase-index`. OpenCode v1/v2 and the `opencode-codebase-index-mcp` executable alias remain supported. Existing `opencode-codebase-index@0.41.1` installs remain available; see the [migration guide](docs/installation.md#migrate-from-the-legacy-npm-package) to receive future updates.
+
 ## [0.41.1] - 2026-12-27
 
 ### Upgrade notes

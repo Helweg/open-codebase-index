@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
-import { closeSync, openSync, readSync } from "node:fs";
+import { extractRegularMember } from "./package-archive.mjs";
 
 export const bindingMember = "package/native/codebase-index-native.linux-x64-gnu.node";
 export const nodeVersion = "22.22.0";
@@ -11,27 +10,8 @@ export const runtimes = [
 ];
 const budgets = { GLIBC: "2.34", CXXABI: "1.3.9", GLIBCXX: "3.4.29" };
 
-export function archiveIntegrity(tarball) {
-  const hash = createHash("sha512");
-  const buffer = Buffer.allocUnsafe(64 * 1024);
-  const fd = openSync(tarball, "r");
-  try {
-    let count;
-    while ((count = readSync(fd, buffer)) !== 0) hash.update(buffer.subarray(0, count));
-    return `sha512-${hash.digest("base64")}`;
-  } finally {
-    closeSync(fd);
-  }
-}
-
 export function extractBinding(tarball) {
-  const listing = spawnSync("tar", ["-tvf", tarball, bindingMember], { encoding: "utf8" });
-  assert.ok(listing.status === 0 && !listing.stderr && /^-[^\n]+\n$/.test(listing.stdout),
-    `Expected exactly one regular ${bindingMember} in ${tarball}: ${listing.stderr || listing.stdout}`);
-  const extraction = spawnSync("tar", ["-xOf", tarball, bindingMember], { maxBuffer: 128 * 1024 * 1024 });
-  assert.ok(extraction.status === 0 && !extraction.stderr.length && extraction.stdout.length > 0,
-    `Cannot extract ${bindingMember} from ${tarball}: ${extraction.stderr}`);
-  return extraction.stdout;
+  return extractRegularMember(tarball, bindingMember, 128 * 1024 * 1024);
 }
 
 function compareVersions(left, right) {
