@@ -273,10 +273,10 @@ This split keeps regular CI stable while preserving meaningful retrieval-quality
 ### Package/runtime compatibility CI
 
 Ordinary Linux Node 24 CI and the macOS consumer job also check package replacement
-against pinned published artifacts. These are native/runtime compatibility checks,
+against a pinned published artifact. These are native/runtime compatibility checks,
 not retrieval-quality measurements or the private sandbox qualification protocol.
 The macOS job builds the native module, runs the existing affected context and omp
-tests, and exercises the packed packages rather than a globally installed extension.
+tests, and exercises the packed archive rather than a globally installed extension.
 Packed omp coverage loads the manifest entrypoint and its extension API contract;
 it does not claim an interactive omp application or LLM session.
 
@@ -293,8 +293,8 @@ npm run smoke:compatibility -- \
 Both output directories must be new. Run packing after the final test/build
 sequence: the full-suite pretest rebuilds native and TypeScript artifacts.
 The compatibility check uses a tiny temporary fixture, isolated child configuration,
-and a deterministic local embedding provider. For each package identity it creates
-an index with the published artifact, replaces only the package with the supplied
+and a deterministic local embedding provider. It creates an index with the
+published `open-codebase-index` artifact, replaces only that package with the supplied
 candidate tarball, reads the persisted index before explicit candidate indexing,
 then checks fixture updates and reopening. It never uses a live user index.
 

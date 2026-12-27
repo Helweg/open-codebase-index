@@ -25,8 +25,8 @@ describe("Claude Code plugin", () => {
     expect(codebaseMcp?.args).toEqual([
       "-y",
       "--package",
-      "opencode-codebase-index",
-      "opencode-codebase-index-mcp",
+      "open-codebase-index",
+      "open-codebase-index-mcp",
       "--host",
       "claude",
     ]);

@@ -5,7 +5,8 @@ import { createWriteStream, existsSync, mkdirSync, readFileSync, realpathSync, w
 import * as path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { parseArgs } from "node:util";
-import { archiveIntegrity, bindingMember, extractBinding, inspectAbi, nodeVersion, overBudget, runtimes } from "./linux-x64-package.mjs";
+import { bindingMember, extractBinding, inspectAbi, nodeVersion, overBudget, runtimes } from "./linux-x64-package.mjs";
+import { archiveIntegrity, product, readValidatedPackage } from "./package-archive.mjs";
 import { exercise, finishReceipt, plannedCase, requireComplete } from "./release-proof.mjs";
 
 // Pin the published bytes independently of a successful download or npm metadata lookup.
@@ -27,8 +28,6 @@ const output = realpathSync(outputArg);
 const fixtures = values["fixtures-dir"] ? path.resolve(values["fixtures-dir"]) : output;
 const sha256 = (bytes) => createHash("sha256").update(bytes).digest("hex");
 const nodeUrl = `https://nodejs.org/dist/v${nodeVersion}/${nodeTar}`;
-const { product } = JSON.parse(readFileSync(path.join(import.meta.dirname, "../src/identity-catalog.json"), "utf8"));
-const names = [product.current.packageName, product.future.packageName];
 
 function archiveCase(name, version, regression = false) {
   const expected = regression ? "failed-as-required" : "passed";
@@ -54,7 +53,7 @@ const report = {
   }),
   candidateManifest: values.manifest ? plannedCase("packed candidate manifest") : undefined,
   releaseManifest: values.manifest ? plannedCase("release manifest finalization") : undefined,
-  packages: values.manifest ? names.map((name) => archiveCase(name)) : [],
+  package: values.manifest ? archiveCase(product.packageName) : undefined,
   malformed: ["missing", "wrong-architecture", "unparseable"].map((label) => plannedCase(label, "failed-as-required")),
   passed: false,
 };
@@ -211,29 +210,19 @@ try {
   await malformedControls();
 
   if (report.candidateManifest) {
-    release = await exercise(report.candidateManifest, () => {
-      const manifestPath = path.resolve(values.manifest);
-      const manifest = JSON.parse(readFileSync(manifestPath, "utf8"));
-      const validationRoot = realpathSync(path.dirname(manifestPath));
-      assert.deepEqual(manifest.packages.map(({ name }) => name).sort(), [...names].sort(), "Expected both packed identities");
-      const entries = new Map(manifest.packages.map((entry) => [entry.name, entry]));
-      for (const row of report.packages) {
-        const { version, tarball, integrity } = entries.get(row.name);
-        Object.assign(row, { version, tarball, integrity });
-      }
-      return { manifest, validationRoot, entries };
-    });
-    for (const row of report.packages) {
-      await probeArchive(row);
-      const { integrity, bindingSha256, versions, loads } = row;
-      release.entries.get(row.name).validation.linuxX64Abi = {
-        integrity, bindingSha256, versions, nodeVersion, images: loads.map(({ image }) => image),
-      };
-    }
+    release = await exercise(report.candidateManifest, () => readValidatedPackage(path.resolve(values.manifest)));
+    const { version, tarball, integrity } = release.archive;
+    const row = report.package;
+    Object.assign(row, { version, tarball, integrity });
+    await probeArchive(row);
+    release.archive.validation.linuxX64Abi = {
+      integrity, bindingSha256: row.bindingSha256, versions: row.versions, nodeVersion,
+      images: row.loads.map(({ image }) => image),
+    };
   }
   requireComplete([report.node, ...report.fixtures, ...report.malformed,
-    ...(report.candidateManifest ? [report.candidateManifest] : []),
-    ...[...report.controls, ...report.packages].flatMap((row) => [row, ...row.loads])]);
+    ...(report.candidateManifest ? [report.candidateManifest, report.package, ...report.package.loads] : []),
+    ...report.controls.flatMap((row) => [row, ...row.loads])]);
   if (report.releaseManifest) {
     await exercise(report.releaseManifest, () => {
       const { manifest, validationRoot } = release;

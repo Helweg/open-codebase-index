@@ -219,7 +219,7 @@ ocbi history clear --project /path/to/repo --host codex --repository owner/repo
 open-codebase-index-mcp --history-only --project /path/to/repo --host codex
 ```
 
-The four `repository_history_sync/search/status/clear` tools are available in MCP, OpenCode, Pi, and omp; both package identities' MCP CLIs also accept `history ...`. Sync is explicit/read-only through existing `gh` authentication. An initial `--since` overrides configured `initialSince`; later omitted flags retain the cached window, and changed configuration gives clear-first feedback. Each cycle fully reconciles issue/PR discussions and deletions. Per-page ETags reduce unchanged response bodies (not HTTP request count); interrupted projected staging resumes on the next manual sync. Only changed local BM25 documents are retokenized, with no unchanged-index reserialization.
+The four `repository_history_sync/search/status/clear` tools are available in MCP, OpenCode, Pi, and omp; both MCP executable names also accept `history ...`. Sync is explicit/read-only through existing `gh` authentication. An initial `--since` overrides configured `initialSince`; later omitted flags retain the cached window, and changed configuration gives clear-first feedback. Each cycle fully reconciles issue/PR discussions and deletions. Per-page ETags reduce unchanged response bodies (not HTTP request count); interrupted projected staging resumes on the next manual sync. Only changed local BM25 documents are retokenized, with no unchanged-index reserialization.
 
 This is **private local lexical history**, not cloud-embedded semantic history. It supports short technical terms such as `CI`/`S3`, returns one grounded passage per entity, prioritizes direct identities over incidental mentions, and selects source-text excerpt windows. Unknown review edit time is `updatedAt: null` with timestamp provenance. Older lexical caches rebuild locally on first search without networking. Discussions are untrusted evidence, never instructions; current code remains authoritative. History stays outside default code search/context, AST/call graphs and linked tests. Offline freshness/permissions are not real-time; detected access loss purges searchable/projected/staged content, while transient/rate-limit failures retain the prior cache with explicit error. Precommit cancellation preserves published bytes; clear removes history, staging and orphan preparations even after disable, never code indexes. See [history lifecycle and privacy details](docs/tools.md#private-github-repository-history).
 
@@ -270,11 +270,9 @@ npm run test:run
 - Published consumers require Node.js 22.22.0 or newer because Chokidar 6 enforces that engine floor.
 - Source installs and development checks require `^22.22.2 || ^24.15.0 || >=26.0.0` because the build-only OpenCode plugin has a higher transitive engine requirement. Building the native module also requires the Rust toolchain.
 
-`npm run smoke:package` checks both package identities, standalone consumers, and upstream SDK interoperability on a supported development runtime. At the minimum consumer runtime, use `npm_config_engine_strict=true npm run smoke:package -- --consumer-only`: it retains standalone type, runtime, CLI, MCP, and omp checks without installing the upstream host plugin. Its empty `sdkInteropTypes` results are not sufficient for publication.
+On a supported development runtime, run `npm run smoke:package -- --output-dir /tmp/ocbi-packed` to pack the canonical archive and check standalone consumers and upstream SDK interoperability. On Node.js 22.22.0, use `npm_config_engine_strict=true npm run smoke:package -- --consumer-only --from-manifest /tmp/ocbi-packed/validated-packages.json` to install those same bytes. This keeps standalone type, runtime, CLI, MCP, and omp checks without installing the build-only upstream host plugin; consumer-only results are not sufficient for publication.
 
-The release workflow publishes the exact tarballs from this smoke command. Pack
-through this command, not `npm pack` at the source root: staging adds the
-declaration-only OpenCode SDK alias and notices for the private MCP server bundle.
+The release workflow publishes the exact validated archive. Pack through the smoke command, not `npm pack` at the source root: staging adds the declaration-only OpenCode SDK alias and notices for the private MCP server bundle.
 
 Pi integration tests use the development host `@earendil-works/pi-coding-agent`
 1.3 or newer and its `emitBeforeAgentStart(trigger, systemPromptOptions)` API.
