@@ -5,7 +5,6 @@ import { fileURLToPath } from "url";
 const root = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const cliPath = resolve(root, "dist/cli.js");
 const binDir = resolve(root, "node_modules/.bin");
-const binPath = resolve(binDir, "opencode-codebase-index-mcp");
 
 if (!existsSync(cliPath)) {
   console.error("dist/cli.js is missing. Run `npm run build:ts` first.");
@@ -13,13 +12,17 @@ if (!existsSync(cliPath)) {
 }
 
 mkdirSync(binDir, { recursive: true });
-rmSync(binPath, { force: true });
-rmSync(`${binPath}.cmd`, { force: true });
+for (const name of ["open-codebase-index-mcp", "opencode-codebase-index-mcp"]) {
+  const binPath = resolve(binDir, name);
+  rmSync(binPath, { force: true });
+  rmSync(`${binPath}.cmd`, { force: true });
 
-if (process.platform === "win32") {
-  writeFileSync(`${binPath}.cmd`, `@echo off\r\nnode "%~dp0\\..\\..\\dist\\cli.js" %*\r\n`, "utf-8");
-} else {
-  symlinkSync(relative(dirname(binPath), cliPath), binPath);
+  if (process.platform === "win32") {
+    const shim = `${binPath}.cmd`;
+    writeFileSync(shim, `@echo off\r\nnode "%~dp0\\..\\..\\dist\\cli.js" %*\r\n`, "utf-8");
+    console.log(`Linked ${shim} -> ${cliPath}`);
+  } else {
+    symlinkSync(relative(binDir, cliPath), binPath);
+    console.log(`Linked ${binPath} -> ${cliPath}`);
+  }
 }
-
-console.log(`Linked ${binPath} -> ${cliPath}`);
