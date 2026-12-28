@@ -667,14 +667,17 @@ describe("OpenCode v2 plugin adapter (tests/plugin-v2.test.ts)", () => {
 
   it("does nothing when OpenCode 1.x calls setup without a location", async () => {
     const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
-    const transform = vi.fn();
+    try {
+      const transform = vi.fn();
 
-    const cleanup = await (mod as any).setup({ tool: { transform } });
+      const cleanup = await (mod as any).setup({ tool: { transform } });
 
-    expect(cleanup).toBeUndefined();
-    expect(transform).not.toHaveBeenCalled();
-    expect(errorSpy).not.toHaveBeenCalled();
-    errorSpy.mockRestore();
+      expect(cleanup).toBeUndefined();
+      expect(transform).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
   });
 
   // Case 11: Cleanup
