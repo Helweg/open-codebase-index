@@ -181,14 +181,9 @@ Prefer existing batch database methods for bulk indexing. Do not replace them w/
 
 ## Package Identity and Compatibility
 
- checked-in package remains `opencode-codebase-index@0.22.3`while release workflow publishes both:
+`open-codebase-index` is the only package built and published. `opencode-codebase-index@0.41.1` was the last legacy npm release; the `opencode-codebase-index-mcp` executable remains an alias in the canonical package.
 
-- `open-codebase-index`preferred host-neutral package; exports `open-codebase-index-mcp` and legacy binary alias
-- `opencode-codebase-index`synchronized compatibility package
-
-Identity constants live in `src/identity-catalog.json`. `scripts/prepare-package-metadata.mjs` stages package-specific manifests w/o rewriting checked-in metadata. Native binary names, tool names, config paths, and persisted index formats remain stable during rename.
-
-Do not broadly replace `opencode-codebase-index` strings. First classify each occurrence as current compatibility contract, future public identity, historical docs, or test fixture. Follow `docs/rename-to-open-codebase-index.md`.
+Identity constants live in `src/identity-catalog.json`. `scripts/prepare-package-metadata.mjs` stages canonical packaging inputs without rewriting source manifests. Preserve host/plugin IDs, native artifact names, tool names, config paths, and persisted formats. For user migration, see `docs/installation.md#migrate-from-the-legacy-npm-package`.
 
 ## TypeScript Conventions
 
@@ -381,12 +376,10 @@ Releases are prepared on `release/vX.Y.Z`merged into `main`then tagged and publi
 7. Tag merged commit and push tag.
 8. Create GitHub release from that tag.
 9. Verify `Build and Publish` workflow:
-   - builds all five native targets
-   - stages both package identities
-   - publishes `open-codebase-index`  `opencode-codebase-index` through npm trusted publishing
-10. Smoke-test clean installs, both MCP binary names, ESM/CJS loading, MCP initialization, and native loading.
-
-Supported release targets are macOS ARM64/x64, Linux ARM64/x64 GNU, and Windows x64/ARM64 MSVC.
+   - builds the required macOS ARM64/x64, Linux ARM64/x64 GNU, and Windows x64 MSVC targets; reports Windows ARM64 MSVC as experimental
+   - checks the exact packed Linux GNU x64 addon on Ubuntu 22.04 and 24.04 and rehearses publication without credentials
+   - publishes only the validated `open-codebase-index` archive through npm trusted publishing
+10. Smoke-test clean installs, the declared executables, ESM/CJS loading, MCP initialization, and native loading.
 
 Do not manually publish release version that workflow is expected to publish. Do not reuse or overwrite existing npm version.
 

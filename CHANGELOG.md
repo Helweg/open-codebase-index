@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **npm releases**: Publish only `open-codebase-index`. OpenCode v1/v2 and the `opencode-codebase-index-mcp` executable alias remain supported. Existing `opencode-codebase-index@0.41.1` installs remain available; see the [migration guide](docs/installation.md#migrate-from-the-legacy-npm-package) to receive future updates.
+
+## [0.41.1] - 2026-12-27
+
 ### Upgrade notes
 
 - **Final release under both npm names**: This is the last release to publish and support both `open-codebase-index` and `opencode-codebase-index`. Subsequent releases, including fixes, will ship only as `open-codebase-index`. OpenCode v1 and v2 remain supported, and the canonical package will keep the `opencode-codebase-index-mcp` binary alias. Existing pinned versions of the legacy package remain installable; npm will not automatically redirect or upgrade installs across names. See [migration instructions](https://github.com/Helweg/open-codebase-index/blob/main/docs/installation.md#migrate-from-the-legacy-npm-package).
@@ -14,8 +20,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **OpenCode 1.x startup**: The interactive interface no longer prints "Failed to initialize plugin" when it calls the OpenCode 2.x `setup` entry point without a location.
+- **Linux GNU x64 npm installs**: Restore native addon loading on Ubuntu 22.04 and 24.04 and check the packed addon on both before publication.
 - **Explicit context evaluation**: Use live exact-symbol directory and file-type matching. A strict directory alias no longer earns a hit, and a matching compound suffix counts without filter recovery. Branch filtering and opt-in recovery are unchanged.
 - **Claude Code and Codex plugins**: Removed the placeholder contact email from the plugin manifests and Claude marketplace listing. The Codex privacy link now points directly to Data Privacy, and the MIT license is no longer listed as terms of service.
+
+### Changed
+
+- **Dependencies**: Update Chokidar to 6.0.1 and `ignore` to 7.0.18. Update the development and build resolutions for the MCP SDK (1.32.3), Hono (4.13.28), NAPI CLI (3.12.0), Node types (22.20.8), ESLint (10.17.0), Rollup (4.71.1), `tsx` (4.23.16), and typescript-eslint (8.76.0). The published Node.js minimum remains 22.22.0.
+- **Documentation**: Distinguish branch catalog readiness, index freshness, and source scope; clarify the OpenCode, native extension, MCP, standalone CLI, and isolated Linux integration modes.
+- **Maintenance**: Share Claude/Codex MCP manifest preparation, post-preparation chunk selection, and native watcher cleanup. Use the edit-context resolver's outcome directly for evaluation credit. Cover the enrolled source-text fallback above the chunk cap and cancel superseded pull-request CI and packaging runs.
+
+### Known issues
+
+- **OpenCode 1.x startup warning**: In the interactive UI on OpenCode 1.19.x (reported on 1.19.6), the host can call the OpenCode 2.x `setup` entry point without `ctx.location`, causing `Failed to initialize plugin (check config and network)` even when the separate 1.x `server` entry point registers the tools and commands successfully. This is separate from the Linux x64 addon load failure fixed here. See [the report and verified workaround](https://github.com/Helweg/open-codebase-index/issues/616) and [the upstream host context](https://github.com/anomalyco/opencode/blob/f4e363c8295fa90a03dddc451882fffe8fbce357/packages/core/src/plugin/host.ts#L20-L219).
 
 ## [0.41.0] - 2026-12-10
 
@@ -1259,7 +1276,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - File watcher for automatic re-indexing
 - OpenCode tools: `codebase_search`, `index_codebase`, `index_status`, `index_health_check`
 
-[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.41.0...HEAD
+[Unreleased]: https://github.com/Helweg/open-codebase-index/compare/v0.41.1...HEAD
+[0.41.1]: https://github.com/Helweg/open-codebase-index/compare/v0.41.0...v0.41.1
 [0.41.0]: https://github.com/Helweg/open-codebase-index/compare/v0.40.2...v0.41.0
 [0.40.2]: https://github.com/Helweg/open-codebase-index/compare/v0.40.1...v0.40.2
 [0.40.1]: https://github.com/Helweg/open-codebase-index/compare/v0.40.0...v0.40.1

@@ -1,30 +1,32 @@
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
 import { parseArgs } from "node:util";
 import { checkPackedTypes } from "./check-packed-types.mjs";
+import { archiveDirectory, product, readValidatedPackage, verifyPackageArchive } from "./package-archive.mjs";
 import { sdkAlias, stagePackedDependencies, verifyPackedConsumerGraph, verifyPackedRuntime } from "./packed-dependencies.mjs";
 import { packedSdkFixtures } from "./packed-sdk-fixtures.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
 const repositoryRoot = path.resolve(import.meta.dirname, "..");
-const catalog = JSON.parse(readFileSync(path.join(repositoryRoot, "src", "identity-catalog.json"), "utf-8"));
 const { values } = parseArgs({
   options: {
     "output-dir": { type: "string" },
+    "from-manifest": { type: "string" },
     "consumer-only": { type: "boolean", default: false },
   },
 });
 const outputDir = values["output-dir"];
 const consumerOnly = values["consumer-only"];
-const scratchRoot = outputDir === undefined
+const outputRoot = outputDir === undefined
   ? mkdtempSync(path.join(os.tmpdir(), "packed-cli-smoke-"))
   : path.resolve(outputDir);
-if (outputDir !== undefined) mkdirSync(scratchRoot, { mode: 0o700 });
+if (outputDir !== undefined) mkdirSync(outputRoot, { mode: 0o700 });
+// Every path in the publication receipt must use the same physical root.
+const scratchRoot = realpathSync(outputRoot);
 const manifest = JSON.parse(readFileSync(path.join(repositoryRoot, "package.json"), "utf8"));
 const lock = JSON.parse(readFileSync(path.join(repositoryRoot, "package-lock.json"), "utf8"));
 let commandNumber = 0;
@@ -95,7 +97,7 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
   const timer = setTimeout(() => { void transport.close(); }, 10_000);
   try {
     await client.connect(transport);
-    assert.equal(client.getServerVersion()?.name, catalog.product.current.mcpServerName);
+    assert.equal(client.getServerVersion()?.name, product.mcpServerName);
     const listed = await client.listTools();
     for (const name of ["index_status", "codebase_context"]) {
       assert.ok(listed.tools.some((tool) => tool.name === name), `Missing MCP tool ${name}`);
@@ -116,18 +118,12 @@ function binaryPath(installRoot, binaryName) {
   return path.join(installRoot, "node_modules", ".bin", `${binaryName}${suffix}`);
 }
 
-async function smokeIdentity(identity, expectedBinaries) {
-  const stageRoot = path.join(scratchRoot, `stage-${identity.packageName}`);
-  const installRoot = path.join(scratchRoot, `install-${identity.packageName}`);
-  const projectRoot = path.join(scratchRoot, `project-${identity.packageName}`);
-
-  mkdirSync(installRoot, { recursive: true });
-  mkdirSync(projectRoot, { recursive: true });
-
+function packPackage() {
+  const stageRoot = path.join(scratchRoot, "stage");
+  const archives = path.join(scratchRoot, archiveDirectory);
+  mkdirSync(archives);
   run(process.execPath, [
     path.join(repositoryRoot, "scripts", "prepare-package-metadata.mjs"),
-    "--package-name",
-    identity.packageName,
     "--project-root",
     repositoryRoot,
     "--output-dir",
@@ -138,17 +134,34 @@ async function smokeIdentity(identity, expectedBinaries) {
   ], repositoryRoot);
   stagePackedDependencies(repositoryRoot, stageRoot);
 
-  const packOutput = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json"], stageRoot));
-  assert.ok(Array.isArray(packOutput) && packOutput.length === 1, "Expected one packed identity");
-  const packed = packOutput.find((entry) => entry.name === identity.packageName && entry.version === manifest.version);
-  assert.ok(packed, "Pack result identity/version does not match the staged package");
-  assert.equal(path.basename(packed.filename), packed.filename, "Pack filename must stay in its stage");
-  const tarballPath = path.join(stageRoot, packed.filename);
-  const integrity = `sha512-${createHash("sha512").update(readFileSync(tarballPath)).digest("base64")}`;
-  assert.equal(integrity, packed.integrity);
-
-  writeFileSync(path.join(scratchRoot, `pack-${identity.packageName}.json`), JSON.stringify(packOutput, null, 2),
+  const packOutput = JSON.parse(run("npm", ["pack", "--ignore-scripts", "--json", "--pack-destination", archives], stageRoot));
+  assert.equal(packOutput.length, 1, "Expected one npm pack result");
+  const [packed] = packOutput;
+  assert.equal(packed.version, manifest.version);
+  const archive = {
+    name: packed.name, version: packed.version, tarball: path.join(archives, packed.filename), integrity: packed.integrity,
+  };
+  verifyPackageArchive(scratchRoot, archive);
+  writeFileSync(path.join(scratchRoot, `pack-${archive.name}.json`), JSON.stringify(packOutput, null, 2),
     { flag: "wx", mode: 0o600 });
+  return { archive, packed, root: scratchRoot };
+}
+
+function reusePackage(filename) {
+  const { archive, root } = readValidatedPackage(filename);
+  assert.equal(archive.version, manifest.version, "Expected the source package version");
+  const [packed] = JSON.parse(readFileSync(path.join(root, `pack-${archive.name}.json`), "utf8"));
+  assert.equal(packed.integrity, archive.integrity);
+  return { archive, packed, root };
+}
+
+async function smokePackage(archive, packed) {
+  const { name, tarball: tarballPath, integrity } = archive;
+  const expectedBinaries = Object.keys(manifest.bin);
+  const installRoot = path.join(scratchRoot, `install-${name}`);
+  const projectRoot = path.join(scratchRoot, `project-${name}`);
+  mkdirSync(installRoot);
+  mkdirSync(projectRoot);
   writeFileSync(path.join(installRoot, "package.json"), "{\"private\":true}\n", { flag: "wx", mode: 0o600 });
   run("npm", ["install", "--ignore-scripts", "--no-audit", "--no-fund", "--save-exact", tarballPath,
     `typescript@${lock.packages["node_modules/typescript"].version}`,
@@ -160,12 +173,13 @@ async function smokeIdentity(identity, expectedBinaries) {
     "Standalone consumer must not install the build-only OpenCode plugin");
   assert.ok(!Object.keys(consumerLock.packages).some((key) => key.endsWith("node_modules/effect")),
     "Standalone consumer must not install the build-only plugin's Effect dependency");
-  const installedRoot = path.join(installRoot, "node_modules", identity.packageName);
+  const installedRoot = path.join(installRoot, "node_modules", name);
   const installed = JSON.parse(readFileSync(path.join(installedRoot, "package.json"), "utf8"));
-  assert.equal(installed.name, packed.name);
-  assert.equal(installed.version, packed.version);
-  const standaloneExternal = verifyPackedConsumerGraph(installRoot, identity.packageName);
-  assert.equal(consumerLock.packages[`node_modules/${identity.packageName}`].integrity, integrity);
+  assert.equal(installed.name, name);
+  assert.equal(installed.version, archive.version);
+  assert.deepEqual(installed.bin, manifest.bin);
+  const standaloneExternal = verifyPackedConsumerGraph(installRoot, name);
+  assert.equal(consumerLock.packages[`node_modules/${name}`].integrity, integrity);
   verifyPackedRuntime(repositoryRoot, installedRoot, packed.files);
   run(process.execPath, ["--input-type", "module", "-e", `
     import assert from "node:assert/strict";
@@ -189,10 +203,10 @@ async function smokeIdentity(identity, expectedBinaries) {
       assert.ok(realpathSync(actual).startsWith(`${realpathSync(installedRoot)}${path.sep}`));
     }
   }
-  const types = checkPackedTypes(installRoot, identity.packageName);
+  const types = checkPackedTypes(installRoot, name);
   for (const [mode, expression] of [
-    ["module", `import plugin from ${JSON.stringify(identity.packageName)};`],
-    ["commonjs", `const plugin = require(${JSON.stringify(identity.packageName)}).default;`],
+    ["module", `import plugin from ${JSON.stringify(name)};`],
+    ["commonjs", `const plugin = require(${JSON.stringify(name)}).default;`],
   ]) {
     run(process.execPath, ["--input-type", mode, "-e", `${expression}
       if (plugin.id !== "codebase-index" || typeof plugin.setup !== "function" || typeof plugin.server !== "function") {
@@ -217,7 +231,7 @@ async function smokeIdentity(identity, expectedBinaries) {
   const sdkInteropTypes = [];
   const hostPlugin = lock.packages["node_modules/@opencode-ai/plugin"];
   const hostSdkVersion = hostPlugin.dependencies["@opencode-ai/sdk"];
-  const sdkFixtures = consumerOnly ? [] : packedSdkFixtures(scratchRoot, identity.packageName, hostSdkVersion);
+  const sdkFixtures = consumerOnly ? [] : packedSdkFixtures(scratchRoot, name, hostSdkVersion);
   for (const { sdkVersion, expectedLayout, installRoot: sdkInteropRoot } of sdkFixtures) {
     mkdirSync(sdkInteropRoot);
     writeFileSync(path.join(sdkInteropRoot, "package.json"), "{\"private\":true}\n", { flag: "wx", mode: 0o600 });
@@ -234,14 +248,14 @@ async function smokeIdentity(identity, expectedBinaries) {
         readFileSync(path.join(sdkInteropRoot, "package-lock.json")), { flag: "wx" });
     }
     run("npm", [...installArgs, tarballPath, ...(preexisting ? [] : hostDependencies)], sdkInteropRoot);
-    const hostExternal = verifyPackedConsumerGraph(sdkInteropRoot, identity.packageName, { host: true });
+    const hostExternal = verifyPackedConsumerGraph(sdkInteropRoot, name, { host: true });
     if (preexisting) {
       const before = JSON.parse(readFileSync(path.join(sdkInteropRoot, "host-only-lock.json"), "utf8"));
       for (const [entry, version] of Object.entries(hostExternal)) assert.equal(before.packages[entry]?.version, version);
     }
     const nestedSdk = path.join(sdkInteropRoot, "node_modules", "@opencode-ai", "plugin", "node_modules", "@opencode-ai", "sdk", "package.json");
     const hostSdkLayout = existsSync(nestedSdk) ? "nested" : "deduplicated";
-    assert.equal(hostSdkLayout, expectedLayout, `${identity.packageName}: unexpected host SDK layout for SDK ${sdkVersion}`);
+    assert.equal(hostSdkLayout, expectedLayout, `${name}: unexpected host SDK layout for SDK ${sdkVersion}`);
     const rootSdk = path.join(sdkInteropRoot, "node_modules", "@opencode-ai", "sdk", "package.json");
     assert.equal(JSON.parse(readFileSync(rootSdk, "utf8")).version, sdkVersion, "Unexpected consumer root SDK version");
     if (hostSdkLayout === "nested") {
@@ -249,7 +263,7 @@ async function smokeIdentity(identity, expectedBinaries) {
     }
     sdkInteropTypes.push({
       pluginVersion: hostPlugin.version, sdkVersion, hostSdkLayout, preexisting, hostExternal,
-      ...checkPackedTypes(sdkInteropRoot, identity.packageName, { sdkInterop: true }),
+      ...checkPackedTypes(sdkInteropRoot, name, { sdkInterop: true }),
     });
   }
 
@@ -270,7 +284,7 @@ async function smokeIdentity(identity, expectedBinaries) {
   for (const binaryName of expectedBinaries) {
     const executable = binaryPath(installRoot, binaryName);
     if (!existsSync(executable)) {
-      throw new Error(`Packed package ${identity.packageName} is missing binary ${binaryName}`);
+      throw new Error(`Packed package ${name} is missing binary ${binaryName}`);
     }
 
     if (binaryName === "ocbi" || binaryName === "cbi") {
@@ -293,16 +307,17 @@ async function smokeIdentity(identity, expectedBinaries) {
     assert.ok(result.includes("Indexing Estimate"), `Missing indexing estimate for ${binaryName}`);
   }
   return {
-    name: packed.name, version: packed.version, tarball: tarballPath, integrity,
+    ...archive,
     validation: { types, sdkInteropTypes, runtime: true, dependencyIsolation: { standaloneExternal }, cliAliases: expectedBinaries, omp },
   };
 }
 
-const packages = [
-  await smokeIdentity(catalog.product.current, [catalog.product.current.mcpBinary, "ocbi", "cbi"]),
-  await smokeIdentity(catalog.product.future, [catalog.product.future.mcpBinary, catalog.product.current.mcpBinary, "ocbi", "cbi"]),
-];
-writeFileSync(path.join(scratchRoot, "validated-packages.json"), JSON.stringify({
-  schemaVersion: 1, version: manifest.version, packages,
+const input = values["from-manifest"];
+const { archive, packed, root } = input ? reusePackage(input) : packPackage();
+const validated = await smokePackage(archive, packed);
+verifyPackageArchive(root, archive);
+const receiptPath = path.join(scratchRoot, input ? "consumer-validation.json" : "validated-packages.json");
+writeFileSync(receiptPath, JSON.stringify({
+  schemaVersion: 2, version: manifest.version, package: validated,
 }, null, 2), { flag: "wx", mode: 0o600 });
-console.log(`Validated BOTH package identities: ${path.join(scratchRoot, "validated-packages.json")}`);
+console.log(`Validated ${archive.name}: ${receiptPath}`);

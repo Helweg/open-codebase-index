@@ -4,9 +4,11 @@ Install `open-codebase-index` and use `open-codebase-index-mcp` for MCP. Node.js
 
 The published package bundles the MCP server code it uses and includes native binaries for supported platforms. It does not install an external MCP SDK, OpenCode SDK runtime, or `cross-spawn`. A co-installed OpenCode host manages its own dependencies; this package does not replace or patch them.
 
-Both identities expose the same root plugin object (`id`, `setup`, and the v1 `server` callback). Root declarations are generated from the implementation: ESM imports resolve `dist/index.d.ts`, while CommonJS consumers resolve `dist/index.d.cts` and access the object's `default` export. Packed consumer checks use TypeScript 5.9.3 with strict NodeNext resolution and `skipLibCheck: false`; this is the tested compiler version, not a claimed minimum TypeScript version.
+The Linux GNU x64 native addon is tested on Ubuntu 22.04 LTS (Jammy) and Ubuntu 24.04 LTS (Noble) with the distributions' runtime libraries and Node.js 22.22.0. Ubuntu 22.04 is the tested floor for this binary; this check does not cover musl or other architectures.
 
-The v1 `server` declaration retains the exact SDK used by `@opencode-ai/plugin@1.19.6` through the package-local, declaration-only `@opencode-ai/sdk-v1` npm alias (`@opencode-ai/sdk@1.19.6`). This preserves upstream client-class identity without shipping SDK JavaScript. For each published identity, release validation requires real host `Plugin` assignment in both SDK layouts: the consumer root matches the host plugin's SDK pin for deduplication, or pins SDK 1.19.5 to force the plugin's SDK 1.19.6 to be nested. Standalone installs require neither the build-only OpenCode plugin, its Effect dependency, nor its legacy Zod runtime. The consumer Node.js minimum remains 22.22.0; source-install requirements are documented under [Development](../README.md#development).
+The package exposes a root plugin object (`id`, `setup`, and the v1 `server` callback). Root declarations are generated from the implementation: ESM imports resolve `dist/index.d.ts`, while CommonJS consumers resolve `dist/index.d.cts` and access the object's `default` export. Packed consumer checks use TypeScript 5.9.3 with strict NodeNext resolution and `skipLibCheck: false`; this is the tested compiler version, not a claimed minimum TypeScript version.
+
+The v1 `server` declaration retains the exact SDK used by `@opencode-ai/plugin@1.19.6` through the package-local, declaration-only `@opencode-ai/sdk-v1` npm alias (`@opencode-ai/sdk@1.19.6`). This preserves upstream client-class identity without shipping SDK JavaScript. Release validation requires real host `Plugin` assignment in both SDK layouts: the consumer root matches the host plugin's SDK pin for deduplication, or pins SDK 1.19.5 to force the plugin's SDK 1.19.6 to be nested. Standalone installs require neither the build-only OpenCode plugin, its Effect dependency, nor its legacy Zod runtime. The consumer Node.js minimum remains 22.22.0; source-install requirements are documented under [Development](../README.md#development).
 
 ## OpenCode
 
@@ -45,7 +47,7 @@ OpenCode uses:
 
 ## Migrate from the legacy npm package
 
-The final dual-release notice supersedes the earlier plan for `opencode-codebase-index`: the final dual release is the last to ship under the old name, and all later releases, including fixes, ship only as `open-codebase-index`.
+Version 0.41.1 was the last release to ship as `opencode-codebase-index`. Later releases, including fixes, ship only as `open-codebase-index`.
 
 The switch from `opencode-codebase-index` to `open-codebase-index` is manual. Already published legacy versions will not be unpublished and remain installable by exact version. npm will not automatically redirect or upgrade installs across names, and there is no forwarding package.
 
@@ -57,7 +59,7 @@ The switch from `opencode-codebase-index` to `open-codebase-index` is manual. Al
    npx -y --package open-codebase-index open-codebase-index-mcp --host opencode --project /path/to/repo
    ```
 
-OpenCode v1 and v2 remain supported. The canonical package will keep `opencode-codebase-index-mcp` as a compatibility alias even after legacy npm releases stop.
+OpenCode v1 and v2 remain supported. The canonical package keeps `opencode-codebase-index-mcp` as an executable alias; you do not need the legacy npm package to use that binary name.
 
 ## Jcode
 

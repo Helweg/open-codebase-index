@@ -2,7 +2,7 @@
   "mcpServers": {
     "codebase-index": {
       "command": "npx",
-      "args": ["-y", "--package", "opencode-codebase-index", "opencode-codebase-index-mcp", "--host", "codex"]
+      "args": ["-y", "--package", "open-codebase-index", "open-codebase-index-mcp", "--host", "codex"]
     }
   }
 }

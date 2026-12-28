@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { builtinModules } from "node:module";
 import * as path from "node:path";
-import { rollup } from "rollup";
-import { dts } from "rollup-plugin-dts";
+import { rolldown } from "rolldown";
+import { dts } from "rolldown-plugin-dts";
 import { sdkAlias, sdkDeclarationManifest } from "./packed-dependencies.mjs";
 
 const root = path.resolve(import.meta.dirname, "..");
@@ -33,7 +33,7 @@ if (sdkDeclarationManifest.version !== pluginManifest.dependencies[sdkDeclaratio
 function isPluginToolDeclaration(importer) {
   return !!importer && path.resolve(importer) === pluginToolTypes;
 }
-const bundle = await rollup({
+const bundle = await rolldown({
   input: path.join(root, "src/index.ts"),
   external(name, importer) {
     // Let resolveId retain the host SDK's nominal identity through the packed types-only alias.
@@ -44,29 +44,43 @@ const bundle = await rollup({
   },
   plugins: [{
     name: "opencode-declaration-abi",
-    resolveId(name, importer) {
-      if (name === "@opencode-ai/sdk" || name.startsWith("@opencode-ai/sdk/")) {
-        return { id: name.replace("@opencode-ai/sdk", sdkAlias), external: true };
-      }
-      if (name !== "zod" || !isPluginToolDeclaration(importer)) return null;
-      return { id: legacyEntry, external: true };
+    resolveId: {
+      // Preserve the ABI aliases before the declaration plugin externalizes bare imports.
+      order: "pre",
+      handler(name, importer) {
+        if (name === "@opencode-ai/sdk" || name.startsWith("@opencode-ai/sdk/")) {
+          return { id: name.replace("@opencode-ai/sdk", sdkAlias), external: true };
+        }
+        if (name !== "zod" || !isPluginToolDeclaration(importer)) return null;
+        return { id: legacyEntry, external: true };
+      },
     },
   }, dts({
     tsconfig: path.join(root, "tsconfig.json"),
-    includeExternal: ["@opencode-ai/plugin"],
+    generator: "tsc",
+    dtsOnly: true,
+    resolver: "tsc",
+    sourcemap: false,
+    typecheck: true,
   })],
-  onwarn(warning, warn) {
-    if (warning.code === "UNRESOLVED_IMPORT") throw new Error(warning.message);
-    warn(warning);
+  onLog(level, log, handler) {
+    if (log.code === "UNRESOLVED_IMPORT") throw new Error(log.message);
+    handler(level, log);
   },
 });
 try {
+  const { output } = await bundle.generate({
+    format: "es",
+    paths(id) {
+      return path.normalize(id) === legacyEntry ? "./opencode-zod-4.1.8/index.cjs" : id;
+    },
+  });
+  const [declaration] = output;
+  if (output.length !== 1 || declaration.type !== "chunk" || declaration.fileName !== "index.d.ts") {
+    throw new Error(`Expected only index.d.ts; generated ${output.map((file) => file.fileName).join(", ")}`);
+  }
   for (const name of ["index.d.ts", "index.d.cts"]) {
-    await bundle.write({
-      file: path.join(root, "dist", name),
-      format: "es",
-      paths: { [legacyEntry]: "./opencode-zod-4.1.8/index.cjs" },
-    });
+    writeFileSync(path.join(root, "dist", name), declaration.code);
   }
 } finally {
   await bundle.close();

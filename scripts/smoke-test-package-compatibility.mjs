@@ -8,28 +8,22 @@ import * as path from "node:path";
 import { pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { readValidatedPackage } from "./package-archive.mjs";
 
 // Published bytes are the comparator; no git-tag/source equivalence is implied.
-const baselines = [
-  {
-    name: "open-codebase-index", version: "0.38.2",
-    url: "https://registry.npmjs.org/open-codebase-index/-/open-codebase-index-0.38.2.tgz",
-    integrity: "sha512-ieUhyWTj9LGaQGlCGzkKVimvjy5bGExQXEOyeS1KU7OiaMAK/WHCz3O1JYmQyN4iSYQ07MuMvFRoNjFiKIvvqQ==",
-  },
-  {
-    name: "opencode-codebase-index", version: "0.38.2",
-    url: "https://registry.npmjs.org/opencode-codebase-index/-/opencode-codebase-index-0.38.2.tgz",
-    integrity: "sha512-QPyTcDDSq8YgC/RQP4k932jnWj4Oro+LIMjF2XrdOIhNdnWacVuLIz0tEXQ5DY9Vq1YL2gqJIEFP0ldD/d/FUA==",
-  },
-];
+const baseline = {
+  name: "open-codebase-index", version: "0.38.2",
+  url: "https://registry.npmjs.org/open-codebase-index/-/open-codebase-index-0.38.2.tgz",
+  integrity: "sha512-ieUhyWTj9LGaQGlCGzkKVimvjy5bGExQXEOyeS1KU7OiaMAK/WHCz3O1JYmQyN4iSYQ07MuMvFRoNjFiKIvvqQ==",
+};
 const args = process.argv.slice(2);
 assert.ok(args.length === 4 && args[0] === "--packages" && path.isAbsolute(args[1]) && args[2] === "--output-dir",
   "Usage: node scripts/smoke-test-package-compatibility.mjs --packages <absolute validated-packages.json> --output-dir <new-directory>");
 const outputDir = path.resolve(args[3]);
 mkdirSync(outputDir, { mode: 0o700 });
 const report = {
-  schemaVersion: 1, comparison: "published-artifact-to-candidate-artifact-replacement",
-  platform: process.platform, arch: process.arch, node: process.version, passed: false, packages: [],
+  schemaVersion: 2, comparison: "published-artifact-to-candidate-artifact-replacement",
+  platform: process.platform, arch: process.arch, node: process.version, passed: false,
 };
 const reportPath = path.join(outputDir, "report.json");
 const saveReport = () => writeFileSync(reportPath, `${JSON.stringify(report, null, 2)}\n`, { mode: 0o600 });
@@ -208,7 +202,7 @@ async function findFixture(call, symbol, file, marker) {
   return { symbol, file, startLine: 1, endLine: 3, marker };
 }
 
-async function checkIdentity(baseline, candidate, root, evidence) {
+async function checkReplacement(candidate, root, evidence) {
   const consumer = path.join(root, "consumer");
   const project = path.join(root, "project");
   mkdirSync(consumer);
@@ -299,32 +293,17 @@ async function checkIdentity(baseline, candidate, root, evidence) {
 
 let scratch;
 try {
-  const manifest = JSON.parse(readFileSync(args[1], "utf8"));
-  assert.equal(manifest.schemaVersion, 1);
-  report.baselineVersion = baselines[0].version;
-  report.candidateVersion = manifest.version;
-  report.sameVersion = manifest.version === report.baselineVersion;
-  assert.deepEqual(manifest.packages.map((entry) => entry.name).sort(), baselines.map((entry) => entry.name).sort());
-  const artifactRoot = realpathSync(path.dirname(args[1]));
-  // Check both supplied archives before any registry access or installation.
-  for (const candidate of manifest.packages) {
-    assert.equal(candidate.version, manifest.version);
-    assert.equal(candidate.validation.runtime, true);
-    assert.ok(path.isAbsolute(candidate.tarball) && lstatSync(candidate.tarball).isFile());
-    assert.ok(realpathSync(candidate.tarball).startsWith(`${artifactRoot}${path.sep}`));
-    assert.equal(integrity(readFileSync(candidate.tarball)), candidate.integrity, `Candidate changed: ${candidate.name}`);
-  }
+  // Check the candidate bytes before any registry access or installation.
+  const { archive: candidate } = readValidatedPackage(args[1]);
+  assert.equal(candidate.validation.runtime, true);
+  report.baselineVersion = baseline.version;
+  report.candidateVersion = candidate.version;
+  report.sameVersion = candidate.version === baseline.version;
   scratch = mkdtempSync(path.join(os.tmpdir(), "package-compatibility-"));
-  for (const baseline of baselines) {
-    const evidence = { name: baseline.name, passed: false };
-    report.packages.push(evidence);
-    const root = path.join(scratch, baseline.name);
-    mkdirSync(root);
-    await checkIdentity(baseline, manifest.packages.find((entry) => entry.name === baseline.name), root, evidence);
-    saveReport();
-  }
+  report.package = { name: candidate.name, passed: false };
+  await checkReplacement(candidate, scratch, report.package);
   report.passed = true;
-  console.log(`Published ${report.baselineVersion} to candidate ${manifest.version} artifact replacement passed for both identities: ${reportPath}`);
+  console.log(`Published ${baseline.version} to candidate ${candidate.version} artifact replacement passed: ${reportPath}`);
 } catch (error) {
   report.error = { message: error.message, stack: error.stack };
   process.exitCode = 1;
