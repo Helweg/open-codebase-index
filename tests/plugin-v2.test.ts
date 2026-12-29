@@ -665,6 +665,21 @@ describe("OpenCode v2 plugin adapter (tests/plugin-v2.test.ts)", () => {
     }
   });
 
+  it("does nothing when OpenCode 1.x calls setup without a location", async () => {
+    const errorSpy = vi.spyOn(console, "error").mockImplementation(() => {});
+    try {
+      const transform = vi.fn();
+
+      const cleanup = await (mod as any).setup({ tool: { transform } });
+
+      expect(cleanup).toBeUndefined();
+      expect(transform).not.toHaveBeenCalled();
+      expect(errorSpy).not.toHaveBeenCalled();
+    } finally {
+      errorSpy.mockRestore();
+    }
+  });
+
   // Case 11: Cleanup
   it("11. returns cleanup function that stops background worker and disposes registrations", async () => {
     const projectRoot = "/tmp/v2-cleanup-project";
