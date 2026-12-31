@@ -1,6 +1,8 @@
-import { copyFile, writeFile } from "node:fs/promises";
+import { once } from "node:events";
+import { watch } from "node:fs";
+import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
-import { setTimeout as delay } from "node:timers/promises";
+import { setImmediate as flushMicrotasks, setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { gatewayEnv, telemetryFixture } from "./fixtures/embedding-telemetry.mjs";
@@ -9,7 +11,7 @@ import { CustomEmbeddingProvider } from "../src/embeddings/providers/custom.js";
 import { GoogleEmbeddingProvider } from "../src/embeddings/providers/google.js";
 import { OllamaEmbeddingProvider } from "../src/embeddings/providers/ollama.js";
 import { OpenAIEmbeddingProvider } from "../src/embeddings/providers/openai.js";
-import { startEmbeddingRequestTelemetry } from "../src/embeddings/request-metrics.js";
+import { startEmbeddingRequestTelemetry, type EmbeddingTelemetrySession } from "../src/embeddings/request-metrics.js";
 
 const dist = process.env.OCBI_TEST_DIST ?? fileURLToPath(new URL("../dist/", import.meta.url));
 const items = "ocbi_embedding_request_items";
@@ -84,10 +86,17 @@ function totals(body: string, provider: string, count: number, sum: number, maxi
 
 describe("embedding request Pushgateway telemetry", () => {
   let fixture: Awaited<ReturnType<typeof telemetryFixture>>;
+  let recorder: EmbeddingTelemetrySession | undefined;
   beforeEach(async () => { fixture = await telemetryFixture(); });
   afterEach(async () => {
-    vi.unstubAllEnvs();
-    await fixture.close();
+    try {
+      await recorder?.close();
+    } finally {
+      recorder = undefined;
+      vi.restoreAllMocks();
+      vi.unstubAllEnvs();
+      await fixture.close();
+    }
   });
 
   function cli(project: { path: string; sourceArgs: string[] }, target?: string | null, tail: string[] = []) {
@@ -127,6 +136,44 @@ describe("embedding request Pushgateway telemetry", () => {
     expect(fixture.pushes).toHaveLength(1);
   });
 
+  it("bounds actual one-shot CLI exit when collector hostname lookup stalls", async () => {
+    const project = await fixture.project(1);
+    const target = new URL(fixture.gateway);
+    target.hostname = "stalled-collector.test";
+    const marker = join(fixture.root, "dns-started");
+    const preload = fileURLToPath(new URL("./fixtures/telemetry-dns-stall.mjs", import.meta.url));
+    await writeFile(marker, "");
+    const markerWatcher = watch(marker);
+    try {
+      const lookup = once(markerWatcher, "change", { signal: AbortSignal.timeout(6000) });
+      const run = fixture.launch(process.execPath, [join(dist, "cbi.js"), "index", "--host", "jcode", ...project.sourceArgs],
+        project.path, target.origin, { NODE_OPTIONS: `--import ${JSON.stringify(preload)}`, OCBI_TEST_DNS_MARKER: marker });
+      await lookup;
+      expect(await readFile(marker, "utf8")).toMatch(/^\d+$/);
+      // The resolver fixture is referenced for 10 s; use a fair margin around
+      // the one-second collector budget, measured only after lookup dispatch.
+      const result = await Promise.race([run.result, delay(2500, undefined, { ref: false })]);
+      expect(result, "CLI was still alive after its collector deadline").toBeDefined();
+      expect(result?.code).toBe(0);
+      expect(result?.stdout).toContain("1 new chunks embedded");
+      expect(result?.stderr).toContain("Could not publish embedding request telemetry.");
+      expect(result?.stderr).not.toContain(target.hostname);
+      expect(fixture.pushes).toHaveLength(0);
+    } finally {
+      markerWatcher.close();
+    }
+  });
+
+  it("collects over a normally resolved hostname with the original Host header", async () => {
+    const project = await fixture.project(1);
+    const target = new URL(fixture.gateway);
+    target.hostname = "localhost";
+    expect((await cli(project, target.origin).result).code).toBe(0);
+    expect(fixture.pushes).toHaveLength(1);
+    expect(fixture.pushes[0].headers.host).toBe(target.host);
+    totals(fixture.pushes[0].body, "custom", 1, 1, 1, { success: 1 });
+  });
+
   it("counts split batches and replays on the wire, without exposing labels or payload canaries", async () => {
     const cold = await fixture.project(3);
     expect((await cli(cold).result).code).toBe(0);
@@ -150,7 +197,8 @@ describe("embedding request Pushgateway telemetry", () => {
     expect(requests[0].body).toContain("sourceCanary");
     expect(requests[0].path).toBe("/provider-path-canary/v1/embeddings");
     const snapshot = pushes[1];
-    expect(totals(snapshot.body, "custom", 4, 6, 2, { success: 3, error: 1 }).get(`${items}_bucket{provider="custom",le="1"}`)).toBe(2);
+    const stats = totals(snapshot.body, "custom", 4, 6, 2, { success: 3, error: 1 });
+    expect([0, 1, 2, 128].map((bound) => stats.get(`${items}_bucket{provider="custom",le="${bound}"}`))).toEqual([0, 2, 4, 4]);
     expect(snapshot.path).toBe("/metrics/job/ocbi_index");
     expect(snapshot.method).toBe("PUT");
     expect(Object.keys(snapshot.headers).sort()).toEqual(["connection", "content-length", "content-type", "host"]);
@@ -183,6 +231,23 @@ describe("embedding request Pushgateway telemetry", () => {
     expect(repeat.stdout).toContain("1 new chunks embedded");
     expect(fixture.requests).toHaveLength(1);
     expect(fixture.pushes).toHaveLength(1);
+  });
+
+  it("does not advance telemetry for cache reuse within a live MCP worker", async () => {
+    const project = await fixture.project(1);
+    const run = stdio(project);
+    const client = await fixture.mcp(run);
+    expect((await client.index()).isError).not.toBe(true);
+    await copyFile(join(project.path, "file1.ts"), join(project.path, "same.ts"));
+    const repeat = await client.index();
+    expect(repeat.isError).not.toBe(true);
+    expect(JSON.stringify(repeat)).toContain("1 new chunks embedded");
+    expect(fixture.requests).toHaveLength(1);
+    run.child.stdin.end();
+    expect((await run.result).code).toBe(0);
+    expect(fixture.pushes).toHaveLength(1);
+    expect(fixture.pushes[0].path).toBe("/metrics/job/ocbi_mcp");
+    totals(fixture.pushes[0].body, "custom", 1, 1, 1, { success: 1 });
   });
 
   it.each(["invalid-origin", "userinfo", "redirect", "rejection", "no-ack"])("preserves index delivery on collector %s", async (failure) => {
@@ -299,7 +364,7 @@ describe("embedding request Pushgateway telemetry", () => {
 
   it("reports distinct HTTP shapes, legacy Ollama and truncation attempts, and cross-provider replica replays", async () => {
     vi.stubEnv(gatewayEnv, fixture.gateway);
-    const session = startEmbeddingRequestTelemetry("ocbi_index")!;
+    const session = recorder = startEmbeddingRequestTelemetry("ocbi_index")!;
     const credentials = { baseUrl: fixture.provider };
     const limits = { dimensions: 4, maxTokens: 4096 };
     const texts = Array.from({ length: 21 }, (_, i) => `text${i}`);
@@ -365,7 +430,21 @@ describe("embedding request Pushgateway telemetry", () => {
 
   it("counts caller interruption once and neither dispatches on pre-abort nor counts an empty batch", async () => {
     vi.stubEnv(gatewayEnv, fixture.gateway);
-    const session = startEmbeddingRequestTelemetry("ocbi_index")!;
+    const session = recorder = startEmbeddingRequestTelemetry("ocbi_index")!;
+    // Hold a real response past cancellation at the I/O seam. The provider's
+    // operation race must settle even if the transport ignores its signal.
+    const consumed = Promise.withResolvers<void>();
+    const fetch = globalThis.fetch;
+    vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      const response = await fetch(input, { ...init, signal: undefined });
+      const json = response.json.bind(response);
+      response.json = async () => {
+        const body = await json();
+        consumed.resolve();
+        return body;
+      };
+      return response;
+    });
     try {
       const custom = new CustomEmbeddingProvider({ provider: "custom", baseUrl: fixture.provider }, {
         provider: "custom", model: "custom", maxTokens: 4096, dimensions: 4, timeoutMs: 2000,
@@ -377,6 +456,8 @@ describe("embedding request Pushgateway telemetry", () => {
       signal.abort();
       await rejected;
       fixture.embed(held);
+      await consumed.promise;
+      await flushMicrotasks();
       await expect(custom.embedBatch(["not dispatched"], { signal: signal.signal })).rejects.toThrow("cancelled");
       expect((await custom.embedBatch([])).embeddings).toEqual([]);
       expect(fixture.requests).toHaveLength(1);

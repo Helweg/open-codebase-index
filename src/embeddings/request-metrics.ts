@@ -1,7 +1,7 @@
-import type { ClientRequest } from "node:http";
 import { request as httpRequest } from "node:http";
 import { request as httpsRequest } from "node:https";
 import { ProviderRequestError } from "../utils/operation-control.js";
+import { collectorLookup } from "./collector-lookup.js";
 
 const PROVIDERS = ["custom", "openai", "google", "ollama"] as const;
 const OUTCOMES = ["success", "error", "timeout", "cancelled"] as const;
@@ -75,17 +75,22 @@ function putSnapshot(url: URL, body: string, cutoff: number): Promise<PushResult
   const timeoutMs = Math.floor(cutoff - performance.now());
   if (timeoutMs <= 0) return Promise.resolve("unconfirmed");
   return new Promise<PushResult>((resolve) => {
-    let request: ClientRequest | undefined;
-    let deadline: NodeJS.Timeout | undefined;
+    const controller = new AbortController();
+    const deadline = setTimeout(() => {
+      controller.abort();
+      resolve("unconfirmed");
+    }, timeoutMs);
     function settle(result: PushResult): void {
       clearTimeout(deadline);
       resolve(result);
     }
     try {
       const send = url.protocol === "https:" ? httpsRequest : httpRequest;
-      const outbound = request = send(url, {
+      const outbound = send(url, {
         method: "PUT",
         agent: false,
+        signal: controller.signal,
+        lookup: collectorLookup(controller.signal),
         rejectUnauthorized: true,
         headers: { "Content-Type": "text/plain; version=0.0.4; charset=utf-8", "Content-Length": Buffer.byteLength(body) },
       }, (response) => {
@@ -93,14 +98,10 @@ function putSnapshot(url: URL, body: string, cutoff: number): Promise<PushResult
         settle(status >= 200 && status < 300 ? "accepted" : "rejected");
         response.destroy();
       });
-      deadline = setTimeout(() => {
-        outbound.destroy();
-        settle("unconfirmed");
-      }, timeoutMs);
       outbound.once("error", () => settle("unconfirmed"));
       outbound.end(body);
     } catch {
-      request?.destroy();
+      controller.abort();
       settle("unconfirmed");
     }
   });
@@ -112,6 +113,7 @@ class PushgatewayRecorder implements EmbeddingTelemetrySession {
   private acceptedRevision = 0;
   private attemptedRevision = 0;
   private pending?: Promise<PushResult>;
+  private shutdownOverlap?: Promise<PushResult>;
   private periodic?: NodeJS.Timeout;
   private closing?: Promise<void>;
   private warned = false;
@@ -158,6 +160,9 @@ class PushgatewayRecorder implements EmbeddingTelemetrySession {
   }
 
   public stopPeriodic(): void {
+    // Preserve the overlapping PUT's outcome even if it settles while MCP
+    // releases its leases and closes the transport.
+    this.shutdownOverlap ??= this.pending;
     clearInterval(this.periodic);
     this.periodic = undefined;
   }
@@ -172,7 +177,7 @@ class PushgatewayRecorder implements EmbeddingTelemetrySession {
     try {
       // Any earlier publish has its own deadline no later than this deadline.
       // A disconnected or timed-out PUT may already have reached the collector.
-      if (this.pending && await this.pending === "unconfirmed") return;
+      if (this.shutdownOverlap && await this.shutdownOverlap === "unconfirmed") return;
       if (performance.now() < deadline && this.revision !== this.attemptedRevision) await this.publish(deadline);
     } finally {
       if (activeRecorder === this) activeRecorder = undefined;

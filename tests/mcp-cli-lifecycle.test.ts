@@ -1,3 +1,4 @@
+import { once } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
@@ -46,6 +47,8 @@ vi.mock("@modelcontextprotocol/sdk/server/stdio.js", () => ({
 }));
 
 import { runMcpCli } from "../src/adapters/mcp/cli.js";
+import { CustomEmbeddingProvider } from "../src/embeddings/providers/custom.js";
+import { gatewayEnv, telemetryFixture } from "./fixtures/embedding-telemetry.mjs";
 
 interface FakeMcpServer {
   close: () => Promise<void>;
@@ -186,6 +189,102 @@ describe("MCP CLI shutdown lifecycle", () => {
     stopGate.resolve();
     await expectSuccessfulShutdown();
     expect(events).toEqual(["diagnostics.mark", "watcher.stop", "backgroundWorker.stop", "server.close", "exit:0"]);
+  });
+
+  it.each(["timeout-during-cleanup", "disconnect-during-cleanup", "ack-during-cleanup", "shared-budget"] as const)("bounds telemetry shutdown: %s", async (scenario) => {
+    const fixture = await telemetryFixture();
+    vi.stubEnv(gatewayEnv, fixture.gateway);
+    // Keep real HTTP I/O but advance only the recorder's scheduled clock.
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "performance"] });
+    const stopping = createDeferred<void>();
+    const stopGate = createDeferred<void>();
+    const exited = createDeferred<void>();
+    const pushFailed = createDeferred<void>();
+    vi.spyOn(console, "error").mockImplementation((message) => {
+      if (message === "[codebase-index] Could not publish embedding request telemetry.") pushFailed.resolve();
+    });
+    let started = false;
+    watcher.stop = vi.fn(async () => {
+      stopping.resolve();
+      if (scenario !== "shared-budget") await stopGate.promise;
+    });
+    lifecycleMocks.exit.mockImplementation(() => exited.resolve());
+    try {
+      // Vitest's own IPC channel is not an MCP engine supervisor.
+      const send = process.send;
+      let startup: Promise<void>;
+      process.send = undefined;
+      try {
+        startup = startCli();
+      } finally {
+        process.send = send;
+      }
+      await startup;
+      started = true;
+      const provider = new CustomEmbeddingProvider({ provider: "custom", baseUrl: fixture.provider }, {
+        provider: "custom", model: "test", maxTokens: 4096, dimensions: 4, timeoutMs: 2000,
+      });
+      fixture.collector.push(() => {});
+      await provider.embedBatch(["first"]);
+      await vi.advanceTimersByTimeAsync(10_000);
+      const earlier = await fixture.next(fixture.pushes, 0);
+      expect(earlier.path).toBe("/metrics/job/ocbi_mcp");
+      fixture.backend.push(() => {});
+      const secondRequest = provider.embedBatch(["second"]);
+      const secondAttempt = await fixture.next(fixture.requests, 1);
+      await vi.advanceTimersByTimeAsync(75);
+      fixture.embed(secondAttempt);
+      await secondRequest;
+      process.stdin.emit("end");
+      await stopping.promise;
+      expect(earlier.response.destroyed).toBe(false);
+      if (scenario !== "shared-budget") {
+        const disconnected = once(earlier.response, "close", { signal: AbortSignal.timeout(4000) });
+        if (scenario === "timeout-during-cleanup") await vi.advanceTimersByTimeAsync(1000);
+        else if (scenario === "disconnect-during-cleanup") earlier.response.destroy();
+        else earlier.reply(200, "");
+        await disconnected;
+        if (scenario !== "ack-during-cleanup") await pushFailed.promise;
+        expect(lifecycleMocks.exit).not.toHaveBeenCalled();
+        expect(server.close).not.toHaveBeenCalled();
+        expect(fixture.pushes).toHaveLength(1);
+        stopGate.resolve();
+        await exited.promise;
+        if (scenario === "ack-during-cleanup") {
+          expect(fixture.pushes).toHaveLength(2);
+          expect(fixture.pushes[1].body).toContain('ocbi_embedding_request_items_count{provider="custom"} 2\n');
+        } else {
+          expect(fixture.pushes).toHaveLength(1);
+        }
+      } else {
+        fixture.collector.push(() => {});
+        await vi.advanceTimersByTimeAsync(750);
+        expect(fixture.pushes).toHaveLength(1);
+        earlier.reply(200, "");
+        const final = await fixture.next(fixture.pushes, 1, 4000);
+        expect(final.body).toContain('ocbi_embedding_request_items_count{provider="custom"} 2\n');
+        expect(final.body).toContain('ocbi_embedding_request_duration_seconds_bucket{provider="custom",outcome="success",le="0.05"} 1\n');
+        expect(final.body).toContain('ocbi_embedding_request_duration_seconds_bucket{provider="custom",outcome="success",le="0.1"} 2\n');
+        const disconnected = once(final.response, "close", { signal: AbortSignal.timeout(4000) });
+        await vi.advanceTimersByTimeAsync(249);
+        expect(lifecycleMocks.exit).not.toHaveBeenCalled();
+        await vi.advanceTimersByTimeAsync(1);
+        await disconnected;
+        await exited.promise;
+        expect(fixture.pushes).toHaveLength(2);
+      }
+      expect(lifecycleMocks.exit).toHaveBeenCalledWith(0);
+    } finally {
+      stopGate.resolve();
+      if (started && !lifecycleMocks.exit.mock.calls.length) process.stdin.emit("end");
+      try {
+        await fixture.close();
+        if (started) await exited.promise;
+      } finally {
+        vi.useRealTimers();
+        vi.unstubAllEnvs();
+      }
+    }
   });
 
   it("runs teardown when stdin closes without an end event", async () => {

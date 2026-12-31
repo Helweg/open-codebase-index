@@ -121,6 +121,8 @@ function binaryPath(installRoot, binaryName) {
 
 async function smokePackedTelemetry(installRoot, expectedBinaries) {
   const fixture = await telemetryFixture();
+  const target = new URL(fixture.gateway);
+  target.hostname = "localhost";
   const receipts = [];
   function record(binary, args, pid, mode, size) {
     const attempt = fixture.requests[receipts.length];
@@ -129,6 +131,7 @@ async function smokePackedTelemetry(installRoot, expectedBinaries) {
     assert.equal(JSON.parse(attempt.body).input.length, size);
     assert.equal(sample.method, "PUT");
     assert.equal(sample.path, `/metrics/job/ocbi_${mode}`);
+    assert.equal(sample.headers.host, target.host);
     for (const [metric, value] of [["items_count", 1], ["items_sum", size], ["items_max", size]]) {
       assert.ok(sample.body.includes(`ocbi_embedding_request_${metric}{provider="custom"} ${value}\n`));
     }
@@ -140,7 +143,7 @@ async function smokePackedTelemetry(installRoot, expectedBinaries) {
       const project = await fixture.project(2);
       const executable = binaryPath(installRoot, binary);
       const args = ["index", "--host", "jcode", ...project.sourceArgs];
-      const child = fixture.launch(executable, args, project.path);
+      const child = fixture.launch(executable, args, project.path, target.origin);
       const result = await child.result;
       assert.equal(result.code, 0, JSON.stringify(result));
       assert.ok(result.stdout.includes("2 new chunks embedded"));
@@ -149,7 +152,7 @@ async function smokePackedTelemetry(installRoot, expectedBinaries) {
     const project = await fixture.project(1);
     const executable = binaryPath(installRoot, product.mcpBinary);
     const args = ["--host", "jcode", ...project.sourceArgs];
-    const server = fixture.launch(executable, args, project.path);
+    const server = fixture.launch(executable, args, project.path, target.origin);
     const client = await fixture.mcp(server);
     const indexed = await client.index();
     assert.notEqual(indexed.isError, true, JSON.stringify(indexed));
