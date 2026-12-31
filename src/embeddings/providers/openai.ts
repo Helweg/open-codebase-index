@@ -34,8 +34,10 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OpenAIEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
+    const finishAttempt = this.startEmbeddingAttempt?.("openai", texts.length);
+    let succeeded = false;
     try {
-      return await raceWithOperationSignal((async () => {
+      const result = await raceWithOperationSignal((async () => {
         const response = await fetch(`${this.credentials.baseUrl}/embeddings`, {
           method: "POST",
           headers: {
@@ -89,6 +91,8 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           totalTokensUsed: data.usage.total_tokens,
         };
       })(), requestSignal.signal);
+      succeeded = true;
+      return result;
     } catch (error: unknown) {
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
@@ -108,6 +112,7 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       });
     } finally {
       requestSignal.dispose();
+      finishAttempt?.(succeeded);
     }
   }
 }

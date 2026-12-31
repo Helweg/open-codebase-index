@@ -96,8 +96,10 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           GoogleEmbeddingProvider.REQUEST_TIMEOUT_MS,
         );
         let responseReceived = false;
+        const finishAttempt = this.startEmbeddingAttempt?.("google", requests.length);
+        let succeeded = false;
         try {
-          return await raceWithOperationSignal((async () => {
+          const result = await raceWithOperationSignal((async () => {
             const response = await fetch(
               `${this.credentials.baseUrl}/models/${this.modelInfo.model}:batchEmbedContents`,
               {
@@ -148,6 +150,8 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
               tokensUsed: batch.reduce((sum, text) => sum + Math.ceil(text.length / 4), 0),
             };
           })(), requestSignal.signal);
+          succeeded = true;
+          return result;
         } catch (error: unknown) {
           if (requestSignal.signal.aborted) {
             if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
@@ -167,6 +171,7 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           });
         } finally {
           requestSignal.dispose();
+          finishAttempt?.(succeeded);
         }
       })
     );

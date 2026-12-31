@@ -63,8 +63,10 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
     const requestSignal = createProviderRequestSignal(options?.signal, timeoutMs);
 
     let responseReceived = false;
+    const finishAttempt = this.startEmbeddingAttempt?.("custom", texts.length);
+    let succeeded = false;
     try {
-      return await raceWithOperationSignal((async () => {
+      const result = await raceWithOperationSignal((async () => {
         const response = await fetch(fullUrl, {
           method: "POST",
           headers,
@@ -121,6 +123,8 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
           "Custom embedding API returned unexpected response format. Expected OpenAI-compatible format with data[].embedding.",
         );
       })(), requestSignal.signal);
+      succeeded = true;
+      return result;
     } catch (error: unknown) {
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
@@ -153,6 +157,7 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
       });
     } finally {
       requestSignal.dispose();
+      finishAttempt?.(succeeded);
     }
   }
 

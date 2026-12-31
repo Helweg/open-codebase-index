@@ -155,8 +155,10 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OllamaEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
+    const finishAttempt = this.startEmbeddingAttempt?.("ollama", 1);
+    let succeeded = false;
     try {
-      return await raceWithOperationSignal((async () => {
+      const result = await raceWithOperationSignal((async () => {
         const response = await fetch(`${this.credentials.baseUrl}/api/embeddings`, {
           method: "POST",
           headers: {
@@ -220,6 +222,8 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           tokensUsed: this.estimateTokens(text),
         };
       })(), requestSignal.signal);
+      succeeded = true;
+      return result;
     } catch (error: unknown) {
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
@@ -243,6 +247,7 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       });
     } finally {
       requestSignal.dispose();
+      finishAttempt?.(succeeded);
     }
   }
 
@@ -256,8 +261,10 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OllamaEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
+    const finishAttempt = this.startEmbeddingAttempt?.("ollama", texts.length);
+    let succeeded = false;
     try {
-      return await raceWithOperationSignal((async () => {
+      const result = await raceWithOperationSignal((async () => {
         const response = await fetch(`${this.credentials.baseUrl}/api/embed`, {
         method: "POST",
         headers: {
@@ -334,6 +341,8 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           totalTokensUsed: texts.reduce((sum, text) => sum + this.estimateTokens(text), 0),
         };
       })(), requestSignal.signal);
+      succeeded = true;
+      return result;
     } catch (error: unknown) {
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
@@ -357,6 +366,7 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       });
     } finally {
       requestSignal.dispose();
+      finishAttempt?.(succeeded);
     }
   }
 

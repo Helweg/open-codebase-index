@@ -2,6 +2,7 @@ import { type BaseModelInfo } from "../config/schema.js";
 
 import { type ProviderCredentials } from "./detector.js";
 import { ProviderRequestError } from "../utils/operation-control.js";
+import { getEmbeddingRequestObserver } from "./request-metrics.js";
 
 export interface EmbeddingRequestOptions {
   signal?: AbortSignal;
@@ -103,6 +104,8 @@ export interface EmbeddingProviderInterface {
 
 export abstract class BaseEmbeddingProvider<TModelInfo extends BaseModelInfo>
   implements EmbeddingProviderInterface {
+  protected readonly startEmbeddingAttempt = getEmbeddingRequestObserver();
+
   public constructor(
     protected readonly credentials: ProviderCredentials,
     protected readonly modelInfo: TModelInfo
