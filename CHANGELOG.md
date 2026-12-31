@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- Opt-in [Prometheus textfile metrics](docs/configuration.md#embedding-request-metrics-prometheus-textfile) for actual embedding request sizes, latency, and outcomes, including retries and short-lived CLI runs.
+- Opt-in [Prometheus Pushgateway metrics](docs/configuration.md#embedding-request-metrics-prometheus-pushgateway) for actual embedding request sizes, latency, and outcomes in ordinary indexing commands and stdio MCP.
 
 ### Changed
 

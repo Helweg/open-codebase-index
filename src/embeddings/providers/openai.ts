@@ -8,6 +8,7 @@ import {
   readProviderErrorBody,
   normalizeEmbeddingResponseRows,
 } from "../provider-types.js";
+import { beginEmbeddingAttempt, embeddingAttemptFailure, type SettleEmbeddingAttempt } from "../request-metrics.js";
 import {
   createProviderRequestSignal,
   ProviderRequestError,
@@ -34,11 +35,11 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OpenAIEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
-    const finishAttempt = this.startEmbeddingAttempt?.("openai", texts.length);
-    let succeeded = false;
+    let finishAttempt: SettleEmbeddingAttempt | undefined;
     try {
       const result = await raceWithOperationSignal((async () => {
-        const response = await fetch(`${this.credentials.baseUrl}/embeddings`, {
+        const url = `${this.credentials.baseUrl}/embeddings`;
+        const request = {
           method: "POST",
           headers: {
             ...(this.credentials.apiKey ? { Authorization: `Bearer ${this.credentials.apiKey}` } : {}),
@@ -49,7 +50,9 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
             input: texts,
           }),
           signal: requestSignal.signal,
-        });
+        };
+        finishAttempt = beginEmbeddingAttempt("openai", texts.length, request.signal);
+        const response = await fetch(url, request);
         responseReceived = true;
 
         if (!response.ok) {
@@ -91,9 +94,10 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           totalTokensUsed: data.usage.total_tokens,
         };
       })(), requestSignal.signal);
-      succeeded = true;
+      finishAttempt?.("success");
       return result;
     } catch (error: unknown) {
+      finishAttempt?.(embeddingAttemptFailure(error, requestSignal.signal, options?.signal));
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
         throw new ProviderRequestError({ timedOut: true, retryable: true });
@@ -112,7 +116,6 @@ export class OpenAIEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       });
     } finally {
       requestSignal.dispose();
-      finishAttempt?.(succeeded);
     }
   }
 }

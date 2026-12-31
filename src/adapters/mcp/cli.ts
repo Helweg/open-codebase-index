@@ -11,6 +11,7 @@ import * as path from "path";
 
 import { parseConfig } from "../../config/schema.js";
 import { parseHostMode, HOST_MODES, type HostMode } from "../../config/host.js";
+import { startEmbeddingRequestTelemetry } from "../../embeddings/request-metrics.js";
 import { handleEvalCommand } from "../../eval/cli.js";
 import { resolveDefaultProjectRoot } from "../../git/index.js";
 import { Indexer } from "../../indexer/index.js";
@@ -231,6 +232,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
 
   const server = createMcpServer(args.project, config, args.host);
   const transport = new StdioServerTransport();
+  const telemetry = startEmbeddingRequestTelemetry("ocbi_mcp");
   let shutdownPromise: Promise<number> | undefined;
   let startupComplete = false;
   let lastActivity = Date.now();
@@ -249,6 +251,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
 
   const shutdown = (): Promise<number> => {
     if (shutdownPromise) return shutdownPromise;
+    telemetry?.stopPeriodic();
     if (activityTimer) clearInterval(activityTimer);
     process.removeListener("disconnect", requestShutdown);
     process.removeListener("message", onParentMessage);
@@ -287,6 +290,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
         exitCode = 1;
         console.error("Failed to close MCP server cleanly:", error);
       }
+      if (telemetry) await telemetry.close();
       return exitCode;
     })();
     shutdownPromise = inFlightShutdown;
@@ -317,6 +321,7 @@ export async function runMcpCli(argv: string[]): Promise<void> {
       return;
     }
     // Freeze new background work synchronously before yielding to shutdown.
+    telemetry?.stopPeriodic();
     const stopping = stopBackgroundWorker(args.project, args.host, true);
     void stopping.then(() => {
       sendParent({ type: "sleep-accepted" });
@@ -437,6 +442,7 @@ export async function handleIndexCommand(
     return 1;
   }
 
+  const telemetry = parsedArgs.estimateOnly || parsedArgs.dryRun ? undefined : startEmbeddingRequestTelemetry("ocbi_index");
   try {
     if (parsedArgs.config !== undefined) {
       const rawConfig = readCliConfigFile(parsedArgs.config);
@@ -467,6 +473,8 @@ export async function handleIndexCommand(
   } catch (error) {
     printStderr(error instanceof Error ? error.message : String(error));
     return 1;
+  } finally {
+    if (telemetry) await telemetry.close();
   }
 }
 
