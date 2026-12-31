@@ -8,6 +8,7 @@ import { checkPackedTypes } from "./check-packed-types.mjs";
 import { archiveDirectory, product, readValidatedPackage, verifyPackageArchive } from "./package-archive.mjs";
 import { sdkAlias, stagePackedDependencies, verifyPackedConsumerGraph, verifyPackedRuntime } from "./packed-dependencies.mjs";
 import { packedSdkFixtures } from "./packed-sdk-fixtures.mjs";
+import { telemetryFixture } from "../tests/fixtures/embedding-telemetry.mjs";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 
@@ -116,6 +117,55 @@ async function smokeMcpBinary(executable, projectRoot, configPath) {
 function binaryPath(installRoot, binaryName) {
   const suffix = process.platform === "win32" ? ".cmd" : "";
   return path.join(installRoot, "node_modules", ".bin", `${binaryName}${suffix}`);
+}
+
+async function smokePackedTelemetry(installRoot, expectedBinaries) {
+  const fixture = await telemetryFixture();
+  const target = new URL(fixture.gateway);
+  target.hostname = "localhost";
+  const receipts = [];
+  function record(binary, args, pid, mode, size) {
+    const attempt = fixture.requests[receipts.length];
+    const sample = fixture.pushes[receipts.length];
+    assert.equal(attempt.method, "POST");
+    assert.equal(JSON.parse(attempt.body).input.length, size);
+    assert.equal(sample.method, "PUT");
+    assert.equal(sample.path, `/metrics/job/ocbi_${mode}`);
+    assert.equal(sample.headers.host, target.host);
+    for (const [metric, value] of [["items_count", 1], ["items_sum", size], ["items_max", size]]) {
+      assert.ok(sample.body.includes(`ocbi_embedding_request_${metric}{provider="custom"} ${value}\n`));
+    }
+    assert.ok(sample.body.includes('ocbi_embedding_request_duration_seconds_count{provider="custom",outcome="success"} 1\n'));
+    receipts.push({ executable: binary, realpath: realpathSync(binary), args, pid, requestItems: size, pushPath: sample.path });
+  }
+  try {
+    for (const binary of expectedBinaries) {
+      const project = await fixture.project(2);
+      const executable = binaryPath(installRoot, binary);
+      const args = ["index", "--host", "jcode", ...project.sourceArgs];
+      const child = fixture.launch(executable, args, project.path, target.origin);
+      const result = await child.result;
+      assert.equal(result.code, 0, JSON.stringify(result));
+      assert.ok(result.stdout.includes("2 new chunks embedded"));
+      record(executable, args, child.child.pid, "index", 2);
+    }
+    const project = await fixture.project(1);
+    const executable = binaryPath(installRoot, product.mcpBinary);
+    const args = ["--host", "jcode", ...project.sourceArgs];
+    const server = fixture.launch(executable, args, project.path, target.origin);
+    const client = await fixture.mcp(server);
+    const indexed = await client.index();
+    assert.notEqual(indexed.isError, true, JSON.stringify(indexed));
+    server.child.stdin.end();
+    assert.equal((await server.result).code, 0);
+    assert.deepEqual(client.invalid, []);
+    record(executable, args, server.child.pid, "mcp", 1);
+    assert.equal(fixture.requests.length, receipts.length);
+    assert.equal(fixture.pushes.length, receipts.length);
+    return receipts;
+  } finally {
+    await fixture.close();
+  }
 }
 
 function packPackage() {
@@ -306,9 +356,10 @@ async function smokePackage(archive, packed) {
     ], projectRoot);
     assert.ok(result.includes("Indexing Estimate"), `Missing indexing estimate for ${binaryName}`);
   }
+  const embeddingTelemetry = await smokePackedTelemetry(installRoot, expectedBinaries);
   return {
     ...archive,
-    validation: { types, sdkInteropTypes, runtime: true, dependencyIsolation: { standaloneExternal }, cliAliases: expectedBinaries, omp },
+    validation: { types, sdkInteropTypes, runtime: true, dependencyIsolation: { standaloneExternal }, cliAliases: expectedBinaries, omp, embeddingTelemetry },
   };
 }
 

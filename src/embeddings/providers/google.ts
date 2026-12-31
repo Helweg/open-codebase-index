@@ -9,6 +9,7 @@ import {
   readProviderErrorBody,
   validateEmbeddingVectors,
 } from "../provider-types.js";
+import { beginEmbeddingAttempt, embeddingAttemptFailure, type SettleEmbeddingAttempt } from "../request-metrics.js";
 import {
   createProviderRequestSignal,
   ProviderRequestError,
@@ -96,20 +97,21 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           GoogleEmbeddingProvider.REQUEST_TIMEOUT_MS,
         );
         let responseReceived = false;
+        let finishAttempt: SettleEmbeddingAttempt | undefined;
         try {
-          return await raceWithOperationSignal((async () => {
-            const response = await fetch(
-              `${this.credentials.baseUrl}/models/${this.modelInfo.model}:batchEmbedContents`,
-              {
-                method: "POST",
-                headers: {
-                  "Content-Type": "application/json",
-                  ...(this.credentials.apiKey && { "x-goog-api-key": this.credentials.apiKey }),
-                },
-                body: JSON.stringify({ requests }),
-                signal: requestSignal.signal,
-              }
-            );
+          const result = await raceWithOperationSignal((async () => {
+            const url = `${this.credentials.baseUrl}/models/${this.modelInfo.model}:batchEmbedContents`;
+            const request = {
+              method: "POST",
+              headers: {
+                "Content-Type": "application/json",
+                ...(this.credentials.apiKey && { "x-goog-api-key": this.credentials.apiKey }),
+              },
+              body: JSON.stringify({ requests }),
+              signal: requestSignal.signal,
+            };
+            finishAttempt = beginEmbeddingAttempt("google", requests.length, request.signal);
+            const response = await fetch(url, request);
             responseReceived = true;
 
             if (!response.ok) {
@@ -148,7 +150,10 @@ export class GoogleEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
               tokensUsed: batch.reduce((sum, text) => sum + Math.ceil(text.length / 4), 0),
             };
           })(), requestSignal.signal);
+          finishAttempt?.("success");
+          return result;
         } catch (error: unknown) {
+          finishAttempt?.(embeddingAttemptFailure(error, requestSignal.signal, options?.signal));
           if (requestSignal.signal.aborted) {
             if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
             throw new ProviderRequestError({ timedOut: true, retryable: true });

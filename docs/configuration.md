@@ -565,6 +565,69 @@ Debug defaults:
 
 `effectivenessMetrics.enabled` separately opts into privacy-safe, process-lifetime repository-tool aggregate counters.
 
+### Embedding request metrics (Prometheus Pushgateway)
+
+Set `OCBI_EMBEDDING_METRICS_PUSHGATEWAY` in the environment of the ordinary
+index command or MCP launcher. Unset or empty disables export. Use a
+credential-free HTTP(S) collector origin, without a path, query, or fragment.
+OCBI does not follow redirects, forward credentials, or open a listener.
+Use a dedicated local or trusted gateway or an operator-managed proxy.
+Project config and MCP tool arguments cannot enable export.
+
+```sh
+OCBI_EMBEDDING_METRICS_PUSHGATEWAY=http://127.0.0.1:9091 ocbi index
+OCBI_EMBEDDING_METRICS_PUSHGATEWAY=http://127.0.0.1:9091 open-codebase-index-mcp
+```
+
+Configure Prometheus to scrape the gateway with `honor_labels: true`:
+
+```yaml
+scrape_configs:
+  - job_name: pushgateway
+    honor_labels: true
+    static_configs:
+      - targets: ["127.0.0.1:9091"]
+```
+
+Ordinary `ocbi`/`cbi` and MCP binary `index` commands send a final snapshot to
+`/metrics/job/ocbi_index` before orderly exit. Ordinary stdio MCP workers send
+dirty snapshots every 10 seconds and finalize at orderly shutdown or idle sleep
+to `/metrics/job/ocbi_mcp`. Exports are best effort; a collector failure does not
+change indexing or tool results, and shutdown gives final delivery at most one
+second, including any earlier push still in flight. A 2xx means that the
+collector accepted the snapshot, not that Prometheus scraped it. No delivery is
+promised for a forced stop or an inaccessible collector. Native host
+integrations, isolated routing/services, standalone search, eval, visualize,
+and history do not enable export.
+
+Input histograms count actual dispatched provider payload items, including
+splits, retries, and fallback. Query and document requests also count in an
+enabled worker. Cache hits, probes, and requests that never dispatch do not.
+Completed duration samples distinguish `success`, `error`, `timeout`, and
+`cancelled`. Duration includes response validation, not queue time or backoff.
+Input counts can exceed duration counts while attempts are in flight. Labels
+are fixed provider kind, outcome (duration only), and histogram bounds; OCBI
+sends no content, names of models or projects, credentials, URLs, paths, or
+instance identifiers.
+
+| Question | Example PromQL |
+| --- | --- |
+| Attempts in the latest one-shot snapshot | `ocbi_embedding_request_items_count{job="ocbi_index",provider="custom"}` |
+| Exactly two input items per attempt | `ocbi_embedding_request_items_bucket{job="ocbi_index",provider="custom",le="2"} - ignoring(le) ocbi_embedding_request_items_bucket{job="ocbi_index",provider="custom",le="1"}` |
+| Largest request to compare locally with `customProvider.maxBatchSize` | `ocbi_embedding_request_items_max{job="ocbi_index",provider="custom"}` |
+| Failed attempts in the latest MCP snapshot | `ocbi_embedding_request_duration_seconds_count{job="ocbi_mcp",outcome="error"}` |
+
+These are latest-process snapshots, not fleet totals. Use one writer per mode
+per gateway. Each successful PUT replaces that mode's previous snapshot, so
+counts reset across process generations and a scrape can miss a whole run.
+A process with no attempts does not overwrite previous samples with zeros.
+Check the gateway's `push_time_seconds` for staleness. For one-shot runs use
+snapshot totals, not `rate()` or `increase()`; rates from adjacent samples are
+only meaningful within a single live generation.
+
+When decommissioning, remove the retired group from your gateway manually:
+`curl -X DELETE http://127.0.0.1:9091/metrics/job/ocbi_index` (or `ocbi_mcp`).
+
 ## Complete representative example
 
 ```json

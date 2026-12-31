@@ -15,6 +15,7 @@ import {
   throwIfOperationAborted,
 } from "../../utils/operation-control.js";
 import { isFallbackEligibleStatus } from "../fallback.js";
+import { beginEmbeddingAttempt, embeddingAttemptFailure, type SettleEmbeddingAttempt } from "../request-metrics.js";
 
 export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProviderModelInfo["ollama"]> {
   private static readonly MIN_TRUNCATION_CHARS = 512;
@@ -155,9 +156,11 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OllamaEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
+    let finishAttempt: SettleEmbeddingAttempt | undefined;
     try {
-      return await raceWithOperationSignal((async () => {
-        const response = await fetch(`${this.credentials.baseUrl}/api/embeddings`, {
+      const result = await raceWithOperationSignal((async () => {
+        const url = `${this.credentials.baseUrl}/api/embeddings`;
+        const request = {
           method: "POST",
           headers: {
             "Content-Type": "application/json",
@@ -169,7 +172,9 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
             truncate: false,
           }),
           signal: requestSignal.signal,
-        });
+        };
+        finishAttempt = beginEmbeddingAttempt("ollama", 1, request.signal);
+        const response = await fetch(url, request);
         responseReceived = true;
 
         if (!response.ok) {
@@ -220,7 +225,10 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           tokensUsed: this.estimateTokens(text),
         };
       })(), requestSignal.signal);
+      finishAttempt?.("success");
+      return result;
     } catch (error: unknown) {
+      finishAttempt?.(embeddingAttemptFailure(error, requestSignal.signal, options?.signal));
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
         throw new ProviderRequestError({
@@ -256,21 +264,25 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
       OllamaEmbeddingProvider.REQUEST_TIMEOUT_MS,
     );
     let responseReceived = false;
+    let finishAttempt: SettleEmbeddingAttempt | undefined;
     try {
-      return await raceWithOperationSignal((async () => {
-        const response = await fetch(`${this.credentials.baseUrl}/api/embed`, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          ...(this.credentials.apiKey ? { Authorization: `Bearer ${this.credentials.apiKey}` } : {}),
-        },
-        body: JSON.stringify({
-          model: this.modelInfo.model,
-          input: texts,
-          truncate: false,
-        }),
-        signal: requestSignal.signal,
-        });
+      const result = await raceWithOperationSignal((async () => {
+        const url = `${this.credentials.baseUrl}/api/embed`;
+        const request = {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            ...(this.credentials.apiKey ? { Authorization: `Bearer ${this.credentials.apiKey}` } : {}),
+          },
+          body: JSON.stringify({
+            model: this.modelInfo.model,
+            input: texts,
+            truncate: false,
+          }),
+          signal: requestSignal.signal,
+        };
+        finishAttempt = beginEmbeddingAttempt("ollama", texts.length, request.signal);
+        const response = await fetch(url, request);
         responseReceived = true;
 
         if (!response.ok) {
@@ -334,7 +346,10 @@ export class OllamaEmbeddingProvider extends BaseEmbeddingProvider<EmbeddingProv
           totalTokensUsed: texts.reduce((sum, text) => sum + this.estimateTokens(text), 0),
         };
       })(), requestSignal.signal);
+      finishAttempt?.("success");
+      return result;
     } catch (error: unknown) {
+      finishAttempt?.(embeddingAttemptFailure(error, requestSignal.signal, options?.signal));
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
         throw new ProviderRequestError({

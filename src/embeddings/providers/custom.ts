@@ -7,6 +7,7 @@ import {
   readProviderErrorBody,
   normalizeEmbeddingResponseRows,
 } from "../provider-types.js";
+import { beginEmbeddingAttempt, embeddingAttemptFailure, type SettleEmbeddingAttempt } from "../request-metrics.js";
 import { validateExternalUrl } from "../../utils/url-validation.js";
 import {
   createProviderRequestSignal,
@@ -63,9 +64,10 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
     const requestSignal = createProviderRequestSignal(options?.signal, timeoutMs);
 
     let responseReceived = false;
+    let finishAttempt: SettleEmbeddingAttempt | undefined;
     try {
-      return await raceWithOperationSignal((async () => {
-        const response = await fetch(fullUrl, {
+      const result = await raceWithOperationSignal((async () => {
+        const request = {
           method: "POST",
           headers,
           body: JSON.stringify({
@@ -73,7 +75,9 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
             input: texts,
           }),
           signal: requestSignal.signal,
-        });
+        };
+        finishAttempt = beginEmbeddingAttempt("custom", texts.length, request.signal);
+        const response = await fetch(fullUrl, request);
         responseReceived = true;
 
         if (!response.ok) {
@@ -121,7 +125,10 @@ export class CustomEmbeddingProvider extends BaseEmbeddingProvider<CustomModelIn
           "Custom embedding API returned unexpected response format. Expected OpenAI-compatible format with data[].embedding.",
         );
       })(), requestSignal.signal);
+      finishAttempt?.("success");
+      return result;
     } catch (error: unknown) {
+      finishAttempt?.(embeddingAttemptFailure(error, requestSignal.signal, options?.signal, true));
       if (requestSignal.signal.aborted) {
         if (options?.signal?.aborted) throwIfOperationAborted(options.signal);
         throw new ProviderRequestError({
