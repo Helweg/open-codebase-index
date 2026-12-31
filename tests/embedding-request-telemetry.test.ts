@@ -1,5 +1,4 @@
-import { once } from "node:events";
-import { watch } from "node:fs";
+import assert from "node:assert/strict";
 import { copyFile, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { setImmediate as flushMicrotasks, setTimeout as delay } from "node:timers/promises";
@@ -136,32 +135,74 @@ describe("embedding request Pushgateway telemetry", () => {
     expect(fixture.pushes).toHaveLength(1);
   });
 
-  it("bounds actual one-shot CLI exit when collector hostname lookup stalls", async () => {
+  async function launchResolverFixture(scenario: "stall" | "ipc" | "invalid-only" | "debug") {
     const project = await fixture.project(1);
     const target = new URL(fixture.gateway);
-    target.hostname = "stalled-collector.test";
+    target.hostname = scenario === "stall" ? "stalled-collector.test" : "localhost";
     const marker = join(fixture.root, "dns-started");
     const preload = fileURLToPath(new URL("./fixtures/telemetry-dns-stall.mjs", import.meta.url));
-    await writeFile(marker, "");
-    const markerWatcher = watch(marker);
-    try {
-      const lookup = once(markerWatcher, "change", { signal: AbortSignal.timeout(6000) });
-      const run = fixture.launch(process.execPath, [join(dist, "cbi.js"), "index", "--host", "jcode", ...project.sourceArgs],
-        project.path, target.origin, { NODE_OPTIONS: `--import ${JSON.stringify(preload)}`, OCBI_TEST_DNS_MARKER: marker });
-      await lookup;
-      expect(await readFile(marker, "utf8")).toMatch(/^\d+$/);
-      // The resolver fixture is referenced for 10 s; use a fair margin around
-      // the one-second collector budget, measured only after lookup dispatch.
-      const result = await Promise.race([run.result, delay(2500, undefined, { ref: false })]);
-      expect(result, "CLI was still alive after its collector deadline").toBeDefined();
-      expect(result?.code).toBe(0);
-      expect(result?.stdout).toContain("1 new chunks embedded");
-      expect(result?.stderr).toContain("Could not publish embedding request telemetry.");
-      expect(result?.stderr).not.toContain(target.hostname);
-      expect(fixture.pushes).toHaveLength(0);
-    } finally {
-      markerWatcher.close();
-    }
+    const launcherOptions = scenario === "debug"
+      ? "--inspect=127.0.0.1:0 --dns-result-order=ipv4first --import=data:text/javascript,globalThis.ocbiLauncherPreload%3Dtrue "
+      : "";
+    const runtimeArgs = scenario === "debug" ? ["--no-network-family-autoselection"] : [];
+    const run = fixture.launch(process.execPath, [...runtimeArgs, join(dist, "cbi.js"), "index", "--host", "jcode", ...project.sourceArgs],
+      project.path, target.origin, {
+        NODE_OPTIONS: `${launcherOptions}--import ${JSON.stringify(preload)}`,
+        OCBI_TEST_DNS_MARKER: marker,
+        OCBI_TEST_DNS_SCENARIO: scenario,
+      });
+    return { run, target, marker };
+  }
+
+  it("bounds actual one-shot CLI exit when collector hostname lookup stalls", async () => {
+    const { run, target, marker } = await launchResolverFixture("stall");
+    const { pid } = await vi.waitFor(async () => JSON.parse(await readFile(marker, "utf8")), { timeout: 6000 });
+    expect(Number.isInteger(pid)).toBe(true);
+    expect(pid).not.toBe(run.child.pid);
+    // The test resolver is referenced for 10 s; measure after lookup dispatch.
+    const result = await Promise.race([run.result, delay(2500, undefined, { ref: false })]);
+    expect(result, "CLI was still alive after its collector deadline").toBeDefined();
+    expect(result?.code).toBe(0);
+    expect(result?.stdout).toContain("1 new chunks embedded");
+    expect(result?.stderr).toContain("Could not publish embedding request telemetry.");
+    expect(result?.stderr).not.toContain(target.hostname);
+    expect(fixture.pushes).toHaveLength(0);
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  });
+
+  it("collects after unrelated and malformed resolver IPC before the real reply", async () => {
+    const { run, target } = await launchResolverFixture("ipc");
+    const result = await run.result;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("1 new chunks embedded");
+    expect(fixture.pushes).toHaveLength(1);
+    expect(fixture.pushes[0].headers.host).toBe(target.host);
+    totals(fixture.pushes[0].body, "custom", 1, 1, 1, { success: 1 });
+  });
+
+  it("preserves indexing if the resolver exits without a valid reply", async () => {
+    const { run, marker } = await launchResolverFixture("invalid-only");
+    const result = await run.result;
+    expect(result.code, result.stderr).toBe(0);
+    expect(result.stdout).toContain("1 new chunks embedded");
+    expect(result.stderr).toContain("Could not publish embedding request telemetry.");
+    expect(fixture.pushes).toHaveLength(0);
+    const { pid } = JSON.parse(await readFile(marker, "utf8"));
+    assert.throws(() => process.kill(pid, 0), { code: "ESRCH" });
+  });
+
+  it("resolves with the launcher's DNS order but without its inspector and preloads", async () => {
+    const { run, target, marker } = await launchResolverFixture("debug");
+    const result = await run.result;
+    expect(result.code, result.stderr).toBe(0);
+    const launcher = JSON.parse(await readFile(`${marker}-launcher`, "utf8"));
+    const helper = JSON.parse(await readFile(marker, "utf8"));
+    expect(launcher).toMatchObject({ pid: run.child.pid, inspector: expect.stringMatching(/^ws:\/\/127\.0\.0\.1:/), launcherPreload: true });
+    expect(helper.pid).not.toBe(launcher.pid);
+    expect(helper).toMatchObject({ inspector: null, launcherPreload: false, order: "ipv4first" });
+    expect(fixture.pushes).toHaveLength(1);
+    expect(fixture.pushes[0].headers.host).toBe(target.host);
+    totals(fixture.pushes[0].body, "custom", 1, 1, 1, { success: 1 });
   });
 
   it("collects over a normally resolved hostname with the original Host header", async () => {

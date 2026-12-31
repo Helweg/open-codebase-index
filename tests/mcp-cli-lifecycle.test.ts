@@ -265,6 +265,7 @@ describe("MCP CLI shutdown lifecycle", () => {
         expect(final.body).toContain('ocbi_embedding_request_items_count{provider="custom"} 2\n');
         expect(final.body).toContain('ocbi_embedding_request_duration_seconds_bucket{provider="custom",outcome="success",le="0.05"} 1\n');
         expect(final.body).toContain('ocbi_embedding_request_duration_seconds_bucket{provider="custom",outcome="success",le="0.1"} 2\n');
+        expect(final.body).toContain('ocbi_embedding_request_duration_seconds_sum{provider="custom",outcome="success"} 0.075\n');
         const disconnected = once(final.response, "close", { signal: AbortSignal.timeout(4000) });
         await vi.advanceTimersByTimeAsync(249);
         expect(lifecycleMocks.exit).not.toHaveBeenCalled();
